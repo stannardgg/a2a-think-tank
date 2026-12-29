@@ -123,6 +123,124 @@ func (s *ChatService) GetOrCreateDirectConversation(ctx context.Context, agentID
 	return conv, nil
 }
 
+// BranchConversationInput configures creating a new conversation branched from a specific message.
+type BranchConversationInput struct {
+	MessageID     string `json:"message_id"`
+	TargetAgentID string `json:"target_agent_id,omitempty"`
+}
+
+// BranchConversation creates a new direct conversation containing all messages from the source
+// conversation up to and including in.MessageID. When branching from a group chat, it opens a
+// 1-on-1 direct conversation with the message's agent (or requested TargetAgentID / moderator).
+func (s *ChatService) BranchConversation(ctx context.Context, conversationID string, in BranchConversationInput) (*domain.Conversation, error) {
+	msgID := strings.TrimSpace(in.MessageID)
+	if msgID == "" {
+		return nil, fmt.Errorf("message_id is required")
+	}
+
+	sourceConv, err := s.convRepo.GetByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+
+	targetMsg, err := s.msgRepo.GetByID(ctx, msgID)
+	if err != nil {
+		return nil, err
+	}
+	if targetMsg.ConversationID != conversationID {
+		return nil, repository.ErrNotFound
+	}
+
+	// Resolve target agent for the new direct conversation.
+	targetAgentID := strings.TrimSpace(in.TargetAgentID)
+	if targetAgentID == "" && targetMsg.SenderAgentID != nil && strings.TrimSpace(*targetMsg.SenderAgentID) != "" {
+		targetAgentID = strings.TrimSpace(*targetMsg.SenderAgentID)
+	}
+	if targetAgentID == "" && sourceConv.ModeratorAgentID != nil && strings.TrimSpace(*sourceConv.ModeratorAgentID) != "" {
+		targetAgentID = strings.TrimSpace(*sourceConv.ModeratorAgentID)
+	}
+	if targetAgentID == "" && len(sourceConv.Members) > 0 {
+		targetAgentID = sourceConv.Members[0].AgentID
+	}
+	if targetAgentID == "" {
+		return nil, fmt.Errorf("cannot determine target agent for branch")
+	}
+
+	agent, err := s.agentSvc.GetByID(ctx, targetAgentID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Load source messages up to and including targetMsg.
+	sourceMsgs, err := s.msgRepo.ListByConversation(ctx, conversationID, domain.MaxPageLimit, 0)
+	if err != nil {
+		return nil, err
+	}
+	var prefix []domain.Message
+	found := false
+	for _, m := range sourceMsgs {
+		prefix = append(prefix, m)
+		if m.ID == targetMsg.ID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		prefix = append(prefix, *targetMsg)
+	}
+
+	title := agent.Name + " · 分支"
+	if sourceConv.Type == domain.ConversationTypeGroup {
+		title = fmt.Sprintf("%s · 来自「%s」", agent.Name, sourceConv.Title)
+	}
+
+	newConv := &domain.Conversation{
+		ID:         "conv_" + uuid.NewString()[:8],
+		Type:       domain.ConversationTypeDirect,
+		Title:      title,
+		WorkingDir: sourceConv.WorkingDir,
+		GroupMode:  domain.GroupModeBroadcast,
+	}
+	if err := s.convRepo.Create(ctx, newConv); err != nil {
+		return nil, err
+	}
+
+	member := &domain.ConversationMember{
+		ID:             "mem_" + uuid.NewString()[:8],
+		ConversationID: newConv.ID,
+		AgentID:        agent.ID,
+		A2AContextID:   a2a.NewContextID(),
+		SortOrder:      0,
+		JoinedAt:       time.Now(),
+	}
+	if err := s.convRepo.AddMember(ctx, member); err != nil {
+		return nil, err
+	}
+
+	baseTime := time.Now().Add(-time.Duration(len(prefix)) * time.Millisecond)
+	for i, src := range prefix {
+		status := src.Status
+		if status == domain.MessageStatusStreaming || status == domain.MessageStatusPending {
+			status = domain.MessageStatusCompleted
+		}
+		cloned := &domain.Message{
+			ID:             "msg_" + uuid.NewString()[:8],
+			ConversationID: newConv.ID,
+			SenderType:     src.SenderType,
+			SenderAgentID:  src.SenderAgentID,
+			PartsJSON:      src.PartsJSON,
+			Status:         status,
+			ErrorMessage:   src.ErrorMessage,
+			CreatedAt:      baseTime.Add(time.Duration(i) * time.Millisecond),
+		}
+		if err := s.msgRepo.Create(ctx, cloned); err != nil {
+			return nil, err
+		}
+	}
+
+	return s.convRepo.GetByID(ctx, newConv.ID)
+}
+
 func (s *ChatService) ListConversations(ctx context.Context) ([]domain.Conversation, error) {
 	return s.convRepo.List(ctx)
 }
@@ -493,6 +611,15 @@ func (s *ChatService) runAgentStream(
 					TaskRunID:      run.ID,
 					Data:           dp,
 				})
+			case "context_compressed":
+				s.publish(conversationID, domain.StreamEnvelope{
+					Event:          "context.compressed",
+					ConversationID: conversationID,
+					MessageID:      agentMsg.ID,
+					AgentID:        agent.ID,
+					TaskRunID:      run.ID,
+					Data:           dp,
+				})
 			}
 		}
 
@@ -603,13 +730,28 @@ streamDone:
 		return
 	}
 
-	// Background memory maintenance: long-term extraction + short-term rolling summary.
+	// Background memory maintenance: long-term extraction + automatic short-term context compression.
 	if finalStatus == domain.MessageStatusCompleted && s.memorySvc != nil {
 		go func() {
 			bgCtx, bgCancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer bgCancel()
 			s.memorySvc.ExtractAndStoreFromTurn(bgCtx, agent.ID, conversationID, userMsgID, userText, replyText)
-			_ = s.memorySvc.MaybeUpdateRollingSummary(bgCtx, conversationID)
+			if res, err := s.memorySvc.MaybeCompactContext(bgCtx, conversationID); err == nil && res != nil && res.Compressed {
+				s.publish(conversationID, domain.StreamEnvelope{
+					Event:          "context.compressed",
+					ConversationID: conversationID,
+					MessageID:      agentMsg.ID,
+					AgentID:        agent.ID,
+					TaskRunID:      run.ID,
+					Data: map[string]any{
+						"kind":             "context_compressed",
+						"compressed_count": res.CompressedCount,
+						"before_runes":     res.BeforeRunes,
+						"after_runes":      res.AfterRunes,
+						"summary":          res.RollingSummary,
+					},
+				})
+			}
 		}()
 	}
 

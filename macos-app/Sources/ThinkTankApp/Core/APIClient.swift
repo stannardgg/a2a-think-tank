@@ -109,6 +109,16 @@ private struct SendMessageRequest: Encodable {
     }
 }
 
+private struct BranchConversationRequest: Encodable {
+    let messageID: String
+    let targetAgentID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case targetAgentID = "target_agent_id"
+    }
+}
+
 private struct CreateGroupRequest: Encodable {
     let title: String
     let groupMode: String
@@ -164,13 +174,29 @@ private struct UpdateMemoryRequest: Encodable {
 
 final class APIClient: Sendable {
     let baseURL: URL
+    let authToken: String
 
-    init(port: Int) {
+    init(port: Int, authToken: String = "") {
         self.baseURL = URL(string: "http://127.0.0.1:\(port)/api/v1")!
+        self.authToken = authToken
     }
 
     func attachmentContentURL(id: String) -> URL {
-        baseURL.appendingPathComponent("attachments/\(id)/content")
+        let base = baseURL.appendingPathComponent("attachments/\(id)/content")
+        guard !authToken.isEmpty, var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        comps.queryItems = [URLQueryItem(name: "token", value: authToken)]
+        return comps.url ?? base
+    }
+
+    private func makeRequest(url: URL, method: String = "GET") -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        return req
     }
 
     func fetchHealth() async throws -> HealthResponse {
@@ -301,14 +327,14 @@ final class APIClient: Sendable {
             items.append(URLQueryItem(name: "conversation_id", value: conversationID))
         }
         comps.queryItems = items
-        let (data, response) = try await URLSession.shared.data(from: comps.url!)
+        let req = makeRequest(url: comps.url!)
+        let (data, response) = try await URLSession.shared.data(for: req)
         try validateHTTP(response: response, data: data)
         return try JSONDecoder().decode(QARunListResponse.self, from: data).items
     }
 
     func abortQARun(id: String, reason: String = "用户手动触发紧急熔断") async throws {
-        var req = URLRequest(url: baseURL.appendingPathComponent("qa/runs/\(id)/abort"))
-        req.httpMethod = "POST"
+        var req = makeRequest(url: baseURL.appendingPathComponent("qa/runs/\(id)/abort"), method: "POST")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["reason": reason])
         let (data, response) = try await URLSession.shared.data(for: req)
@@ -326,8 +352,7 @@ final class APIClient: Sendable {
     }
 
     func respondHarnessApproval(id: String, decision: String, reason: String = "") async throws {
-        var req = URLRequest(url: baseURL.appendingPathComponent("harness/approvals/\(id)"))
-        req.httpMethod = "POST"
+        var req = makeRequest(url: baseURL.appendingPathComponent("harness/approvals/\(id)"), method: "POST")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(HarnessApprovalRequest(decision: decision, reason: reason))
         let (data, response) = try await URLSession.shared.data(for: req)
@@ -341,7 +366,8 @@ final class APIClient: Sendable {
             items.append(URLQueryItem(name: "conversation_id", value: conversationID))
         }
         comps.queryItems = items
-        let (data, response) = try await URLSession.shared.data(from: comps.url!)
+        let req = makeRequest(url: comps.url!)
+        let (data, response) = try await URLSession.shared.data(for: req)
         try validateHTTP(response: response, data: data)
         return try JSONDecoder().decode(ToolExecutionListResponse.self, from: data).items
     }
@@ -395,6 +421,14 @@ final class APIClient: Sendable {
 
     func getOrCreateDirectConversation(agentID: String) async throws -> ConversationModel {
         try await request("POST", path: "conversations/direct", body: ["agent_id": agentID])
+    }
+
+    func branchConversation(conversationID: String, messageID: String, targetAgentID: String? = nil) async throws -> ConversationModel {
+        try await request(
+            "POST",
+            path: "conversations/\(conversationID)/branch",
+            body: BranchConversationRequest(messageID: messageID, targetAgentID: targetAgentID)
+        )
     }
 
     func listMessages(conversationID: String) async throws -> [MessageModel] {
@@ -467,8 +501,7 @@ final class APIClient: Sendable {
         body.append(fileData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
 
-        var req = URLRequest(url: baseURL.appendingPathComponent("attachments"))
-        req.httpMethod = "POST"
+        var req = makeRequest(url: baseURL.appendingPathComponent("attachments"), method: "POST")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
@@ -602,7 +635,8 @@ final class APIClient: Sendable {
         if !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
         if !items.isEmpty { comps.queryItems = items }
 
-        let (data, response) = try await URLSession.shared.data(from: comps.url!)
+        let req = makeRequest(url: comps.url!)
+        let (data, response) = try await URLSession.shared.data(for: req)
         try validateHTTP(response: response, data: data)
         return try JSONDecoder().decode(MemoryListResponse.self, from: data).items
     }
@@ -642,8 +676,7 @@ final class APIClient: Sendable {
     }
 
     private func requestNoContent(_ method: String, path: String) async throws {
-        var req = URLRequest(url: baseURL.appendingPathComponent(path))
-        req.httpMethod = method
+        let req = makeRequest(url: baseURL.appendingPathComponent(path), method: method)
         let (data, response) = try await URLSession.shared.data(for: req)
         try validateHTTP(response: response, data: data)
     }
@@ -654,8 +687,7 @@ final class APIClient: Sendable {
         body: Body?
     ) async throws -> Output {
         let url = baseURL.appendingPathComponent(path)
-        var req = URLRequest(url: url)
-        req.httpMethod = method
+        var req = makeRequest(url: url, method: method)
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONEncoder().encode(body)

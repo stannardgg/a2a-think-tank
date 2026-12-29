@@ -35,8 +35,9 @@ struct ThinkTankApp: App {
                 }
                 .onChange(of: sidecar.port) { _, newPort in
                     if let port = newPort {
-                        wsClient.connect(port: port)
-                        vm.bind(port: port)
+                        let token = sidecar.authToken
+                        wsClient.connect(port: port, authToken: token)
+                        vm.bind(port: port, authToken: token)
                     }
                 }
         }
@@ -130,6 +131,18 @@ struct MainContentView: View {
                 vm.inspectingCardAgent = nil
             }
         }
+        .sheet(item: $vm.profileAgent) { agent in
+            AgentProfileSheetView(
+                agent: agent,
+                onEdit: {
+                    vm.profileAgent = nil
+                    vm.openEditAgent(agent)
+                },
+                onClose: {
+                    vm.profileAgent = nil
+                }
+            )
+        }
     }
 
     private var sidebarView: some View {
@@ -169,6 +182,30 @@ struct MainContentView: View {
                                 Divider()
                                 Button("删除群聊", role: .destructive) {
                                     Task { await vm.deleteGroup(group) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !vm.branchedConversations.isEmpty {
+                    Section("分支对话") {
+                        ForEach(vm.branchedConversations) { branch in
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 22)
+                                    .accessibilityHidden(true)
+                                Text(branch.title)
+                                    .font(.body)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .tag(SidebarSelection.branch(branch.id))
+                            .contextMenu {
+                                Button("删除分支对话", role: .destructive) {
+                                    Task { await vm.deleteBranchedConversation(branch) }
                                 }
                             }
                         }
@@ -218,6 +255,7 @@ struct MainContentView: View {
                     } label: {
                         Label("新建 Agent", systemImage: "plus")
                     }
+                    .accessibilityLabel("新建 Agent 或导入测试套件")
                     .help("新建 Agent、管理测试 Agent 套件或创建 Mac 操作助手")
 
                     Button {
@@ -225,6 +263,7 @@ struct MainContentView: View {
                     } label: {
                         Label("新建群聊", systemImage: "person.3.sequence.fill")
                     }
+                    .accessibilityLabel("新建群聊")
                     .help("创建多 Agent 群聊")
                     .disabled(vm.agents.isEmpty)
                 }
@@ -235,12 +274,15 @@ struct MainContentView: View {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
                 Text(statusSummary)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("后端连接状态：\(statusSummary)")
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }

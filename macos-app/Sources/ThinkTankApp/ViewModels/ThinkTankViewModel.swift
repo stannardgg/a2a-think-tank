@@ -3,21 +3,31 @@ import Foundation
 enum SidebarSelection: Hashable {
     case agent(String)
     case group(String)
+    case branch(String)
 }
 
 @MainActor
 final class ThinkTankViewModel: ObservableObject {
     @Published var agents: [AgentModel] = []
     @Published var groupConversations: [ConversationModel] = []
+    @Published var branchedConversations: [ConversationModel] = []
     @Published var selection: SidebarSelection?
     @Published var currentConversation: ConversationModel?
     @Published var messages: [MessageModel] = []
     @Published var draftText: String = ""
+    @Published var replyingToMessage: MessageModel?
+    @Published var copiedMessageID: String?
     @Published var pendingAttachments: [AttachmentModel] = []
     @Published var uploadingAttachmentCount: Int = 0
     @Published var lastRecalledMemories: [MemoryModel] = []
     @Published var isStreaming: Bool = false
     @Published var errorMessage: String?
+    @Published var contextCompressedNotice: String?
+
+    // Message collapse & live-processing auto-compression state
+    @Published var collapsedMessageIDs: Set<String> = []
+    @Published var activeStreamingTurnMessageIDs: Set<String> = []
+    @Published var bypassAutoCompressMessageIDs: Set<String> = []
 
     // Modal sheet states
     @Published var showAgentForm: Bool = false
@@ -29,6 +39,7 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var showHarnessInspector: Bool = false
     @Published var showQASuiteManager: Bool = false
     @Published var inspectingCardAgent: AgentModel?
+    @Published var profileAgent: AgentModel?
 
     // QA presets suite & governance state
     @Published var qaPresets: [QAPresetItem] = []
@@ -105,8 +116,8 @@ final class ThinkTankViewModel: ObservableObject {
         api?.attachmentContentURL(id: id)
     }
 
-    func bind(port: Int) {
-        self.api = APIClient(port: port)
+    func bind(port: Int, authToken: String = "") {
+        self.api = APIClient(port: port, authToken: authToken)
         Task {
             await loadInitialData()
         }
@@ -145,6 +156,7 @@ final class ThinkTankViewModel: ObservableObject {
         do {
             let all = try await api.listConversations()
             groupConversations = all.filter(\.isGroup)
+            branchedConversations = all.filter { !$0.isGroup && $0.title.contains(" · ") }
         } catch {
             errorMessage = "加载群聊列表失败: \(error.localizedDescription)"
         }
@@ -161,6 +173,8 @@ final class ThinkTankViewModel: ObservableObject {
     func applySelection(_ newSelection: SidebarSelection?) async {
         selection = newSelection
         pendingAttachments = []
+        replyingToMessage = nil
+        contextCompressedNotice = nil
         lastRecalledMemories = []
         errorMessage = nil
 
@@ -188,13 +202,28 @@ final class ThinkTankViewModel: ObservableObject {
                     }
                     conv = found
                 }
+            case .branch(let branchID):
+                if let found = branchedConversations.first(where: { $0.id == branchID }) {
+                    conv = found
+                } else {
+                    await refreshGroups()
+                    guard !Task.isCancelled, selection == newSelection else { return }
+                    guard let found = branchedConversations.first(where: { $0.id == branchID }) else {
+                        currentConversation = nil
+                        messages = []
+                        return
+                    }
+                    conv = found
+                }
             }
             guard !Task.isCancelled, selection == newSelection else { return }
             currentConversation = conv
             let loadedMessages = try await api.listMessages(conversationID: conv.id)
             guard !Task.isCancelled, selection == newSelection else { return }
             messages = loadedMessages
-            isStreaming = loadedMessages.contains { $0.status == "streaming" }
+            activeStreamingTurnMessageIDs = Set(loadedMessages.filter(\.isProcessing).map(\.id))
+            bypassAutoCompressMessageIDs.removeAll()
+            syncStreamingState()
             let autoApprove = (try? await api.getSessionHarnessMode(conversationID: conv.id)) ?? false
             guard !Task.isCancelled, selection == newSelection else { return }
             sessionAutoApprove = autoApprove
@@ -202,7 +231,19 @@ final class ThinkTankViewModel: ObservableObject {
             return
         } catch {
             guard !Task.isCancelled, selection == newSelection else { return }
-            errorMessage = "加载会话失败: \(error.localizedDescription)"
+            let nsErr = error as NSError
+            if nsErr.domain == "ThinkTankAPI" && nsErr.code == 404 {
+                currentConversation = nil
+                messages = []
+                activeStreamingTurnMessageIDs.removeAll()
+                bypassAutoCompressMessageIDs.removeAll()
+                isStreaming = false
+                selection = nil
+                errorMessage = "该会话不存在或已被删除"
+                await refreshGroups()
+            } else {
+                errorMessage = "加载会话失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -216,6 +257,26 @@ final class ThinkTankViewModel: ObservableObject {
     func openEditAgent(_ agent: AgentModel) {
         editingAgent = agent
         showAgentForm = true
+    }
+
+    func openAgentProfile(agentID: String) {
+        if let agent = agents.first(where: { $0.id == agentID }) {
+            profileAgent = agent
+        }
+    }
+
+    func openDirectChat(withAgentID agentID: String) {
+        guard agents.contains(where: { $0.id == agentID }) else { return }
+        select(.agent(agentID))
+    }
+
+    func handleAgentAvatarTap(agentID: String?) {
+        guard let agentID, !agentID.isEmpty else { return }
+        if currentConversation?.isGroup == true {
+            openDirectChat(withAgentID: agentID)
+        } else {
+            openAgentProfile(agentID: agentID)
+        }
     }
 
     func discoverRemoteAgent(endpointURL: String, authHeader: String) async throws -> DiscoverAgentResponse {
@@ -377,6 +438,153 @@ final class ThinkTankViewModel: ObservableObject {
         }
     }
 
+    func deleteBranchedConversation(_ conv: ConversationModel) async {
+        guard let api else { return }
+        do {
+            try await api.deleteConversation(id: conv.id)
+            if selection == .branch(conv.id) {
+                selection = nil
+                currentConversation = nil
+                messages = []
+            }
+            await refreshGroups()
+        } catch {
+            errorMessage = "删除分支对话失败: \(error.localizedDescription)"
+        }
+    }
+
+    func branchFromMessage(_ message: MessageModel) async {
+        guard let conv = currentConversation, let api else { return }
+        do {
+            let targetAgentID: String?
+            if let senderID = message.senderAgentID, !senderID.isEmpty {
+                targetAgentID = senderID
+            } else if conv.isGroup {
+                targetAgentID = conv.moderatorAgentID ?? conv.memberAgentIDs.first
+            } else {
+                targetAgentID = conv.memberAgentIDs.first
+            }
+            let branched = try await api.branchConversation(
+                conversationID: conv.id,
+                messageID: message.id,
+                targetAgentID: targetAgentID
+            )
+            if !branchedConversations.contains(where: { $0.id == branched.id }) {
+                branchedConversations.insert(branched, at: 0)
+            }
+            await applySelection(.branch(branched.id))
+        } catch {
+            errorMessage = "创建分支对话失败: \(error.localizedDescription)"
+        }
+    }
+
+    func startReply(to message: MessageModel) {
+        replyingToMessage = message
+        if let conv = currentConversation, conv.isGroup,
+           let agentID = message.senderAgentID,
+           let member = activeGroupMembers.first(where: { $0.id == agentID }) {
+            insertMention(agent: member)
+        }
+    }
+
+    func cancelReply() {
+        replyingToMessage = nil
+    }
+
+    func markMessageCopied(_ messageID: String) {
+        copiedMessageID = messageID
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, self.copiedMessageID == messageID else { return }
+            self.copiedMessageID = nil
+        }
+    }
+
+    func messageReplySnippet(_ message: MessageModel, maxLength: Int = 120) -> String {
+        let flat = message.displayText
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if flat.isEmpty { return "(无文本内容)" }
+        if flat.count <= maxLength { return flat }
+        return String(flat.prefix(maxLength)) + "…"
+    }
+
+    func messageSenderDisplayName(_ message: MessageModel) -> String {
+        message.senderType == "user" ? "我" : agentName(for: message.senderAgentID)
+    }
+
+    // MARK: - Message Collapse & Processing Auto-Compression
+
+    func isMessageCollapsed(_ messageID: String) -> Bool {
+        collapsedMessageIDs.contains(messageID)
+    }
+
+    func toggleMessageCollapsed(_ messageID: String) {
+        if collapsedMessageIDs.contains(messageID) {
+            collapsedMessageIDs.remove(messageID)
+        } else {
+            collapsedMessageIDs.insert(messageID)
+        }
+    }
+
+    var areAllMessagesCollapsed: Bool {
+        !messages.isEmpty && messages.allSatisfy { collapsedMessageIDs.contains($0.id) }
+    }
+
+    func collapseAllMessages() {
+        for msg in messages {
+            collapsedMessageIDs.insert(msg.id)
+        }
+    }
+
+    func expandAllMessages() {
+        for msg in messages {
+            collapsedMessageIDs.remove(msg.id)
+        }
+    }
+
+    func toggleCollapseAllMessages() {
+        if areAllMessagesCollapsed {
+            expandAllMessages()
+        } else {
+            collapseAllMessages()
+        }
+    }
+
+    func isMessageAutoCompressed(_ message: MessageModel) -> Bool {
+        guard message.senderType != "user" else { return false }
+        guard !collapsedMessageIDs.contains(message.id) else { return false }
+        guard !bypassAutoCompressMessageIDs.contains(message.id) else { return false }
+        guard message.isLongOutput else { return false }
+        return message.isProcessing || (isStreaming && activeStreamingTurnMessageIDs.contains(message.id))
+    }
+
+    func isMessageInActiveStreamingTurn(_ message: MessageModel) -> Bool {
+        message.isProcessing || (isStreaming && activeStreamingTurnMessageIDs.contains(message.id))
+    }
+
+    func isAutoCompressBypassed(_ messageID: String) -> Bool {
+        bypassAutoCompressMessageIDs.contains(messageID)
+    }
+
+    func toggleBypassAutoCompress(_ messageID: String) {
+        if bypassAutoCompressMessageIDs.contains(messageID) {
+            bypassAutoCompressMessageIDs.remove(messageID)
+        } else {
+            bypassAutoCompressMessageIDs.insert(messageID)
+        }
+    }
+
+    private func syncStreamingState() {
+        let active = messages.contains { $0.isProcessing }
+        isStreaming = active
+        if !active {
+            activeStreamingTurnMessageIDs.removeAll()
+            bypassAutoCompressMessageIDs.removeAll()
+        }
+    }
+
     // MARK: - Attachments & Messaging
 
     func uploadFiles(_ urls: [URL]) async {
@@ -449,17 +657,28 @@ final class ThinkTankViewModel: ObservableObject {
     }
 
     func sendMessage() async {
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attIDs = pendingAttachments.map { $0.id }
-        guard (!text.isEmpty || !attIDs.isEmpty), let conv = currentConversation, let api else { return }
+        guard (!rawText.isEmpty || !attIDs.isEmpty), let conv = currentConversation, let api else { return }
+
+        let savedReply = replyingToMessage
+        let outgoingText: String
+        if let replyMsg = savedReply {
+            let sender = messageSenderDisplayName(replyMsg)
+            let snippet = messageReplySnippet(replyMsg, maxLength: 180)
+            outgoingText = "> 回复 \(sender)：\(snippet)\n\n\(rawText)"
+        } else {
+            outgoingText = rawText
+        }
 
         let savedAttachments = pendingAttachments
         draftText = ""
+        replyingToMessage = nil
         pendingAttachments = []
         errorMessage = nil
 
         do {
-            let result = try await api.sendMessage(conversationID: conv.id, text: text, attachmentIDs: attIDs)
+            let result = try await api.sendMessage(conversationID: conv.id, text: outgoingText, attachmentIDs: attIDs)
             // Guard against WebSocket events arriving before the HTTP response:
             // insert userMessage ahead of any already-created agent message and skip duplicates.
             let agentIDs = Set(result.agentMessages.map(\.message.id))
@@ -474,11 +693,15 @@ final class ThinkTankViewModel: ObservableObject {
                 if !messages.contains(where: { $0.id == ref.message.id }) {
                     messages.append(ref.message)
                 }
+                if ref.message.isProcessing {
+                    activeStreamingTurnMessageIDs.insert(ref.message.id)
+                }
             }
             lastRecalledMemories = result.recalledMemories ?? []
-            isStreaming = messages.contains { $0.status == "streaming" }
+            syncStreamingState()
         } catch {
-            draftText = text
+            draftText = rawText
+            replyingToMessage = savedReply
             pendingAttachments = savedAttachments
             errorMessage = error.localizedDescription
         }
@@ -488,6 +711,8 @@ final class ThinkTankViewModel: ObservableObject {
         guard let conv = currentConversation, let api else { return }
         do {
             try await api.cancelAll(conversationID: conv.id)
+            activeStreamingTurnMessageIDs.removeAll()
+            bypassAutoCompressMessageIDs.removeAll()
             isStreaming = false
         } catch {
             errorMessage = "停止生成失败: \(error.localizedDescription)"
@@ -498,7 +723,22 @@ final class ThinkTankViewModel: ObservableObject {
         guard let convID = env.conversationID, convID == currentConversation?.id else { return }
 
         if env.event == "round.done" {
-            isStreaming = messages.contains { $0.status == "streaming" }
+            syncStreamingState()
+            return
+        }
+
+        if env.event == "context.compressed" {
+            let count = env.data?.compressedCount ?? 0
+            let before = env.data?.beforeRunes ?? 0
+            let after = env.data?.afterRunes ?? 0
+            let saved = max(0, before - after)
+            if count > 0 && saved > 0 {
+                contextCompressedNotice = "上下文过长，已自动压缩较早的 \(count) 条消息（约压缩 \(saved) 字）"
+            } else if saved > 0 {
+                contextCompressedNotice = "上下文过长，已自动压缩早期内容（约压缩 \(saved) 字）"
+            } else {
+                contextCompressedNotice = "上下文过长，已自动压缩较早对话摘要"
+            }
             return
         }
 
@@ -514,6 +754,7 @@ final class ThinkTankViewModel: ObservableObject {
                 status: "streaming"
             )
             messages.append(dynamicMsg)
+            activeStreamingTurnMessageIDs.insert(msgID)
             idx = messages.count - 1
         }
         guard let messageIdx = idx else { return }
@@ -521,18 +762,31 @@ final class ThinkTankViewModel: ObservableObject {
         switch env.event {
         case "message.start":
             messages[messageIdx].status = "streaming"
+            activeStreamingTurnMessageIDs.insert(msgID)
             isStreaming = true
         case "message.delta":
             if let delta = env.data?.delta {
                 messages[messageIdx].appendDelta(delta)
             }
+            if messages[messageIdx].isProcessing {
+                activeStreamingTurnMessageIDs.insert(msgID)
+                isStreaming = true
+            }
         case "harness.tool_event":
             if let toolEvent = env.data?.asHarnessToolEvent() {
                 messages[messageIdx].upsertToolEvent(toolEvent)
             }
+            if messages[messageIdx].isProcessing {
+                activeStreamingTurnMessageIDs.insert(msgID)
+                isStreaming = true
+            }
         case "qa.finding":
             if let finding = env.data?.finding {
                 messages[messageIdx].upsertQAFinding(finding)
+            }
+            if messages[messageIdx].isProcessing {
+                activeStreamingTurnMessageIDs.insert(msgID)
+                isStreaming = true
             }
         case "qa.governance":
             if let govEv = env.data?.asQAGovernanceEvent() {
@@ -541,18 +795,26 @@ final class ThinkTankViewModel: ObservableObject {
                     Task { await refreshQARuns() }
                 }
             }
+            if messages[messageIdx].isProcessing {
+                activeStreamingTurnMessageIDs.insert(msgID)
+                isStreaming = true
+            }
         case "message.status":
             if let st = env.data?.status {
                 messages[messageIdx].status = st
             }
+            if messages[messageIdx].isProcessing {
+                activeStreamingTurnMessageIDs.insert(msgID)
+            }
+            syncStreamingState()
         case "message.done":
             messages[messageIdx].status = env.data?.status ?? "completed"
             messages[messageIdx].latencyMS = env.data?.latencyMS
-            isStreaming = messages.contains { $0.status == "streaming" }
+            syncStreamingState()
         case "message.error":
             messages[messageIdx].status = "failed"
             messages[messageIdx].errorMessage = env.data?.error ?? "执行失败"
-            isStreaming = messages.contains { $0.status == "streaming" }
+            syncStreamingState()
         default:
             break
         }

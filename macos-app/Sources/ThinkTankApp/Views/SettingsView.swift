@@ -88,7 +88,7 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 560)
+        .frame(minWidth: 440, idealWidth: 540, maxWidth: 600)
     }
 
     private func applyPreset(_ provider: String) {

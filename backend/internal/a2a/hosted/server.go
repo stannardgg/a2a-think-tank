@@ -29,6 +29,9 @@ type Server struct {
 	handlers      map[string]http.Handler
 	history       map[string][]domain.LLMMessage // key: agentID + ":" + contextID
 	activeCancels map[a2a.TaskID]context.CancelFunc
+
+	MaxContextRunes int // triggers automatic in-context compression when history exceeds this rune budget
+	KeepRecentMsgs  int // number of recent messages preserved verbatim during compression
 }
 
 func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRunner ...*harness.Runner) *Server {
@@ -37,12 +40,14 @@ func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRu
 		runner = harnessRunner[0]
 	}
 	return &Server{
-		agentSvc:      agentSvc,
-		llm:           llm,
-		harnessRunner: runner,
-		handlers:      make(map[string]http.Handler),
-		history:       make(map[string][]domain.LLMMessage),
-		activeCancels: make(map[a2a.TaskID]context.CancelFunc),
+		agentSvc:        agentSvc,
+		llm:             llm,
+		harnessRunner:   runner,
+		handlers:        make(map[string]http.Handler),
+		history:         make(map[string][]domain.LLMMessage),
+		activeCancels:   make(map[a2a.TaskID]context.CancelFunc),
+		MaxContextRunes: 24000,
+		KeepRecentMsgs:  6,
 	}
 }
 
@@ -132,6 +137,156 @@ func (s *Server) appendHistory(key string, msgs ...domain.LLMMessage) {
 	}
 }
 
+func (s *Server) replaceHistory(key string, msgs []domain.LLMMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]domain.LLMMessage, len(msgs))
+	copy(cp, msgs)
+	s.history[key] = cp
+}
+
+type historyCompressionStats struct {
+	Compressed      bool
+	CompressedCount int
+	BeforeRunes     int
+	AfterRunes      int
+	Summary         string
+}
+
+func (s *Server) compactHistoryIfNeeded(ctx context.Context, key string, history []domain.LLMMessage, currentMsg domain.LLMMessage) ([]domain.LLMMessage, historyCompressionStats) {
+	budget := s.MaxContextRunes
+	if budget <= 0 {
+		budget = 24000
+	}
+	keep := s.KeepRecentMsgs
+	if keep < 2 {
+		keep = 2
+	}
+
+	totalRunes := countLLMMsgRunes(currentMsg)
+	for _, m := range history {
+		totalRunes += countLLMMsgRunes(m)
+	}
+	if totalRunes <= budget || len(history) <= 2 {
+		return history, historyCompressionStats{}
+	}
+
+	if keep >= len(history) {
+		keep = 2
+	}
+	for keep > 2 {
+		recentRunes := countLLMMsgRunes(currentMsg)
+		for _, m := range history[len(history)-keep:] {
+			recentRunes += countLLMMsgRunes(m)
+		}
+		if recentRunes <= budget*2/3 {
+			break
+		}
+		keep--
+	}
+
+	cut := len(history) - keep
+	if cut <= 0 {
+		return history, historyCompressionStats{}
+	}
+	older := history[:cut]
+	recent := history[cut:]
+
+	beforeRunes := 0
+	var transcript strings.Builder
+	for _, m := range older {
+		txt := extractLLMMsgText(m)
+		if txt == "" {
+			continue
+		}
+		beforeRunes += len([]rune(txt))
+		role := "用户"
+		if m.Role == "assistant" || m.Role == "agent" {
+			role = "助手"
+		} else if m.Role == "system" {
+			role = "历史摘要"
+		}
+		transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateHostedRunes(txt, 400)))
+	}
+
+	var summary string
+	if completer, ok := s.llm.(interface {
+		CompleteOnce(ctx context.Context, systemPrompt, userPrompt string) (string, error)
+	}); ok {
+		prompt := "请将以下较早的对话记录压缩为简洁、高密度的中文上下文摘要（保留关键事实、目标、约束、代码/文件结论与未决问题，不超过 500 字）：\n\n" + transcript.String()
+		if out, err := completer.CompleteOnce(ctx, "你是对话上下文压缩助手，只输出精炼摘要正文。", prompt); err == nil && strings.TrimSpace(out) != "" {
+			summary = strings.TrimSpace(out)
+		}
+	}
+	if summary == "" {
+		summary = buildHostedExtractiveSummary(older)
+	}
+
+	summaryMsg := domain.LLMMessage{
+		Role:  "system",
+		Parts: []domain.Part{{Kind: "text", Text: "[自动压缩的历史上下文摘要]\n" + summary}},
+	}
+	compacted := make([]domain.LLMMessage, 0, 1+len(recent))
+	compacted = append(compacted, summaryMsg)
+	compacted = append(compacted, recent...)
+	s.replaceHistory(key, compacted)
+
+	return compacted, historyCompressionStats{
+		Compressed:      true,
+		CompressedCount: len(older),
+		BeforeRunes:     beforeRunes,
+		AfterRunes:      len([]rune(summary)),
+		Summary:         summary,
+	}
+}
+
+func countLLMMsgRunes(m domain.LLMMessage) int {
+	n := 0
+	for _, p := range m.Parts {
+		if p.Text != "" {
+			n += len([]rune(p.Text))
+		}
+	}
+	return n
+}
+
+func extractLLMMsgText(m domain.LLMMessage) string {
+	var b strings.Builder
+	for _, p := range m.Parts {
+		if p.Text != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(p.Text)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateHostedRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+func buildHostedExtractiveSummary(msgs []domain.LLMMessage) string {
+	var segs []string
+	for _, m := range msgs {
+		txt := extractLLMMsgText(m)
+		if txt == "" {
+			continue
+		}
+		role := "用户"
+		if m.Role == "assistant" || m.Role == "agent" {
+			role = "助手"
+		}
+		segs = append(segs, role+"："+truncateHostedRunes(txt, 80))
+	}
+	return truncateHostedRunes(strings.Join(segs, "；"), 450)
+}
+
 func (s *Server) registerTaskCancel(taskID a2a.TaskID, cancel context.CancelFunc) {
 	if taskID == "" || cancel == nil {
 		return
@@ -204,14 +359,6 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 	histKey := e.agentID + ":" + reqCtx.ContextID
 	history := e.server.getHistory(histKey)
 	userMsg := domain.LLMMessage{Role: "user", Parts: userParts}
-	callMsgs := append(history, userMsg)
-
-	llmCfg := domain.LLMConfig{
-		Provider: agent.ModelProvider,
-		BaseURL:  agent.ModelBaseURL,
-		APIKey:   e.server.agentSvc.DecryptModelAPIKey(agent),
-		Model:    agent.ModelName,
-	}
 
 	var artifactID a2a.ArtifactID
 	var fullText strings.Builder
@@ -224,6 +371,28 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 			ev = a2a.NewArtifactUpdateEvent(reqCtx, artifactID, part)
 		}
 		return queue.Write(execCtx, ev)
+	}
+
+	var compStats historyCompressionStats
+	history, compStats = e.server.compactHistoryIfNeeded(execCtx, histKey, history, userMsg)
+	if compStats.Compressed {
+		_ = writeArtifactPart(a2a.DataPart{
+			Data: normalizeDataPartMap(map[string]any{
+				"kind":             "context_compressed",
+				"compressed_count": compStats.CompressedCount,
+				"before_runes":     compStats.BeforeRunes,
+				"after_runes":      compStats.AfterRunes,
+				"summary":          compStats.Summary,
+			}),
+		})
+	}
+	callMsgs := append(history, userMsg)
+
+	llmCfg := domain.LLMConfig{
+		Provider: agent.ModelProvider,
+		BaseURL:  agent.ModelBaseURL,
+		APIKey:   e.server.agentSvc.DecryptModelAPIKey(agent),
+		Model:    agent.ModelName,
 	}
 
 	// Harness execution path for laptop-control & A2A orchestration agents

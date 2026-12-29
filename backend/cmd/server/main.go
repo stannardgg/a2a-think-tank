@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,6 +83,15 @@ func main() {
 		log.Printf("warning: seed default QA agent suite failed: %v", err)
 	}
 
+	authToken := strings.TrimSpace(os.Getenv("THINKTANK_AUTH_TOKEN"))
+	if authToken == "" {
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			log.Fatalf("generate auth token: %v", err)
+		}
+		authToken = hex.EncodeToString(raw)
+	}
+
 	router := transporthttp.NewRouter(transporthttp.Dependencies{
 		DB:            db,
 		Hub:           hub,
@@ -90,6 +102,7 @@ func main() {
 		HarnessRunner: harnessRunner,
 		QAGovernance:  qaGovernance,
 		SettingRepo:   settingRepo,
+		AuthToken:     authToken,
 		Debug:         cfg.Debug,
 		Version:       appVersion,
 	})

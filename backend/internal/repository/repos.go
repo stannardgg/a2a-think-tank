@@ -93,6 +93,7 @@ func (r *ConversationRepo) FindDirectByAgentID(ctx context.Context, agentID stri
 	err := r.db.WithContext(ctx).
 		Joins("JOIN conversation_members cm ON cm.conversation_id = conversations.id").
 		Where("conversations.type = ? AND cm.agent_id = ?", domain.ConversationTypeDirect, agentID).
+		Order("conversations.created_at ASC").
 		Preload("Members").
 		First(&conv).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {

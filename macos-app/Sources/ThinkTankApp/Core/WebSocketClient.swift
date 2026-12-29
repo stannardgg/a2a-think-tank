@@ -8,10 +8,14 @@ final class WebSocketClient: ObservableObject {
     private var task: URLSessionWebSocketTask?
     private let session = URLSession(configuration: .default)
 
-    func connect(port: Int) {
+    func connect(port: Int, authToken: String = "") {
         disconnect()
         guard let url = URL(string: "ws://127.0.0.1:\(port)/api/v1/ws") else { return }
-        let wsTask = session.webSocketTask(with: url)
+        var req = URLRequest(url: url)
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        let wsTask = session.webSocketTask(with: req)
         self.task = wsTask
         wsTask.resume()
         isConnected = true

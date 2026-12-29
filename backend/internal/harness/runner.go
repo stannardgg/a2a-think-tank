@@ -205,6 +205,16 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 			return fullAssistantText.String(), ctx.Err()
 		}
 
+		if compacted, savedRunes := compactHarnessMessages(convoMsgs, maxHarnessContextRunes); savedRunes > 0 {
+			convoMsgs = compacted
+			emitDataPart(map[string]any{
+				"kind":         "context_compressed",
+				"before_runes": savedRunes,
+				"after_runes":  0,
+				"summary":      "多步工具执行上下文过长，已自动压缩早期工具输出",
+			})
+		}
+
 		streamReader, err := toolModel.Stream(ctx, convoMsgs)
 		if err != nil {
 			return fullAssistantText.String(), fmt.Errorf("harness llm stream (step %d): %w", step, err)
@@ -628,6 +638,55 @@ func (r *Runner) saveAuditUpdate(a *domain.ToolExecution) {
 	if r.execRepo != nil {
 		_ = r.execRepo.Update(context.Background(), a)
 	}
+}
+
+const maxHarnessContextRunes = 32000
+
+// compactHarnessMessages trims oversized earlier tool observations while keeping the system prompt,
+// initial user request, and the most recent 4 messages intact so multi-step ReAct loops never overflow context.
+func compactHarnessMessages(msgs []*schema.Message, budget int) ([]*schema.Message, int) {
+	if budget <= 0 || len(msgs) <= 6 {
+		return msgs, 0
+	}
+	total := 0
+	for _, m := range msgs {
+		if m != nil {
+			total += len([]rune(m.Content))
+		}
+	}
+	if total <= budget {
+		return msgs, 0
+	}
+
+	// Preserve leading system/user messages (up to index 2) and trailing 4 messages.
+	keepHead := 2
+	if keepHead > len(msgs)-4 {
+		keepHead = 1
+	}
+	keepTailStart := len(msgs) - 4
+
+	out := make([]*schema.Message, len(msgs))
+	copy(out, msgs)
+
+	saved := 0
+	for i := keepHead; i < keepTailStart; i++ {
+		m := out[i]
+		if m == nil || m.Role != schema.Tool {
+			continue
+		}
+		runes := []rune(m.Content)
+		if len(runes) <= 320 {
+			continue
+		}
+		cp := *m
+		cp.Content = string(runes[:240]) + "\n…[上下文自动压缩：早期工具输出已折叠，原长 " + fmt.Sprintf("%d", len(runes)) + " 字]"
+		out[i] = &cp
+		saved += len(runes) - len([]rune(cp.Content))
+		if total-saved <= budget*3/4 {
+			break
+		}
+	}
+	return out, saved
 }
 
 func mergeStreamChunks(chunks []*schema.Message, fallbackText string) (*schema.Message, error) {

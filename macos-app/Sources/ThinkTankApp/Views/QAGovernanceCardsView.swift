@@ -193,6 +193,7 @@ struct QAFindingCardView: View {
                     .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(ui.isExpanded ? "收起证据列表（共 \(finding.evidence.count) 条）" : "展开证据列表（共 \(finding.evidence.count) 条）")
             }
 
             if !finding.description.isEmpty {

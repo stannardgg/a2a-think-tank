@@ -416,6 +416,8 @@ struct AgentFormView: View {
                                                 .font(.caption)
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel("删除技能 \(sk.name)")
+                                        .help("删除该技能")
                                     }
                                 }
                             }
@@ -464,7 +466,7 @@ struct AgentFormView: View {
             }
         }
         .padding(20)
-        .frame(width: 580, height: 680)
+        .frame(minWidth: 480, idealWidth: 560, maxWidth: 640, minHeight: 420, idealHeight: 500, maxHeight: 680)
     }
 
     private func pickWorkingDirectory() {

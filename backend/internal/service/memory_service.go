@@ -30,6 +30,15 @@ type UpdateMemoryInput struct {
 	Importance *float64               `json:"importance,omitempty"`
 }
 
+// CompactResult describes the outcome of an automatic context compression pass.
+type CompactResult struct {
+	Compressed      bool   `json:"compressed"`
+	CompressedCount int    `json:"compressed_count"`
+	BeforeRunes     int    `json:"before_runes"`
+	AfterRunes      int    `json:"after_runes"`
+	RollingSummary  string `json:"rolling_summary"`
+}
+
 // MemoryService manages both short-term rolling summaries and long-term memory extraction/recall.
 type MemoryService struct {
 	memRepo  *repository.MemoryRepo
@@ -37,8 +46,9 @@ type MemoryService struct {
 	msgRepo  *repository.MessageRepo
 	llm      *llm.EinoProvider
 
-	SummaryThreshold int // trigger rolling summary when uncompressed messages exceed this
-	KeepRecentWindow int // number of most recent messages left uncompressed
+	SummaryThreshold     int // trigger rolling summary when uncompressed messages exceed this count
+	SummaryCharThreshold int // trigger rolling summary when uncompressed text exceeds this rune count
+	KeepRecentWindow     int // number of most recent messages left uncompressed
 }
 
 func NewMemoryService(
@@ -48,12 +58,13 @@ func NewMemoryService(
 	llmProvider *llm.EinoProvider,
 ) *MemoryService {
 	return &MemoryService{
-		memRepo:          memRepo,
-		convRepo:         convRepo,
-		msgRepo:          msgRepo,
-		llm:              llmProvider,
-		SummaryThreshold: 16,
-		KeepRecentWindow: 8,
+		memRepo:              memRepo,
+		convRepo:             convRepo,
+		msgRepo:              msgRepo,
+		llm:                  llmProvider,
+		SummaryThreshold:     16,
+		SummaryCharThreshold: 12000,
+		KeepRecentWindow:     8,
 	}
 }
 
@@ -149,15 +160,22 @@ func (s *MemoryService) BuildMemoryContext(ctx context.Context, agentID, convers
 }
 
 // MaybeUpdateRollingSummary compresses older conversation turns into conversations.rolling_summary
-// once the uncompressed message count exceeds SummaryThreshold.
+// once either the uncompressed message count exceeds SummaryThreshold or total text length exceeds SummaryCharThreshold.
 func (s *MemoryService) MaybeUpdateRollingSummary(ctx context.Context, conversationID string) error {
+	_, err := s.MaybeCompactContext(ctx, conversationID)
+	return err
+}
+
+// MaybeCompactContext checks whether the conversation's uncompressed history exceeds either the message count
+// or character length budget, and compresses older turns into conversations.rolling_summary when needed.
+func (s *MemoryService) MaybeCompactContext(ctx context.Context, conversationID string) (*CompactResult, error) {
 	conv, err := s.convRepo.GetByID(ctx, conversationID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	msgs, err := s.msgRepo.ListByConversation(ctx, conversationID, 500, 0)
+	msgs, err := s.msgRepo.ListByConversation(ctx, conversationID, domain.MaxPageLimit, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	startIdx := 0
@@ -171,16 +189,49 @@ func (s *MemoryService) MaybeUpdateRollingSummary(ctx context.Context, conversat
 	}
 
 	uncompressed := msgs[startIdx:]
-	if len(uncompressed) < s.SummaryThreshold {
-		return nil
+	if len(uncompressed) <= 2 {
+		return &CompactResult{Compressed: false, RollingSummary: conv.RollingSummary}, nil
 	}
 
-	cutCount := len(uncompressed) - s.KeepRecentWindow
+	totalRunes := 0
+	for _, m := range uncompressed {
+		totalRunes += len([]rune(extractPartsText(m.PartsJSON)))
+	}
+
+	exceedsCount := s.SummaryThreshold > 0 && len(uncompressed) >= s.SummaryThreshold
+	exceedsChars := s.SummaryCharThreshold > 0 && totalRunes >= s.SummaryCharThreshold
+	if !exceedsCount && !exceedsChars {
+		return &CompactResult{Compressed: false, RollingSummary: conv.RollingSummary}, nil
+	}
+
+	keep := s.KeepRecentWindow
+	if keep < 2 {
+		keep = 2
+	}
+	if keep >= len(uncompressed) {
+		keep = 2
+	}
+	// When triggered by character length, shrink kept window further if recent messages alone still exceed budget.
+	if exceedsChars && s.SummaryCharThreshold > 0 {
+		for keep > 2 {
+			recentRunes := 0
+			for _, m := range uncompressed[len(uncompressed)-keep:] {
+				recentRunes += len([]rune(extractPartsText(m.PartsJSON)))
+			}
+			if recentRunes <= s.SummaryCharThreshold*2/3 {
+				break
+			}
+			keep--
+		}
+	}
+
+	cutCount := len(uncompressed) - keep
 	if cutCount <= 0 {
-		return nil
+		return &CompactResult{Compressed: false, RollingSummary: conv.RollingSummary}, nil
 	}
 	toCompress := uncompressed[:cutCount]
 
+	beforeRunes := 0
 	var transcript strings.Builder
 	for _, m := range toCompress {
 		role := "用户"
@@ -189,12 +240,13 @@ func (s *MemoryService) MaybeUpdateRollingSummary(ctx context.Context, conversat
 		}
 		text := extractPartsText(m.PartsJSON)
 		if text != "" {
-			transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateRunes(text, 300)))
+			beforeRunes += len([]rune(text))
+			transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateRunes(text, 400)))
 		}
 	}
 
 	prompt := fmt.Sprintf(
-		"已有早期摘要：\n%s\n\n新增需要压缩的对话记录：\n%s\n\n请将上述内容合并压缩为简洁、信息密度高的中文摘要（保留关键事实、决策、约束与未决问题，不超过 300 字）。",
+		"已有早期摘要：\n%s\n\n新增需要压缩的对话记录：\n%s\n\n请将上述内容合并压缩为简洁、信息密度高的中文摘要（保留关键事实、决策、约束与未决问题，不超过 400 字）。",
 		conv.RollingSummary,
 		transcript.String(),
 	)
@@ -213,7 +265,16 @@ func (s *MemoryService) MaybeUpdateRollingSummary(ctx context.Context, conversat
 	lastID := toCompress[len(toCompress)-1].ID
 	conv.RollingSummary = newSummary
 	conv.SummaryUptoMsgID = &lastID
-	return s.convRepo.Update(ctx, conv)
+	if err := s.convRepo.Update(ctx, conv); err != nil {
+		return nil, err
+	}
+	return &CompactResult{
+		Compressed:      true,
+		CompressedCount: len(toCompress),
+		BeforeRunes:     beforeRunes,
+		AfterRunes:      len([]rune(newSummary)),
+		RollingSummary:  newSummary,
+	}, nil
 }
 
 // ExtractAndStoreFromTurn extracts durable long-term facts/preferences from a completed turn

@@ -91,6 +91,8 @@ struct MemoryManagerView: View {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("删除记忆")
+                            .help("删除该条长期记忆")
                         }
                         .padding(.vertical, 4)
                     }
@@ -149,7 +151,7 @@ struct MemoryManagerView: View {
             }
         }
         .padding(20)
-        .frame(width: 660, height: 520)
+        .frame(minWidth: 520, idealWidth: 620, maxWidth: 740, minHeight: 400, idealHeight: 480, maxHeight: 620)
     }
 
     private func scopeLabel(_ scope: String) -> String {

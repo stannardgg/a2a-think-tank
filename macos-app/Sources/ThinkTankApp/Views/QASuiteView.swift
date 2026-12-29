@@ -117,7 +117,7 @@ struct QASuiteView: View {
             }
         }
         .padding(20)
-        .frame(width: 840, height: 660)
+        .frame(minWidth: 620, idealWidth: 740, maxWidth: 860, minHeight: 440, idealHeight: 500, maxHeight: 680)
         .onAppear {
             ui.load(from: vm.qaGuardrails)
             Task {

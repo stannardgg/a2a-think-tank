@@ -285,3 +285,181 @@ func TestMessageTextLengthLimit(t *testing.T) {
 		t.Fatalf("expected 400 for %d-rune message, got %d: %s", domain.MaxMessageTextRunes+1, w.Code, w.Body.String())
 	}
 }
+
+func TestCORSAndLocalAuthHardening(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := repository.OpenSQLite(filepath.Join(tmpDir, "sec.db"), false)
+	if err != nil {
+		t.Fatalf("OpenSQLite failed: %v", err)
+	}
+	settingRepo := repository.NewSettingRepo(db)
+	hub := ws.NewHub()
+	const token = "super-secret-local-token-123456"
+
+	router := transporthttp.NewRouter(transporthttp.Dependencies{
+		DB:          db,
+		Hub:         hub,
+		SettingRepo: settingRepo,
+		AuthToken:   token,
+	})
+
+	// 1. Health endpoint remains accessible without auth token
+	w := doReq(router, http.MethodGet, "/api/v1/health", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /health without token, got %d", w.Code)
+	}
+
+	// 2. Protected API rejects missing or wrong token with 401
+	w = doReq(router, http.MethodGet, "/api/v1/settings", nil)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d: %s", w.Code, w.Body.String())
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got %d", w.Code)
+	}
+
+	// 3. Valid Bearer token succeeds
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer token, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 4. External Origin is blocked with 403 and no wildcard ACAO header is returned
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	req.Header.Set("Authorization", "Bearer "+token)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for external Origin, got %d", w.Code)
+	}
+	if acao := w.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected empty ACAO for blocked Origin, got %q", acao)
+	}
+
+	// 5. Loopback Origin is allowed and echoed (never "*")
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:5173")
+	req.Header.Set("Authorization", "Bearer "+token)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for loopback Origin, got %d", w.Code)
+	}
+	if acao := w.Header().Get("Access-Control-Allow-Origin"); acao != "http://127.0.0.1:5173" {
+		t.Fatalf("expected echoed loopback ACAO, got %q", acao)
+	}
+}
+
+func TestBranchConversationFromMessage(t *testing.T) {
+	env := setupValidationEnv(t)
+	ctx := context.Background()
+
+	agentA, err := env.agentSvc.Create(ctx, service.CreateAgentInput{
+		Name:         "架构专家A",
+		Type:         domain.AgentTypeHosted,
+		SystemPrompt: "A",
+	})
+	if err != nil {
+		t.Fatalf("create agentA: %v", err)
+	}
+	agentB, err := env.agentSvc.Create(ctx, service.CreateAgentInput{
+		Name:         "安全专家B",
+		Type:         domain.AgentTypeHosted,
+		SystemPrompt: "B",
+	})
+	if err != nil {
+		t.Fatalf("create agentB: %v", err)
+	}
+
+	group, err := env.chatSvc.CreateGroupConversation(ctx, service.CreateGroupInput{
+		Title:     "评审群",
+		GroupMode: domain.GroupModeBroadcast,
+		MemberIDs: []string{agentA.ID, agentB.ID},
+	})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+
+	base := time.Now().Add(-5 * time.Minute)
+	m1 := &domain.Message{
+		ID:             "msg_grp_1",
+		ConversationID: group.ID,
+		SenderType:     domain.SenderTypeUser,
+		PartsJSON:      `[{"kind":"text","text":"请评估这个方案"}]`,
+		Status:         domain.MessageStatusCompleted,
+		CreatedAt:      base,
+	}
+	m2 := &domain.Message{
+		ID:             "msg_grp_2",
+		ConversationID: group.ID,
+		SenderType:     domain.SenderTypeAgent,
+		SenderAgentID:  &agentB.ID,
+		PartsJSON:      `[{"kind":"text","text":"安全方面建议增加鉴权"}]`,
+		Status:         domain.MessageStatusCompleted,
+		CreatedAt:      base.Add(time.Second),
+	}
+	m3 := &domain.Message{
+		ID:             "msg_grp_3",
+		ConversationID: group.ID,
+		SenderType:     domain.SenderTypeAgent,
+		SenderAgentID:  &agentA.ID,
+		PartsJSON:      `[{"kind":"text","text":"后续补充消息"}]`,
+		Status:         domain.MessageStatusCompleted,
+		CreatedAt:      base.Add(2 * time.Second),
+	}
+	for _, m := range []*domain.Message{m1, m2, m3} {
+		if err := env.msgRepo.Create(ctx, m); err != nil {
+			t.Fatalf("seed msg %s: %v", m.ID, err)
+		}
+	}
+
+	// Branch from agentB's message in group chat -> creates a direct (private) conversation with agentB containing m1 & m2 only.
+	w := doReq(env.router, http.MethodPost, "/api/v1/conversations/"+group.ID+"/branch", map[string]any{
+		"message_id": m2.ID,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for branch, got %d: %s", w.Code, w.Body.String())
+	}
+	var branched domain.Conversation
+	if err := json.Unmarshal(w.Body.Bytes(), &branched); err != nil {
+		t.Fatalf("unmarshal branched conv: %v", err)
+	}
+	if branched.Type != domain.ConversationTypeDirect {
+		t.Fatalf("expected direct conversation type, got %q", branched.Type)
+	}
+	if len(branched.Members) != 1 || branched.Members[0].AgentID != agentB.ID {
+		t.Fatalf("expected single member agentB (%s), got %+v", agentB.ID, branched.Members)
+	}
+
+	// Verify branched conversation has exactly 2 messages (m1 and m2, NOT m3).
+	w = doReq(env.router, http.MethodGet, "/api/v1/conversations/"+branched.ID+"/messages", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for branched messages, got %d", w.Code)
+	}
+	var msgList struct {
+		Items []domain.Message `json:"items"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &msgList)
+	if len(msgList.Items) != 2 {
+		t.Fatalf("expected 2 copied messages in branch, got %d", len(msgList.Items))
+	}
+
+	// Nonexistent conversation or message returns 404
+	w = doReq(env.router, http.MethodPost, "/api/v1/conversations/conv_missing/branch", map[string]any{"message_id": m2.ID})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing conv, got %d", w.Code)
+	}
+	w = doReq(env.router, http.MethodPost, "/api/v1/conversations/"+group.ID+"/branch", map[string]any{"message_id": "msg_missing"})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing msg, got %d", w.Code)
+	}
+}

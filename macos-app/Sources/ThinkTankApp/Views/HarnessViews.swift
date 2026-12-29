@@ -345,6 +345,7 @@ struct ToolEventCardView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(shouldShowDetails ? "收起工具执行详情" : "展开工具执行详情")
                 .help(shouldShowDetails ? "收起详情" : "展开参数与输出")
             }
 
@@ -652,7 +653,7 @@ struct HarnessInspectorView: View {
             }
         }
         .padding(20)
-        .frame(width: 680, height: 540)
+        .frame(minWidth: 540, idealWidth: 640, maxWidth: 760, minHeight: 420, idealHeight: 490, maxHeight: 620)
         .onAppear {
             refreshAll()
         }

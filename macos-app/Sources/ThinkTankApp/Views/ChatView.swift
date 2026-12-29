@@ -159,11 +159,27 @@ struct ChatView: View {
 
     private func directHeaderBar(agent: AgentModel) -> some View {
         HStack(spacing: 12) {
-            Text(agent.name)
-                .font(.headline)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
+            Button {
+                vm.profileAgent = agent
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: agent.avatar.isEmpty ? "brain.head.profile" : agent.avatar)
+                        .font(.body)
+                        .foregroundStyle(.tint)
+                        .frame(width: 26, height: 26)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(Circle())
+                    Text(agent.name)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .accessibilityLabel("查看 \(agent.name) 的简介")
+            .help("点击查看 \(agent.name) 的简介")
 
             Spacer(minLength: 8)
 
@@ -193,6 +209,20 @@ struct ChatView: View {
     @ViewBuilder
     private func directActionButtons(agent: AgentModel, iconOnly: Bool) -> some View {
         HStack(spacing: 6) {
+            if !vm.messages.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.toggleCollapseAllMessages()
+                    }
+                } label: {
+                    Label(
+                        vm.areAllMessagesCollapsed ? "全部展开" : "全部收起",
+                        systemImage: vm.areAllMessagesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                    )
+                }
+                .help(vm.areAllMessagesCollapsed ? "展开当前会话的全部对话" : "收起当前会话的全部对话以减少显示长度")
+            }
+
             if isQAGovernedAgent(agent) {
                 Button {
                     vm.openQASuiteManager()
@@ -260,6 +290,20 @@ struct ChatView: View {
     @ViewBuilder
     private func directActionButtonsHybrid(agent: AgentModel) -> some View {
         HStack(spacing: 6) {
+            if !vm.messages.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.toggleCollapseAllMessages()
+                    }
+                } label: {
+                    Label(
+                        vm.areAllMessagesCollapsed ? "全部展开" : "全部收起",
+                        systemImage: vm.areAllMessagesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                    )
+                }
+                .help(vm.areAllMessagesCollapsed ? "展开当前会话的全部对话" : "收起当前会话的全部对话以减少显示长度")
+            }
+
             if isQAGovernedAgent(agent) {
                 Button {
                     vm.openQASuiteManager()
@@ -292,6 +336,19 @@ struct ChatView: View {
     private func directOverflowMenu(agent: AgentModel, includeAll: Bool) -> some View {
         Menu {
             if includeAll {
+                if !vm.messages.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            vm.toggleCollapseAllMessages()
+                        }
+                    } label: {
+                        Label(
+                            vm.areAllMessagesCollapsed ? "全部展开对话" : "全部收起对话",
+                            systemImage: vm.areAllMessagesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                        )
+                    }
+                }
+
                 if isQAGovernedAgent(agent) {
                     Button {
                         vm.openQASuiteManager()
@@ -397,6 +454,20 @@ struct ChatView: View {
                     .pickerStyle(.segmented)
                     .frame(width: 230)
 
+                    if !vm.messages.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                vm.toggleCollapseAllMessages()
+                            }
+                        } label: {
+                            Label(
+                                vm.areAllMessagesCollapsed ? "全部展开" : "全部收起",
+                                systemImage: vm.areAllMessagesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                            )
+                        }
+                        .help(vm.areAllMessagesCollapsed ? "展开当前群聊的全部对话" : "收起当前群聊的全部对话以减少显示长度")
+                    }
+
                     if hasQAMember {
                         Button {
                             vm.openQASuiteManager()
@@ -426,6 +497,20 @@ struct ChatView: View {
                     .pickerStyle(.menu)
                     .frame(width: 96)
 
+                    if !vm.messages.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                vm.toggleCollapseAllMessages()
+                            }
+                        } label: {
+                            Label(
+                                vm.areAllMessagesCollapsed ? "全部展开" : "全部收起",
+                                systemImage: vm.areAllMessagesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                            )
+                        }
+                        .help(vm.areAllMessagesCollapsed ? "展开当前群聊的全部对话" : "收起当前群聊的全部对话以减少显示长度")
+                    }
+
                     if hasQAMember {
                         Button {
                             vm.openQASuiteManager()
@@ -452,6 +537,18 @@ struct ChatView: View {
                         Text("轮流辩论").tag("round_robin")
                     }
                     Divider()
+                    if !vm.messages.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                vm.toggleCollapseAllMessages()
+                            }
+                        } label: {
+                            Label(
+                                vm.areAllMessagesCollapsed ? "全部展开对话" : "全部收起对话",
+                                systemImage: vm.areAllMessagesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                            )
+                        }
+                    }
                     if hasQAMember {
                         Button {
                             vm.openQASuiteManager()
@@ -539,6 +636,12 @@ struct ChatView: View {
                                 message: msg,
                                 agentName: vm.agentName(for: msg.senderAgentID),
                                 agentAvatar: vm.agentAvatar(for: msg.senderAgentID),
+                                isGroupConversation: conversation.isGroup,
+                                isCopied: vm.copiedMessageID == msg.id,
+                                isCollapsed: vm.isMessageCollapsed(msg.id),
+                                isAutoCompressed: vm.isMessageAutoCompressed(msg),
+                                isStreamingTurnActive: vm.isMessageInActiveStreamingTurn(msg),
+                                isAutoCompressBypassed: vm.isAutoCompressBypassed(msg.id),
                                 resolvingApprovalIDs: vm.resolvingApprovalIDs,
                                 attachmentURLProvider: { vm.attachmentURL(for: $0) },
                                 onApproveTool: { apprID in
@@ -549,6 +652,31 @@ struct ChatView: View {
                                 },
                                 onRejectTool: { apprID in
                                     Task { await vm.respondApproval(approvalID: apprID, decision: "reject") }
+                                },
+                                onCopy: {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(msg.displayText, forType: .string)
+                                    vm.markMessageCopied(msg.id)
+                                },
+                                onBranchFromHere: {
+                                    Task { await vm.branchFromMessage(msg) }
+                                },
+                                onReply: {
+                                    vm.startReply(to: msg)
+                                    composerUI.isComposerFocused = true
+                                },
+                                onAvatarTap: {
+                                    vm.handleAgentAvatarTap(agentID: msg.senderAgentID)
+                                },
+                                onToggleCollapse: {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        vm.toggleMessageCollapsed(msg.id)
+                                    }
+                                },
+                                onToggleAutoCompressBypass: {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        vm.toggleBypassAutoCompress(msg.id)
+                                    }
                                 }
                             )
                             .id(msg.id)
@@ -569,6 +697,28 @@ struct ChatView: View {
 
     private var composerBar: some View {
         VStack(spacing: 8) {
+            if let notice = vm.contextCompressedNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .foregroundStyle(.blue)
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("知道了") { vm.contextCompressedNotice = nil }
+                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭上下文自动压缩提示")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+            }
+
             if let err = vm.errorMessage {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -607,6 +757,40 @@ struct ChatView: View {
                 .padding(.top, 6)
             }
 
+            if let replyMsg = vm.replyingToMessage {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.accentColor)
+                        .frame(width: 3, height: 24)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("正在回复 \(vm.messageSenderDisplayName(replyMsg))")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.accentColor)
+                        Text(vm.messageReplySnippet(replyMsg, maxLength: 90))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        vm.cancelReply()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("取消回复")
+                    .help("取消引用回复")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+            }
+
             if !vm.pendingAttachments.isEmpty || vm.uploadingAttachmentCount > 0 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -641,6 +825,8 @@ struct ChatView: View {
                 }
                 .buttonStyle(.borderless)
                 .padding(.bottom, 5)
+                .accessibilityLabel("上传附件")
+                .accessibilityHint("选择图片或文档附件，也可直接拖拽文件到聊天框")
                 .help("选择图片或文档附件（也可直接拖拽文件到聊天框）")
 
                 ChatComposerTextView(
@@ -684,6 +870,7 @@ struct ChatView: View {
                     .buttonStyle(.borderedProminent)
                     .fixedSize()
                     .padding(.bottom, 2)
+                    .accessibilityLabel(conversation.isGroup ? "停止全员生成" : "停止生成")
                 } else {
                     Button {
                         Task { await vm.sendMessage() }
@@ -693,6 +880,7 @@ struct ChatView: View {
                     .buttonStyle(.borderedProminent)
                     .fixedSize()
                     .padding(.bottom, 2)
+                    .accessibilityLabel("发送消息")
                     .disabled(
                         vm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                         vm.pendingAttachments.isEmpty
@@ -766,6 +954,7 @@ struct ChatView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("移除附件 \(att.fileName)")
             .help("移除附件")
         }
         .padding(.horizontal, 8)
@@ -838,6 +1027,11 @@ struct ChatView: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(
+                hasCustomWorkspace
+                    ? "更改对话操作空间，当前为 \(abbreviatedPath(customPath))"
+                    : "设置对话专属操作空间，当前为 \(defaultDisplay)"
+            )
             .help(
                 hasCustomWorkspace
                     ? "当前对话本地操作空间：\(customPath)\n点击更换文件夹"
@@ -853,6 +1047,7 @@ struct ChatView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("在 Finder 中打开当前操作空间")
                 .help("在 Finder 中打开当前操作空间")
 
                 Button {
@@ -863,6 +1058,7 @@ struct ChatView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清除自定义操作空间")
                 .help("清除自定义目录，恢复默认操作空间")
             }
 
@@ -960,14 +1156,34 @@ struct MessageBubbleView: View {
     let message: MessageModel
     let agentName: String
     let agentAvatar: String
+    let isGroupConversation: Bool
+    let isCopied: Bool
+    let isCollapsed: Bool
+    let isAutoCompressed: Bool
+    let isStreamingTurnActive: Bool
+    let isAutoCompressBypassed: Bool
     let resolvingApprovalIDs: Set<String>
     let attachmentURLProvider: (String) -> URL?
     let onApproveTool: (String) -> Void
     let onApproveSessionTool: (String) -> Void
     let onRejectTool: (String) -> Void
+    let onCopy: () -> Void
+    let onBranchFromHere: () -> Void
+    let onReply: () -> Void
+    let onAvatarTap: () -> Void
+    let onToggleCollapse: () -> Void
+    let onToggleAutoCompressBypass: () -> Void
 
     private var isUser: Bool {
         message.senderType == "user"
+    }
+
+    private var showActionBar: Bool {
+        !isCollapsed && !isAutoCompressed && message.status != "streaming" && message.status != "pending"
+    }
+
+    private var canToggleBackToSummary: Bool {
+        !isUser && !isCollapsed && !isAutoCompressed && isAutoCompressBypassed && isStreamingTurnActive && message.isLongOutput
     }
 
     var body: some View {
@@ -975,130 +1191,629 @@ struct MessageBubbleView: View {
             if isUser {
                 Spacer(minLength: 80)
             } else {
-                Image(systemName: agentAvatar)
-                    .font(.body)
-                    .foregroundStyle(.tint)
-                    .frame(width: 24, height: 24)
-                    .background(Color.accentColor.opacity(0.12))
-                    .clipShape(Circle())
-                    .padding(.top, 2)
+                Button {
+                    onAvatarTap()
+                } label: {
+                    Image(systemName: agentAvatar)
+                        .font(.body)
+                        .foregroundStyle(.tint)
+                        .frame(width: 24, height: 24)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+                .accessibilityLabel(isGroupConversation ? "点击进入与 \(agentName) 的私聊" : "点击查看 \(agentName) 的简介")
+                .help(isGroupConversation ? "点击进入与 \(agentName) 的私聊" : "点击查看 \(agentName) 的简介")
             }
 
             VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(isUser ? "我" : agentName)
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                    if message.status == "streaming" {
-                        ProgressView().controlSize(.mini)
-                    } else if message.status == "canceled" {
-                        Text("已停止")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    } else if message.status == "input_required" {
-                        Text("需要你补充信息")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.blue.opacity(0.16))
-                            .foregroundStyle(.blue)
-                            .clipShape(Capsule())
-                    }
-                    if let ms = message.latencyMS, ms > 0 {
-                        Text("\(ms)ms")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
+                headerRow
+
+                if isCollapsed {
+                    collapsedMessageCard
+                } else if isAutoCompressed {
+                    autoCompressedSummaryCard
+                } else {
+                    expandedMessageContent
                 }
 
-                if !message.fileParts.isEmpty {
-                    VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
-                        ForEach(Array(message.fileParts.enumerated()), id: \.offset) { _, filePart in
-                            if filePart.isImage, let attID = filePart.attachmentID, let url = attachmentURLProvider(attID) {
-                                AsyncImage(url: url) { phase in
-                                    switch phase {
-                                    case .success(let image):
-                                        image
-                                            .resizable()
-                                            .scaledToFit()
-                                            .frame(maxWidth: 260, maxHeight: 200)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    default:
-                                        Label(filePart.name ?? "图片", systemImage: "photo")
-                                            .font(.caption)
-                                            .padding(8)
-                                            .background(Color.secondary.opacity(0.1))
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    }
-                                }
-                            } else {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "doc.text.fill")
-                                        .foregroundStyle(.tint)
-                                    Text(filePart.name ?? "附件")
-                                        .font(.caption)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.secondary.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                if showActionBar {
+                    HStack(spacing: 10) {
+                        if !message.displayText.isEmpty {
+                            Button {
+                                onCopy()
+                            } label: {
+                                Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                                    .font(.caption2)
+                                    .foregroundStyle(isCopied ? Color.green : Color.secondary)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isCopied ? "已复制消息内容" : "复制消息内容")
+                            .help("复制此消息文本")
                         }
-                    }
-                }
 
-                if !message.qaGovernanceEvents.isEmpty {
-                    QAGovernanceEventsView(events: message.qaGovernanceEvents)
-                }
-
-                if !message.toolEvents.isEmpty {
-                    let isActiveMsg = message.status == "streaming" || message.status == "pending"
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(message.toolEvents) { toolEv in
-                            ToolEventCardView(
-                                event: toolEv,
-                                isResolving: toolEv.approvalID.map { resolvingApprovalIDs.contains($0) } ?? false,
-                                isParentMessageActive: isActiveMsg,
-                                showInlineApprovalActions: false,
-                                attachmentURLProvider: attachmentURLProvider,
-                                onApprove: onApproveTool,
-                                onApproveSession: onApproveSessionTool,
-                                onReject: onRejectTool
-                            )
-                        }
-                    }
-                }
-
-                if !message.qaFindings.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(message.qaFindings) { finding in
-                            QAFindingCardView(finding: finding)
-                        }
-                    }
-                }
-
-                if !message.displayText.isEmpty || (message.status == "streaming" && message.toolEvents.isEmpty && message.qaFindings.isEmpty && message.qaGovernanceEvents.isEmpty) || message.status == "failed" {
-                    Group {
-                        if message.status == "failed" {
-                            Text(message.errorMessage ?? "执行失败")
-                                .foregroundStyle(.red)
-                        } else if message.displayText.isEmpty && message.status == "streaming" {
-                            Text("思考中…")
+                        Button {
+                            onBranchFromHere()
+                        } label: {
+                            Label(isGroupConversation ? "转私聊新对话" : "从此新建对话", systemImage: "arrow.triangle.branch")
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
-                        } else {
-                            Text(LocalizedStringKey(message.displayText))
-                                .textSelection(.enabled)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isGroupConversation ? "从此位置转入私聊新对话" : "从此位置新建分支对话")
+                        .help(isGroupConversation ? "从此位置开启与该专家的私聊新对话" : "从此位置创建新的分支对话")
+
+                        Button {
+                            onReply()
+                        } label: {
+                            Label("回复", systemImage: "arrowshape.turn.up.left")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("引用此消息进行回复")
+                        .help("从此消息进行回复")
+
+                        Button {
+                            onToggleCollapse()
+                        } label: {
+                            Label("收起", systemImage: "chevron.up")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起此对话消息")
+                        .help("收起此条对话以减少页面长度")
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(isUser ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding(.top, 1)
                 }
             }
 
             if !isUser { Spacer(minLength: 80) }
         }
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 6) {
+            if isUser {
+                collapseToggleButton
+            }
+
+            Text(isUser ? "我" : agentName)
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+
+            if message.status == "streaming" {
+                ProgressView().controlSize(.mini)
+            } else if message.status == "canceled" {
+                Text("已停止")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if message.status == "failed" {
+                Text("失败")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            } else if message.status == "input_required" {
+                Text("需要你补充信息")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.blue.opacity(0.16))
+                    .foregroundStyle(.blue)
+                    .clipShape(Capsule())
+            }
+
+            if let ms = message.latencyMS, ms > 0 {
+                Text("\(ms)ms")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            if isAutoCompressed {
+                Text("摘要模式")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.14))
+                    .foregroundStyle(Color.accentColor)
+                    .clipShape(Capsule())
+            } else if canToggleBackToSummary {
+                Button {
+                    onToggleAutoCompressBypass()
+                } label: {
+                    Label("恢复摘要", systemImage: "arrow.down.right.and.arrow.up.left")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("恢复为自动压缩摘要显示")
+            }
+
+            if !isUser {
+                collapseToggleButton
+            }
+        }
+    }
+
+    private var collapseToggleButton: some View {
+        Button {
+            onToggleCollapse()
+        } label: {
+            HStack(spacing: 2) {
+                Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(isCollapsed ? "展开" : "收起")
+                    .font(.caption2)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isCollapsed ? "展开此条对话" : "收起此条对话")
+        .help(isCollapsed ? "展开查看完整对话内容" : "收起此条对话以减少长度")
+    }
+
+    private var collapsedMessageCard: some View {
+        Button {
+            onToggleCollapse()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "text.alignleft")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Text(message.collapsedPreviewText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !message.toolEvents.isEmpty {
+                    Text("工具 \(message.toolEvents.count)")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.14))
+                        .foregroundStyle(.secondary)
+                        .clipShape(Capsule())
+                }
+
+                if !message.qaFindings.isEmpty {
+                    Text("发现 \(message.qaFindings.count)")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
+                }
+
+                if !message.fileParts.isEmpty {
+                    Text("附件 \(message.fileParts.count)")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.14))
+                        .foregroundStyle(Color.accentColor)
+                        .clipShape(Capsule())
+                }
+
+                if message.displayText.count >= 100 {
+                    Text("\(message.displayText.count)字")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(isUser ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.08))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 0.75)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("已收起的对话：\(message.collapsedPreviewText)，点击展开")
+        .help("点击展开此条对话")
+    }
+
+    private var autoCompressedSummaryCard: some View {
+        let completedTools = message.toolEvents.filter { $0.status == "completed" }.count
+        let runningTools = message.toolEvents.filter { $0.status == "running" }.count
+        let awaitingTools = message.toolEvents.filter { $0.status == "awaiting_approval" }.count
+        let failedTools = message.toolEvents.filter { $0.status == "failed" || $0.status == "blocked" }.count
+        let confirmedFindings = message.qaFindings.filter(\.isConfirmedDefect).count
+        let suspectedFindings = message.qaFindings.count - confirmedFindings
+        let latestTool = message.toolEvents.last(where: { $0.status == "awaiting_approval" || $0.status == "running" }) ?? message.toolEvents.last
+        let latestGovernance = message.qaGovernanceEvents.last
+        let excerpt = message.processingSummaryExcerpt
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                if message.isProcessing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(message.isProcessing
+                         ? "输出较长，处理中已自动压缩为摘要"
+                         : "本条已处理完成，等待本轮全部处理完后自动展开")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("全部处理完成后将自动展示所有过程与完整内容")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    onToggleAutoCompressBypass()
+                } label: {
+                    Label("展开过程", systemImage: "chevron.down")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("临时展开查看实时处理过程")
+            }
+
+            // Compact metrics pills
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if !message.toolEvents.isEmpty {
+                        let toolText: String = {
+                            var parts = ["已完成 \(completedTools)/\(message.toolEvents.count)"]
+                            if runningTools > 0 { parts.append("执行中 \(runningTools)") }
+                            if awaitingTools > 0 { parts.append("待确认 \(awaitingTools)") }
+                            if failedTools > 0 { parts.append("异常 \(failedTools)") }
+                            return "工具 \(parts.joined(separator: " · "))"
+                        }()
+                        Label(toolText, systemImage: "wrench.and.screwdriver")
+                            .font(.caption2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(awaitingTools > 0 ? Color.orange.opacity(0.16) : Color.secondary.opacity(0.12))
+                            .foregroundStyle(awaitingTools > 0 ? .orange : .secondary)
+                            .clipShape(Capsule())
+                    }
+
+                    if !message.qaGovernanceEvents.isEmpty {
+                        Label("治理阶段 \(message.qaGovernanceEvents.count)", systemImage: "shield.lefthalf.filled")
+                            .font(.caption2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.purple.opacity(0.12))
+                            .foregroundStyle(.purple)
+                            .clipShape(Capsule())
+                    }
+
+                    if !message.qaFindings.isEmpty {
+                        Label("确认 \(confirmedFindings) · 疑似 \(suspectedFindings)", systemImage: "exclamationmark.triangle")
+                            .font(.caption2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(confirmedFindings > 0 ? Color.red.opacity(0.14) : Color.orange.opacity(0.14))
+                            .foregroundStyle(confirmedFindings > 0 ? .red : .orange)
+                            .clipShape(Capsule())
+                    }
+
+                    if !message.displayText.isEmpty {
+                        Label("已输出 \(message.displayText.count) 字", systemImage: "doc.text")
+                            .font(.caption2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.12))
+                            .foregroundStyle(Color.accentColor)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+
+            if awaitingTools > 0 {
+                HStack(spacing: 5) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.caption2)
+                    Text("有 \(awaitingTools) 项操作等待批准，请在下方输入框上方确认")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(.orange)
+            }
+
+            if let tool = latestTool {
+                HStack(spacing: 6) {
+                    Text("当前步骤 #\(tool.stepIndex)")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                    Text(tool.displayName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.primary)
+                    if !tool.summary.isEmpty {
+                        Text(tool.summary)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            } else if let gov = latestGovernance, let stageName = gov.stageName ?? gov.summary, !stageName.isEmpty {
+                HStack(spacing: 6) {
+                    Text("最新阶段")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                    Text(stageName)
+                        .font(.caption2)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            if !excerpt.isEmpty {
+                Text(excerpt)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: .textBackgroundColor).opacity(0.65))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: 560, alignment: .leading)
+        .background(Color.accentColor.opacity(0.06))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private var expandedMessageContent: some View {
+        if !message.fileParts.isEmpty {
+            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+                ForEach(Array(message.fileParts.enumerated()), id: \.offset) { _, filePart in
+                    if filePart.isImage, let attID = filePart.attachmentID, let url = attachmentURLProvider(attID) {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: 260, maxHeight: 200)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            default:
+                                Label(filePart.name ?? "图片", systemImage: "photo")
+                                    .font(.caption)
+                                    .padding(8)
+                                    .background(Color.secondary.opacity(0.1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text.fill")
+                                .foregroundStyle(.tint)
+                            Text(filePart.name ?? "附件")
+                                .font(.caption)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+        }
+
+        if !message.qaGovernanceEvents.isEmpty {
+            QAGovernanceEventsView(events: message.qaGovernanceEvents)
+        }
+
+        if !message.toolEvents.isEmpty {
+            let isActiveMsg = message.status == "streaming" || message.status == "pending"
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(message.toolEvents) { toolEv in
+                    ToolEventCardView(
+                        event: toolEv,
+                        isResolving: toolEv.approvalID.map { resolvingApprovalIDs.contains($0) } ?? false,
+                        isParentMessageActive: isActiveMsg,
+                        showInlineApprovalActions: false,
+                        attachmentURLProvider: attachmentURLProvider,
+                        onApprove: onApproveTool,
+                        onApproveSession: onApproveSessionTool,
+                        onReject: onRejectTool
+                    )
+                }
+            }
+        }
+
+        if !message.qaFindings.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(message.qaFindings) { finding in
+                    QAFindingCardView(finding: finding)
+                }
+            }
+        }
+
+        if !message.displayText.isEmpty || (message.status == "streaming" && message.toolEvents.isEmpty && message.qaFindings.isEmpty && message.qaGovernanceEvents.isEmpty) || message.status == "failed" {
+            Group {
+                if message.status == "failed" {
+                    Text(message.errorMessage ?? "执行失败")
+                        .foregroundStyle(.red)
+                } else if message.displayText.isEmpty && message.status == "streaming" {
+                    Text("思考中…")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(LocalizedStringKey(message.displayText))
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(isUser ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
+struct AgentProfileSheetView: View {
+    let agent: AgentModel
+    let onEdit: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: agent.avatar.isEmpty ? "brain.head.profile" : agent.avatar)
+                    .font(.title2)
+                    .foregroundStyle(.tint)
+                    .frame(width: 44, height: 44)
+                    .background(Color.accentColor.opacity(0.14))
+                    .clipShape(Circle())
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(agent.name)
+                        .font(.title3.bold())
+                    HStack(spacing: 6) {
+                        Text(agent.isOrchestrator ? "总控编排 Agent" : "专家 Agent")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(agent.isOrchestrator ? Color.purple.opacity(0.15) : Color.accentColor.opacity(0.14))
+                            .foregroundStyle(agent.isOrchestrator ? .purple : .accentColor)
+                            .clipShape(Capsule())
+
+                        Text(agent.type == "remote" ? "远程 A2A" : "本地托管")
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.14))
+                            .foregroundStyle(.secondary)
+                            .clipShape(Capsule())
+
+                        if let modelBadge = agent.modelBadgeText {
+                            Text(modelBadge)
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.12))
+                                .foregroundStyle(.blue)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+
+                Spacer()
+
+                Button("关闭", action: onClose)
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("简介")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        Text(agent.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无简介" : agent.description)
+                            .font(.body)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if !agent.skills.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("擅长技能 (\(agent.skills.count))")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            ForEach(agent.skills) { skill in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(skill.name)
+                                        .font(.caption.bold())
+                                    if !skill.description.isEmpty {
+                                        Text(skill.description)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.secondary.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("能力与接入")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        Text("支持输入模态：\(agent.supportedInputModes.joined(separator: "、"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if agent.isHarnessEnabled, let cfg = agent.harnessConfig {
+                            Text("本机操作 Harness：已开启（\(cfg.policyDisplayName)，工具组：\(cfg.toolGroups.joined(separator: ", "))）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !agent.endpointURL.isEmpty {
+                            Text("A2A 端点：\(agent.endpointURL)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    if !agent.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("系统人设")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            Text(agent.systemPrompt)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.secondary.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("编辑配置", action: onEdit)
+                    .buttonStyle(.bordered)
+                Button("完成", action: onClose)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 420, idealWidth: 500, maxWidth: 580, minHeight: 340, idealHeight: 440, maxHeight: 560)
     }
 }
 
@@ -1130,7 +1845,7 @@ struct AgentCardInspectorView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .padding(20)
-        .frame(width: 560, height: 420)
+        .frame(minWidth: 440, idealWidth: 540, maxWidth: 640, minHeight: 340, idealHeight: 420, maxHeight: 520)
     }
 
     private func prettyJSON(_ raw: String) -> String {

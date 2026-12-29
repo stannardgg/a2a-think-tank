@@ -149,6 +149,6 @@ struct GroupFormView: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(minWidth: 440, idealWidth: 500, maxWidth: 560)
     }
 }

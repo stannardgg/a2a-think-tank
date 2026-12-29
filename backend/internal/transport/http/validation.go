@@ -1,8 +1,10 @@
 package http
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -102,4 +104,48 @@ func ensureConversationExists(c *gin.Context, chatSvc *service.ChatService, conv
 		return false
 	}
 	return true
+}
+
+// isAllowedLoopbackOrigin permits only local loopback browser origins (localhost / 127.0.0.1 / [::1]).
+func isAllowedLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+// authMiddleware enforces local Bearer token authentication on /api/v1 endpoints when authToken is configured.
+// Health checks and CORS preflight OPTIONS are exempt.
+func authMiddleware(authToken string) gin.HandlerFunc {
+	expected := strings.TrimSpace(authToken)
+	return func(c *gin.Context) {
+		if expected == "" {
+			c.Next()
+			return
+		}
+		if c.Request.Method == http.MethodOptions || c.Request.URL.Path == "/api/v1/health" {
+			c.Next()
+			return
+		}
+
+		provided := ""
+		if authHeader := strings.TrimSpace(c.GetHeader("Authorization")); len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			provided = strings.TrimSpace(authHeader[7:])
+		} else if headerToken := strings.TrimSpace(c.GetHeader("X-ThinkTank-Token")); headerToken != "" {
+			provided = headerToken
+		} else if queryToken := strings.TrimSpace(c.Query("token")); queryToken != "" {
+			provided = queryToken
+		}
+
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized: missing or invalid local auth token"})
+			return
+		}
+		c.Next()
+	}
 }

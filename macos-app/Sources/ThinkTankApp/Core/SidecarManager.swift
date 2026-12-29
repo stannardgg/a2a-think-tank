@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 @MainActor
 final class SidecarManager: ObservableObject {
@@ -11,6 +12,7 @@ final class SidecarManager: ObservableObject {
 
     @Published private(set) var state: State = .stopped
     @Published private(set) var port: Int?
+    @Published private(set) var authToken: String = ""
 
     private var process: Process?
     private var outputPipe: Pipe?
@@ -24,9 +26,15 @@ final class SidecarManager: ObservableObject {
             return
         }
 
+        let token = Self.generateAuthToken()
+        self.authToken = token
+
         let proc = Process()
         proc.executableURL = binaryURL
         proc.arguments = ["--host", "127.0.0.1", "--port", "0"]
+        var env = ProcessInfo.processInfo.environment
+        env["THINKTANK_AUTH_TOKEN"] = token
+        proc.environment = env
 
         let pipe = Pipe()
         proc.standardOutput = pipe
@@ -71,19 +79,29 @@ final class SidecarManager: ObservableObject {
         process = nil
         outputPipe = nil
         port = nil
+        authToken = ""
         state = .stopped
     }
 
     private func handleReady(port: Int) async {
         guard self.port == nil else { return }
         self.port = port
-        let client = APIClient(port: port)
+        let client = APIClient(port: port, authToken: authToken)
         do {
             let health = try await client.fetchHealth()
             self.state = .running(port: port, health: "\(health.service) \(health.version) (DB: \(health.database))")
         } catch {
             self.state = .failed("健康检查失败: \(error.localizedDescription)")
         }
+    }
+
+    nonisolated private static func generateAuthToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
     }
 
     private func resolveServerBinary() -> URL? {

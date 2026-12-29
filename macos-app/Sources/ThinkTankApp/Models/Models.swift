@@ -1114,6 +1114,89 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    var isProcessing: Bool {
+        status == "streaming" || status == "pending"
+    }
+
+    var processItemCount: Int {
+        toolEvents.count + qaGovernanceEvents.count + qaFindings.count
+    }
+
+    var textLineCount: Int {
+        let text = displayText
+        guard !text.isEmpty else { return 0 }
+        return text.reduce(1) { count, ch in
+            ch == "\n" ? count + 1 : count
+        }
+    }
+
+    /// Whether the message output is considered long enough to auto-compress into a live summary while processing.
+    var isLongOutput: Bool {
+        let charCount = displayText.count
+        let procCount = processItemCount
+        if procCount >= 3 { return true }
+        if charCount >= 450 { return true }
+        if textLineCount >= 10 { return true }
+        if procCount >= 1 && charCount >= 240 { return true }
+        if procCount >= 2 && charCount >= 120 { return true }
+        return false
+    }
+
+    var collapsedPreviewText: String {
+        let flat = displayText
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !flat.isEmpty {
+            if flat.count <= 90 { return flat }
+            return String(flat.prefix(90)) + "…"
+        }
+        if status == "failed" {
+            return errorMessage ?? "执行失败"
+        }
+        if !toolEvents.isEmpty {
+            if let last = toolEvents.last {
+                let tail = last.summary.isEmpty ? last.displayName : "\(last.displayName)：\(last.summary)"
+                return "共 \(toolEvents.count) 步工具操作（\(tail)）"
+            }
+            return "共 \(toolEvents.count) 步工具操作"
+        }
+        if !qaFindings.isEmpty {
+            return "共发现 \(qaFindings.count) 项测试结果"
+        }
+        if let lastGov = qaGovernanceEvents.last {
+            if let name = lastGov.stageName, !name.isEmpty { return name }
+            if let summary = lastGov.summary, !summary.isEmpty { return summary }
+            return "QA 治理编排过程（\(qaGovernanceEvents.count) 项）"
+        }
+        if !fileParts.isEmpty {
+            return "包含 \(fileParts.count) 个附件"
+        }
+        if isProcessing {
+            return "正在处理中…"
+        }
+        return "(无文本内容)"
+    }
+
+    var processingSummaryExcerpt: String {
+        let cleaned = displayText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.count <= 180 {
+            return cleaned
+        }
+        let head = String(cleaned.prefix(75)).trimmingCharacters(in: .whitespaces)
+        let tail = String(cleaned.suffix(95)).trimmingCharacters(in: .whitespaces)
+        return "\(head) … \(tail)"
+    }
+
     mutating func appendDelta(_ delta: String) {
         if let lastTextIdx = cachedParts.lastIndex(where: { $0.kind == "text" }) {
             let current = cachedParts[lastTextIdx].text ?? ""
@@ -1315,6 +1398,11 @@ struct WSEventPayload: Codable, Sendable {
     let suspectedAlerts: Int?
     let circuitBreaker: CircuitBreakerStateModel?
 
+    // Context compression event fields
+    let compressedCount: Int?
+    let beforeRunes: Int?
+    let afterRunes: Int?
+
     enum CodingKeys: String, CodingKey {
         case delta, status, error, kind, summary, output, finding, reason, mode
         case latencyMS = "latency_ms"
@@ -1338,6 +1426,9 @@ struct WSEventPayload: Codable, Sendable {
         case confirmedDefects = "confirmed_defects"
         case suspectedAlerts = "suspected_alerts"
         case circuitBreaker = "circuit_breaker"
+        case compressedCount = "compressed_count"
+        case beforeRunes = "before_runes"
+        case afterRunes = "after_runes"
     }
 
     func asQAGovernanceEvent() -> QAGovernanceEventModel? {

@@ -29,6 +29,7 @@ type Dependencies struct {
 	HarnessRunner *harness.Runner
 	QAGovernance  *service.QAGovernanceService
 	SettingRepo   *repository.SettingRepo
+	AuthToken     string
 	Debug         bool
 	Version       string
 }
@@ -43,6 +44,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	r.Use(gin.Logger(), gin.Recovery(), corsMiddleware())
 
 	v1 := r.Group("/api/v1")
+	v1.Use(authMiddleware(deps.AuthToken))
 	{
 		v1.GET("/health", func(c *gin.Context) {
 			dbStatus := "ok"
@@ -203,6 +205,20 @@ func NewRouter(deps Dependencies) *gin.Engine {
 					return
 				}
 				c.Status(http.StatusNoContent)
+			})
+
+			v1.POST("/conversations/:id/branch", func(c *gin.Context) {
+				var in service.BranchConversationInput
+				if err := c.ShouldBindJSON(&in); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+					return
+				}
+				conv, err := deps.ChatSvc.BranchConversation(c.Request.Context(), c.Param("id"), in)
+				if err != nil {
+					writeServiceErr(c, err)
+					return
+				}
+				c.JSON(http.StatusCreated, conv)
 			})
 
 			v1.POST("/conversations/direct", func(c *gin.Context) {
@@ -660,9 +676,17 @@ func writeServiceErr(c *gin.Context, err error) {
 
 func corsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Header("Access-Control-Allow-Origin", "*")
-		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		origin := strings.TrimSpace(c.GetHeader("Origin"))
+		if origin != "" {
+			if !isAllowedLoopbackOrigin(origin) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin request blocked"})
+				return
+			}
+			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Vary", "Origin")
+			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-ThinkTank-Token")
+		}
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
 			return
