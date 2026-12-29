@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	a2acli "github.com/a2a-think-tank/backend/internal/a2a/client"
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/harness"
 	"github.com/a2a-think-tank/backend/internal/security"
@@ -18,11 +17,11 @@ import (
 // A2AHarnessBridge implements harness.A2ABridge using AgentService, A2A client, and QAGovernanceService.
 type A2AHarnessBridge struct {
 	agentSvc *AgentService
-	client   *a2acli.Client
+	client   domain.A2AClient
 	qaGov    *QAGovernanceService
 }
 
-func NewA2AHarnessBridge(agentSvc *AgentService, client *a2acli.Client, qaGov ...*QAGovernanceService) *A2AHarnessBridge {
+func NewA2AHarnessBridge(agentSvc *AgentService, client domain.A2AClient, qaGov ...*QAGovernanceService) *A2AHarnessBridge {
 	var gov *QAGovernanceService
 	if len(qaGov) > 0 {
 		gov = qaGov[0]
@@ -66,7 +65,7 @@ func (b *A2AHarnessBridge) RunStagedQAPlan(
 	onGovernanceEvent func(data map[string]any),
 ) (*domain.QARunRecord, error) {
 	if b.qaGov == nil {
-		return nil, errors.New("QA 治理与分阶段编排引擎未初始化")
+		return nil, domain.NewInternalError(errors.New("QA 治理与分阶段编排引擎未初始化"))
 	}
 	return b.qaGov.RunStagedQAPlan(ctx, req, onSubEvent, onFinding, onGovernanceEvent)
 }
@@ -96,7 +95,7 @@ func (b *A2AHarnessBridge) FetchAgentCard(ctx context.Context, idOrName, endpoin
 		endpointURL = ag.EndpointURL
 	}
 	if strings.TrimSpace(endpointURL) == "" {
-		return "", errors.New("请提供已注册的 agent 名称/ID 或 endpoint_url")
+		return "", domain.NewValidationError("请提供已注册的 agent 名称/ID 或 endpoint_url")
 	}
 	if err := security.ValidateRemoteURL(endpointURL); err != nil {
 		return "", err
@@ -123,7 +122,7 @@ func (b *A2AHarnessBridge) InvokeAgent(
 func invokeAgentWithCallbacks(
 	ctx context.Context,
 	agentSvc *AgentService,
-	client *a2acli.Client,
+	client domain.A2AClient,
 	target *domain.Agent,
 	prompt string,
 	metadata map[string]any,
@@ -133,7 +132,7 @@ func invokeAgentWithCallbacks(
 	onHTTPStatus func(statusCode int, source string),
 ) (*harness.A2AInvokeResult, error) {
 	if target == nil {
-		return nil, errors.New("target agent is nil")
+		return nil, domain.NewInternalError(errors.New("target agent is nil"))
 	}
 	start := time.Now()
 	authHeader := agentSvc.DecryptAuthHeader(target)

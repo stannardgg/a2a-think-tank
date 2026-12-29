@@ -202,6 +202,41 @@ func TestExtractGeminiResponseSkipsThoughtsAndExtractsToolCalls(t *testing.T) {
 	}
 }
 
+func TestExtractGeminiUsageMetadataIncludesThoughts(t *testing.T) {
+	raw := `{
+		"candidates": [{
+			"content": {
+				"parts": [{"text": "结论如下"}]
+			},
+			"finishReason": "STOP"
+		}],
+		"usageMetadata": {
+			"promptTokenCount": 320,
+			"candidatesTokenCount": 80,
+			"thoughtsTokenCount": 40,
+			"totalTokenCount": 440
+		}
+	}`
+	var resp geminiGenerateResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	u := extractGeminiTokenUsage(&resp)
+	if u == nil {
+		t.Fatalf("expected non-nil usage")
+	}
+	if u.InputTokens != 320 || u.OutputTokens != 120 || u.TotalTokens != 440 || u.Estimated {
+		t.Fatalf("unexpected gemini usage: %+v", *u)
+	}
+	msg, err := extractGeminiResponseMessage(&resp)
+	if err != nil || msg == nil || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
+		t.Fatalf("expected ResponseMeta.Usage on extracted message, got msg=%+v err=%v", msg, err)
+	}
+	if msg.ResponseMeta.Usage.PromptTokens != 320 || msg.ResponseMeta.Usage.CompletionTokens != 120 || msg.ResponseMeta.Usage.TotalTokens != 440 {
+		t.Fatalf("unexpected schema.TokenUsage: %+v", msg.ResponseMeta.Usage)
+	}
+}
+
 func TestGeminiNativeAndOpenAICompatRoundTrip(t *testing.T) {
 	const nativeKey = "AIza-test-native-key"
 	const compatKey = "AIza-test-openai-compat-key"

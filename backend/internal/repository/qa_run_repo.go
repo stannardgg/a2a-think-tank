@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"gorm.io/gorm"
@@ -97,4 +98,19 @@ func hydrateQARun(run *domain.QARunRecord) {
 	if strings.TrimSpace(run.FindingsJSON) != "" {
 		_ = json.Unmarshal([]byte(run.FindingsJSON), &run.Findings)
 	}
+}
+
+// RecoverStaleRunning marks QA runs left in "running" state by a crashed process as failed
+// so they never stay permanently stuck in the UI.
+func (r *QARunRepo) RecoverStaleRunning(ctx context.Context) (int64, error) {
+	now := time.Now()
+	res := r.db.WithContext(ctx).
+		Model(&domain.QARunRecord{}).
+		Where("status = ?", "running").
+		Updates(map[string]any{
+			"status":      "failed",
+			"summary":     "进程异常退出，运行中的 QA 任务已在重启时标记为中断",
+			"finished_at": &now,
+		})
+	return res.RowsAffected, res.Error
 }

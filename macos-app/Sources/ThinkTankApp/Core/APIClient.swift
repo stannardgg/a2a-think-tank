@@ -431,13 +431,57 @@ final class APIClient: Sendable {
         )
     }
 
-    func listMessages(conversationID: String) async throws -> [MessageModel] {
-        let resp: MessageListResponse = try await request(
+    func listMessagesPage(
+        conversationID: String,
+        limit: Int = 50,
+        latest: Bool = false,
+        beforeID: String? = nil,
+        afterID: String? = nil,
+        aroundMessageID: String? = nil
+    ) async throws -> MessageListResponse {
+        var queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let aroundMessageID, !aroundMessageID.isEmpty {
+            queryItems.append(URLQueryItem(name: "around_message_id", value: aroundMessageID))
+        } else if let beforeID, !beforeID.isEmpty {
+            queryItems.append(URLQueryItem(name: "before_id", value: beforeID))
+        } else if let afterID, !afterID.isEmpty {
+            queryItems.append(URLQueryItem(name: "after_id", value: afterID))
+        } else if latest {
+            queryItems.append(URLQueryItem(name: "latest", value: "true"))
+        }
+        return try await request(
             "GET",
             path: "conversations/\(conversationID)/messages",
+            queryItems: queryItems,
             body: Optional<String>.none
         )
+    }
+
+    func listMessages(conversationID: String, limit: Int = 200, aroundMessageID: String? = nil) async throws -> [MessageModel] {
+        let resp = try await listMessagesPage(
+            conversationID: conversationID,
+            limit: limit,
+            latest: aroundMessageID == nil,
+            aroundMessageID: aroundMessageID
+        )
         return resp.items
+    }
+
+    func searchMessages(query: String, conversationID: String? = nil, limit: Int = 50, offset: Int = 0) async throws -> MessageSearchResponse {
+        var queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        if let conversationID, !conversationID.isEmpty {
+            queryItems.append(URLQueryItem(name: "conversation_id", value: conversationID))
+        }
+        return try await request(
+            "GET",
+            path: "messages/search",
+            queryItems: queryItems,
+            body: Optional<String>.none
+        )
     }
 
     func sendMessage(conversationID: String, text: String, attachmentIDs: [String], mentionAgentIDs: [String] = []) async throws -> SendMessageResult {
@@ -692,18 +736,58 @@ final class APIClient: Sendable {
         try await request("DELETE", path: "conversations/\(id)/summary", body: Optional<String>.none)
     }
 
+    // MARK: - Token Usage Analytics
+
+    func fetchTokenUsageOverview(days: Int = 30) async throws -> TokenUsageOverviewModel {
+        try await request(
+            "GET",
+            path: "usage/overview",
+            queryItems: [URLQueryItem(name: "days", value: String(days))],
+            body: Optional<String>.none
+        )
+    }
+
+    func fetchConversationTokenUsage(conversationID: String) async throws -> ConversationTokenStatsModel {
+        try await request("GET", path: "usage/conversations/\(conversationID)", body: Optional<String>.none)
+    }
+
+    func listTokenUsageRecords(conversationID: String? = nil, limit: Int = 60) async throws -> [TokenUsageRecordModel] {
+        var queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let conversationID, !conversationID.isEmpty {
+            queryItems.append(URLQueryItem(name: "conversation_id", value: conversationID))
+        }
+        let resp: TokenUsageRecordListResponse = try await request(
+            "GET",
+            path: "usage/records",
+            queryItems: queryItems,
+            body: Optional<String>.none
+        )
+        return resp.items
+    }
+
     private func requestNoContent(_ method: String, path: String) async throws {
         let req = makeRequest(url: baseURL.appendingPathComponent(path), method: method)
         let (data, response) = try await URLSession.shared.data(for: req)
         try validateHTTP(response: response, data: data)
     }
 
+    private func makeURL(path: String, queryItems: [URLQueryItem] = []) -> URL {
+        let base = baseURL.appendingPathComponent(path)
+        guard !queryItems.isEmpty,
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        comps.queryItems = queryItems
+        return comps.url ?? base
+    }
+
     private func request<Body: Encodable, Output: Decodable>(
         _ method: String,
         path: String,
+        queryItems: [URLQueryItem] = [],
         body: Body?
     ) async throws -> Output {
-        let url = baseURL.appendingPathComponent(path)
+        let url = makeURL(path: path, queryItems: queryItems)
         var req = makeRequest(url: url, method: method)
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

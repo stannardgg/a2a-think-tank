@@ -334,6 +334,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
     let workingDir: String
     let groupMode: String
     let moderatorAgentID: String?
+    let groupPolicy: String?
     let rollingSummary: String?
     let summaryUptoMsgID: String?
     let members: [ConversationMemberModel]?
@@ -343,6 +344,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         case workingDir = "working_dir"
         case groupMode = "group_mode"
         case moderatorAgentID = "moderator_agent_id"
+        case groupPolicy = "group_policy"
         case rollingSummary = "rolling_summary"
         case summaryUptoMsgID = "summary_upto_msg_id"
     }
@@ -354,6 +356,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         workingDir: String,
         groupMode: String,
         moderatorAgentID: String?,
+        groupPolicy: String? = nil,
         rollingSummary: String?,
         summaryUptoMsgID: String?,
         members: [ConversationMemberModel]?
@@ -364,6 +367,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         self.workingDir = workingDir
         self.groupMode = groupMode
         self.moderatorAgentID = moderatorAgentID
+        self.groupPolicy = groupPolicy
         self.rollingSummary = rollingSummary
         self.summaryUptoMsgID = summaryUptoMsgID
         self.members = members
@@ -377,6 +381,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         workingDir = try c.decodeIfPresent(String.self, forKey: .workingDir) ?? ""
         groupMode = try c.decodeIfPresent(String.self, forKey: .groupMode) ?? "broadcast"
         moderatorAgentID = try c.decodeIfPresent(String.self, forKey: .moderatorAgentID)
+        groupPolicy = try c.decodeIfPresent(String.self, forKey: .groupPolicy)
         rollingSummary = try c.decodeIfPresent(String.self, forKey: .rollingSummary)
         summaryUptoMsgID = try c.decodeIfPresent(String.self, forKey: .summaryUptoMsgID)
         members = try c.decodeIfPresent([ConversationMemberModel].self, forKey: .members)
@@ -390,6 +395,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
             workingDir: workingDir,
             groupMode: groupMode,
             moderatorAgentID: moderatorAgentID,
+            groupPolicy: groupPolicy,
             rollingSummary: rollingSummary,
             summaryUptoMsgID: summaryUptoMsgID,
             members: members
@@ -402,6 +408,16 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
 
     var memberAgentIDs: [String] {
         (members ?? []).map(\.agentID)
+    }
+
+    var maxRounds: Int {
+        guard let raw = groupPolicy, !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rounds = obj["max_rounds"] as? Int else {
+            return 1
+        }
+        return min(max(rounds, 1), 5)
     }
 }
 
@@ -1053,6 +1069,79 @@ struct MessagePart: Codable, Equatable, Sendable {
 
 struct MessageListResponse: Codable, Sendable {
     let items: [MessageModel]
+    let total: Int
+    let hasMoreBefore: Bool
+    let hasMoreAfter: Bool
+    let oldestID: String?
+    let newestID: String?
+    let cacheHit: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case items, total
+        case hasMoreBefore = "has_more_before"
+        case hasMoreAfter = "has_more_after"
+        case oldestID = "oldest_id"
+        case newestID = "newest_id"
+        case cacheHit = "cache_hit"
+    }
+
+    init(
+        items: [MessageModel],
+        total: Int? = nil,
+        hasMoreBefore: Bool = false,
+        hasMoreAfter: Bool = false,
+        oldestID: String? = nil,
+        newestID: String? = nil,
+        cacheHit: Bool = false
+    ) {
+        self.items = items
+        self.total = total ?? items.count
+        self.hasMoreBefore = hasMoreBefore
+        self.hasMoreAfter = hasMoreAfter
+        self.oldestID = oldestID ?? items.first?.id
+        self.newestID = newestID ?? items.last?.id
+        self.cacheHit = cacheHit
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decodeIfPresent([MessageModel].self, forKey: .items) ?? []
+        total = try c.decodeIfPresent(Int.self, forKey: .total) ?? items.count
+        hasMoreBefore = try c.decodeIfPresent(Bool.self, forKey: .hasMoreBefore) ?? false
+        hasMoreAfter = try c.decodeIfPresent(Bool.self, forKey: .hasMoreAfter) ?? false
+        oldestID = try c.decodeIfPresent(String.self, forKey: .oldestID) ?? items.first?.id
+        newestID = try c.decodeIfPresent(String.self, forKey: .newestID) ?? items.last?.id
+        cacheHit = try c.decodeIfPresent(Bool.self, forKey: .cacheHit) ?? false
+    }
+}
+
+struct MessageSearchHitModel: Codable, Identifiable, Equatable, Sendable {
+    let messageID: String
+    let conversationID: String
+    let conversationTitle: String
+    let conversationType: String
+    let senderType: String
+    let senderAgentID: String?
+    let snippet: String
+    let createdAt: String
+
+    var id: String { messageID }
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case conversationID = "conversation_id"
+        case conversationTitle = "conversation_title"
+        case conversationType = "conversation_type"
+        case senderType = "sender_type"
+        case senderAgentID = "sender_agent_id"
+        case snippet
+        case createdAt = "created_at"
+    }
+}
+
+struct MessageSearchResponse: Codable, Sendable {
+    let items: [MessageSearchHitModel]
+    let total: Int
 }
 
 struct MessageModel: Codable, Identifiable, Equatable, Sendable {
@@ -1064,7 +1153,16 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
     var status: String
     var errorMessage: String?
     var latencyMS: Int64?
+    var createdAt: String?
     private var cachedParts: [MessagePart]
+    private var cachedDisplayText: String
+    private var cachedFileParts: [MessageFilePart]
+    private var cachedToolEvents: [HarnessToolEvent]
+    private var cachedQAFindings: [QAFindingModel]
+    private var cachedQAGovernanceEvents: [QAGovernanceEventModel]
+    private var cachedCharCount: Int
+    private var cachedCJKScalarCount: Int
+    private var cachedOtherScalarCount: Int
     private(set) var contentVersion: Int
 
     init(
@@ -1075,7 +1173,8 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         partsJSON: String = #"[{"kind":"text","text":""}]"#,
         status: String = "streaming",
         errorMessage: String? = nil,
-        latencyMS: Int64? = nil
+        latencyMS: Int64? = nil,
+        createdAt: String? = nil
     ) {
         self.id = id
         self.conversationID = conversationID
@@ -1085,7 +1184,18 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         self.status = status
         self.errorMessage = errorMessage
         self.latencyMS = latencyMS
-        self.cachedParts = Self.parseParts(from: partsJSON)
+        self.createdAt = createdAt
+        let parsed = Self.parseParts(from: partsJSON)
+        self.cachedParts = parsed
+        let derived = Self.deriveCaches(from: parsed)
+        self.cachedDisplayText = derived.displayText
+        self.cachedFileParts = derived.fileParts
+        self.cachedToolEvents = derived.toolEvents
+        self.cachedQAFindings = derived.qaFindings
+        self.cachedQAGovernanceEvents = derived.qaGovernanceEvents
+        self.cachedCharCount = derived.charCount
+        self.cachedCJKScalarCount = derived.cjkCount
+        self.cachedOtherScalarCount = derived.otherCount
         self.contentVersion = 0
     }
 
@@ -1096,6 +1206,8 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         case senderAgentID = "sender_agent_id"
         case partsJSON = "parts_json"
         case errorMessage = "error_message"
+        case latencyMS = "latency_ms"
+        case createdAt = "created_at"
     }
 
     init(from decoder: Decoder) throws {
@@ -1107,9 +1219,118 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         partsJSON = try container.decode(String.self, forKey: .partsJSON)
         status = try container.decode(String.self, forKey: .status)
         errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
-        latencyMS = nil
-        cachedParts = Self.parseParts(from: partsJSON)
+        latencyMS = try container.decodeIfPresent(Int64.self, forKey: .latencyMS)
+        createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        let parsed = Self.parseParts(from: partsJSON)
+        cachedParts = parsed
+        let derived = Self.deriveCaches(from: parsed)
+        cachedDisplayText = derived.displayText
+        cachedFileParts = derived.fileParts
+        cachedToolEvents = derived.toolEvents
+        cachedQAFindings = derived.qaFindings
+        cachedQAGovernanceEvents = derived.qaGovernanceEvents
+        cachedCharCount = derived.charCount
+        cachedCJKScalarCount = derived.cjkCount
+        cachedOtherScalarCount = derived.otherCount
         contentVersion = 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(conversationID, forKey: .conversationID)
+        try container.encode(senderType, forKey: .senderType)
+        try container.encodeIfPresent(senderAgentID, forKey: .senderAgentID)
+        // Ensure streamed deltas are reflected in serialized partsJSON for disk cache persistence.
+        let serializedPartsJSON: String
+        if contentVersion > 0,
+           let data = try? JSONEncoder().encode(cachedParts),
+           let str = String(data: data, encoding: .utf8) {
+            serializedPartsJSON = str
+        } else {
+            serializedPartsJSON = partsJSON
+        }
+        try container.encode(serializedPartsJSON, forKey: .partsJSON)
+        try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(errorMessage, forKey: .errorMessage)
+        try container.encodeIfPresent(latencyMS, forKey: .latencyMS)
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
+    }
+
+    private struct DerivedPartsCache {
+        let displayText: String
+        let fileParts: [MessageFilePart]
+        let toolEvents: [HarnessToolEvent]
+        let qaFindings: [QAFindingModel]
+        let qaGovernanceEvents: [QAGovernanceEventModel]
+        let charCount: Int
+        let cjkCount: Int
+        let otherCount: Int
+    }
+
+    private static func deriveCaches(from parts: [MessagePart]) -> DerivedPartsCache {
+        var textSegments: [String] = []
+        var files: [MessageFilePart] = []
+        var tools: [HarnessToolEvent] = []
+        var findings: [QAFindingModel] = []
+        var govEvents: [QAGovernanceEventModel] = []
+
+        for part in parts {
+            switch part.kind {
+            case "text":
+                if let t = part.text {
+                    textSegments.append(t)
+                }
+            case "file":
+                if let f = part.file {
+                    files.append(f)
+                }
+            case "data":
+                if let data = part.data {
+                    switch data.type {
+                    case "tool_events":
+                        if let evs = data.events { tools.append(contentsOf: evs) }
+                    case "qa_findings":
+                        if let fs = data.findings { findings.append(contentsOf: fs) }
+                    case "qa_governance":
+                        if let gs = data.governanceEvents { govEvents.append(contentsOf: gs) }
+                    default:
+                        break
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        let joined = textSegments.count == 1 ? textSegments[0] : textSegments.joined(separator: "\n")
+        let counts = Self.countScalars(in: joined)
+        return DerivedPartsCache(
+            displayText: joined,
+            fileParts: files,
+            toolEvents: tools,
+            qaFindings: findings,
+            qaGovernanceEvents: govEvents,
+            charCount: counts.total,
+            cjkCount: counts.cjk,
+            otherCount: counts.other
+        )
+    }
+
+    private static func countScalars(in text: String) -> (total: Int, cjk: Int, other: Int) {
+        var total = 0
+        var cjk = 0
+        var other = 0
+        for scalar in text.unicodeScalars {
+            total += 1
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
+                cjk += 1
+            } else {
+                other += 1
+            }
+        }
+        return (total, cjk, other)
     }
 
     private static func parseParts(from raw: String) -> [MessagePart] {
@@ -1125,31 +1346,32 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
     }
 
     var displayText: String {
-        cachedParts.compactMap { $0.kind == "text" ? $0.text : nil }.joined(separator: "\n")
+        cachedDisplayText
     }
 
     var fileParts: [MessageFilePart] {
-        cachedParts.compactMap { $0.kind == "file" ? $0.file : nil }
+        cachedFileParts
     }
 
     var toolEvents: [HarnessToolEvent] {
-        cachedParts.flatMap { part -> [HarnessToolEvent] in
-            guard part.kind == "data", part.data?.type == "tool_events" else { return [] }
-            return part.data?.events ?? []
-        }
+        cachedToolEvents
     }
 
     var qaFindings: [QAFindingModel] {
-        cachedParts.flatMap { part -> [QAFindingModel] in
-            guard part.kind == "data", part.data?.type == "qa_findings" else { return [] }
-            return part.data?.findings ?? []
-        }
+        cachedQAFindings
     }
 
     var qaGovernanceEvents: [QAGovernanceEventModel] {
-        cachedParts.flatMap { part -> [QAGovernanceEventModel] in
-            guard part.kind == "data", part.data?.type == "qa_governance" else { return [] }
-            return part.data?.governanceEvents ?? []
+        cachedQAGovernanceEvents
+    }
+
+    var cachedTextScalarMetrics: (total: Int, cjk: Int, other: Int) {
+        (cachedCharCount, cachedCJKScalarCount, cachedOtherScalarCount)
+    }
+
+    mutating func bumpVersionBeyond(_ previousVersion: Int) {
+        if contentVersion <= previousVersion {
+            contentVersion = previousVersion &+ 1
         }
     }
 
@@ -1181,17 +1403,15 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         return false
     }
 
+    /// Structured compressed summary extracted from this message (memoized via MessageRenderCache).
+    var messageSummary: AgentMessageSummary {
+        MessageRenderCache.shared.summary(for: self)
+    }
+
     var collapsedPreviewText: String {
-        let flat = displayText
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !flat.isEmpty {
-            if flat.count <= 90 { return flat }
-            return String(flat.prefix(90)) + "…"
+        let summary = messageSummary
+        if !summary.headline.isEmpty {
+            return summary.headline
         }
         if status == "failed" {
             return errorMessage ?? "执行失败"
@@ -1208,41 +1428,40 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         }
         if let lastGov = qaGovernanceEvents.last {
             if let name = lastGov.stageName, !name.isEmpty { return name }
-            if let summary = lastGov.summary, !summary.isEmpty { return summary }
+            if let summaryText = lastGov.summary, !summaryText.isEmpty { return summaryText }
             return "QA 治理编排过程（\(qaGovernanceEvents.count) 项）"
         }
         if !fileParts.isEmpty {
             return "包含 \(fileParts.count) 个附件"
         }
         if isProcessing {
-            return "正在处理中…"
+            return "正在生成摘要…"
         }
         return "(无文本内容)"
     }
 
     var processingSummaryExcerpt: String {
-        let cleaned = displayText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard !cleaned.isEmpty else { return "" }
-        if cleaned.count <= 180 {
-            return cleaned
-        }
-        let head = String(cleaned.prefix(75)).trimmingCharacters(in: .whitespaces)
-        let tail = String(cleaned.suffix(95)).trimmingCharacters(in: .whitespaces)
-        return "\(head) … \(tail)"
+        messageSummary.liveExcerpt
     }
 
     mutating func appendDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
         if let lastTextIdx = cachedParts.lastIndex(where: { $0.kind == "text" }) {
             let current = cachedParts[lastTextIdx].text ?? ""
             cachedParts[lastTextIdx] = MessagePart(kind: "text", text: current + delta)
+            cachedDisplayText += delta
         } else {
             cachedParts.append(MessagePart(kind: "text", text: delta))
+            if cachedDisplayText.isEmpty {
+                cachedDisplayText = delta
+            } else {
+                cachedDisplayText += "\n" + delta
+            }
         }
+        let deltaCounts = Self.countScalars(in: delta)
+        cachedCharCount += deltaCounts.total
+        cachedCJKScalarCount += deltaCounts.cjk
+        cachedOtherScalarCount += deltaCounts.other
         contentVersion &+= 1
     }
 
@@ -1254,6 +1473,21 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
             events.append(event)
         }
         rebuildParts(text: displayText, files: fileParts, tools: events, findings: qaFindings, govEvents: qaGovernanceEvents)
+    }
+
+    mutating func cancelActiveToolEvents(reason: String = "用户已停止回复") {
+        var events = toolEvents
+        var changed = false
+        for idx in events.indices where events[idx].status == "awaiting_approval" || events[idx].status == "running" {
+            events[idx].status = "canceled"
+            if (events[idx].error ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                events[idx].error = reason
+            }
+            changed = true
+        }
+        if changed {
+            rebuildParts(text: displayText, files: fileParts, tools: events, findings: qaFindings, govEvents: qaGovernanceEvents)
+        }
     }
 
     mutating func upsertQAFinding(_ finding: QAFindingModel) {
@@ -1298,11 +1532,483 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         }
         parts.append(MessagePart(kind: "text", text: text))
         cachedParts = parts
+        let derived = Self.deriveCaches(from: parts)
+        cachedDisplayText = derived.displayText
+        cachedFileParts = derived.fileParts
+        cachedToolEvents = derived.toolEvents
+        cachedQAFindings = derived.qaFindings
+        cachedQAGovernanceEvents = derived.qaGovernanceEvents
+        cachedCharCount = derived.charCount
+        cachedCJKScalarCount = derived.cjkCount
+        cachedOtherScalarCount = derived.otherCount
         contentVersion &+= 1
         if let data = try? JSONEncoder().encode(parts),
            let str = String(data: data, encoding: .utf8) {
             partsJSON = str
         }
+    }
+}
+
+struct AgentMessageSummary: Equatable, Sendable {
+    let headline: String
+    let keyPoints: [String]
+    let liveExcerpt: String
+    let charCount: Int
+    let summaryCharCount: Int
+    let codeBlockCount: Int
+    let codeLanguages: [String]
+    let totalTools: Int
+    let completedTools: Int
+    let runningTools: Int
+    let awaitingTools: Int
+    let failedTools: Int
+    let governanceCount: Int
+    let totalFindings: Int
+    let confirmedFindings: Int
+    let suspectedFindings: Int
+    let attachmentCount: Int
+
+    var hasSubstantiveContent: Bool {
+        charCount > 0 || totalTools > 0 || totalFindings > 0 || governanceCount > 0 || attachmentCount > 0
+    }
+
+    var compressionRatioLabel: String? {
+        if charCount > 0 && summaryCharCount > 0 && charCount > summaryCharCount + 20 {
+            return "原文 \(charCount) 字 → 摘要 \(summaryCharCount) 字"
+        }
+        if charCount > 0 {
+            return "原文 \(charCount) 字"
+        }
+        if totalTools > 0 {
+            return "工具操作 \(totalTools) 步"
+        }
+        if totalFindings > 0 {
+            return "测试发现 \(totalFindings) 项"
+        }
+        return nil
+    }
+
+    var copyableSummaryText: String {
+        var lines: [String] = []
+        if !keyPoints.isEmpty {
+            for point in keyPoints {
+                lines.append("- \(point)")
+            }
+        } else if !headline.isEmpty {
+            lines.append(headline)
+        }
+        var meta: [String] = []
+        if totalTools > 0 {
+            meta.append("工具 \(completedTools)/\(totalTools)")
+        }
+        if totalFindings > 0 {
+            meta.append("确认缺陷 \(confirmedFindings) / 疑似 \(suspectedFindings)")
+        }
+        if codeBlockCount > 0 {
+            meta.append("代码段 \(codeBlockCount)")
+        }
+        if !meta.isEmpty {
+            lines.append("（\(meta.joined(separator: " · "))）")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private enum ExtractedKind {
+        case heading
+        case bullet
+        case paragraph
+    }
+
+    private struct ExtractedUnit {
+        let kind: ExtractedKind
+        let text: String
+    }
+
+    private static let priorityKeywords: [String] = [
+        "结论", "总结", "核心", "建议", "关键", "综上", "总而言之", "最终",
+        "方案", "原因", "修复", "风险", "注意", "结果", "decision", "summary", "conclusion", "recommend"
+    ]
+
+    static func build(from message: MessageModel) -> AgentMessageSummary {
+        let rawText = message.displayText
+        let charCount = rawText.count
+
+        let tools = message.toolEvents
+        let completedTools = tools.filter { $0.status == "completed" }.count
+        let runningTools = tools.filter { $0.status == "running" }.count
+        let awaitingTools = tools.filter { $0.status == "awaiting_approval" }.count
+        let failedTools = tools.filter { $0.status == "failed" || $0.status == "blocked" }.count
+
+        let findings = message.qaFindings
+        let confirmedFindings = findings.filter(\.isConfirmedDefect).count
+        let suspectedFindings = findings.count - confirmedFindings
+
+        let govCount = message.qaGovernanceEvents.count
+        let attCount = message.fileParts.count
+
+        // Cap scanning window so live streaming of very long outputs remains O(1) fast.
+        let scanText: String
+        if charCount > 8000 {
+            scanText = String(rawText.prefix(5000)) + "\n\n" + String(rawText.suffix(3000))
+        } else {
+            scanText = rawText
+        }
+
+        let normalized = scanText.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+        var codeBlockCount = 0
+        var codeLanguages: [String] = []
+        var inCodeFence = false
+        var fencePrefix = "```"
+        var units: [ExtractedUnit] = []
+        var proseFragments: [String] = []
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if inCodeFence {
+                if trimmed.hasPrefix(fencePrefix),
+                   let fenceChar = fencePrefix.first,
+                   trimmed.allSatisfy({ $0 == fenceChar }) {
+                    inCodeFence = false
+                }
+                continue
+            }
+
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                let fenceChar = trimmed.first!
+                fencePrefix = String(repeating: fenceChar, count: 3)
+                inCodeFence = true
+                codeBlockCount += 1
+                let lang = String(trimmed.drop(while: { $0 == fenceChar }))
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                if !lang.isEmpty && !codeLanguages.contains(lang) && codeLanguages.count < 3 {
+                    codeLanguages.append(lang)
+                }
+                continue
+            }
+
+            if trimmed.isEmpty || isSeparatorLine(trimmed) {
+                continue
+            }
+
+            // Skip raw Markdown table rows so summaries stay readable.
+            if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.filter({ $0 == "|" }).count >= 3 {
+                continue
+            }
+
+            if let heading = parseHeadingText(trimmed) {
+                let cleaned = stripInlineMarkdown(heading)
+                if !cleaned.isEmpty {
+                    units.append(ExtractedUnit(kind: .heading, text: cleaned))
+                    proseFragments.append(cleaned)
+                }
+                continue
+            }
+
+            if let bullet = parseListItemText(trimmed) {
+                let cleaned = stripInlineMarkdown(bullet)
+                if !cleaned.isEmpty {
+                    units.append(ExtractedUnit(kind: .bullet, text: cleaned))
+                    proseFragments.append(cleaned)
+                }
+                continue
+            }
+
+            var plainLine = trimmed
+            while plainLine.hasPrefix(">") {
+                plainLine = String(plainLine.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            let cleaned = stripInlineMarkdown(plainLine)
+            if !cleaned.isEmpty {
+                units.append(ExtractedUnit(kind: .paragraph, text: cleaned))
+                proseFragments.append(cleaned)
+            }
+        }
+
+        // Synthesize up to 4 concise, deduplicated key points.
+        var keyPoints: [String] = []
+        func appendPoint(_ raw: String) {
+            guard keyPoints.count < 4 else { return }
+            let clipped = truncateSummaryText(raw, limit: 92)
+            guard !clipped.isEmpty else { return }
+            let probe = clipped.lowercased()
+            if keyPoints.contains(where: { existing in
+                let ex = existing.lowercased()
+                return ex == probe || ex.contains(probe) || probe.contains(ex)
+            }) {
+                return
+            }
+            keyPoints.append(clipped)
+        }
+
+        // 1. Pair headings with immediately following concise detail when helpful, and capture priority conclusions first.
+        var pairedItems: [String] = []
+        var idx = 0
+        while idx < units.count {
+            let u = units[idx]
+            if u.kind == .heading {
+                if idx + 1 < units.count && units[idx + 1].kind != .heading {
+                    let nextText = firstSentence(of: units[idx + 1].text, maxLength: 72)
+                    if u.text.count <= 24 && !nextText.isEmpty {
+                        pairedItems.append("\(u.text)：\(nextText)")
+                        idx += 2
+                        continue
+                    }
+                }
+                pairedItems.append(u.text)
+            } else {
+                pairedItems.append(firstSentence(of: u.text, maxLength: 92))
+            }
+            idx += 1
+        }
+
+        let flatProse = proseFragments.joined(separator: " ")
+
+        // Prefer first lead point to anchor context.
+        if let lead = pairedItems.first {
+            appendPoint(lead)
+        }
+
+        // Pull high-signal conclusion/recommendation/decision statements.
+        for item in pairedItems.dropFirst() {
+            let lower = item.lowercased()
+            if priorityKeywords.contains(where: { lower.contains($0) }) {
+                appendPoint(item)
+            }
+            if keyPoints.count >= 3 { break }
+        }
+
+        // Fill remaining slots with structural headings & list items.
+        for u in units where keyPoints.count < 4 {
+            if u.kind == .heading || u.kind == .bullet {
+                appendPoint(firstSentence(of: u.text, maxLength: 92))
+            }
+        }
+
+        // If pure prose with few points (e.g., 1-2 long paragraphs), split into sentences to capture key conclusions & closing points.
+        if keyPoints.count < 3 {
+            for item in pairedItems.dropFirst() where keyPoints.count < 3 {
+                appendPoint(item)
+            }
+            if keyPoints.count < 3 && units.count <= 2 && flatProse.count > 120 {
+                let sentences = splitSentences(flatProse)
+                for sentence in sentences.dropFirst() where keyPoints.count < 3 {
+                    let lower = sentence.lowercased()
+                    if priorityKeywords.contains(where: { lower.contains($0) }) {
+                        appendPoint(sentence)
+                    }
+                }
+                if let lastSentence = sentences.last, keyPoints.count < 4 {
+                    appendPoint(lastSentence)
+                }
+            }
+            if let last = pairedItems.last, keyPoints.count < 4 {
+                appendPoint(last)
+            }
+        }
+
+        // Synthetic points when text has code/tools/findings only.
+        if keyPoints.isEmpty {
+            if codeBlockCount > 0 {
+                let langSuffix = codeLanguages.isEmpty ? "" : "（\(codeLanguages.joined(separator: " / "))）"
+                appendPoint("输出 \(codeBlockCount) 段代码\(langSuffix)")
+            }
+            if !findings.isEmpty {
+                for f in findings.prefix(2) {
+                    appendPoint("[\(f.severity)] \(f.title)")
+                }
+            }
+            if !tools.isEmpty {
+                var toolNames: [String] = []
+                for t in tools where !toolNames.contains(t.displayName) && toolNames.count < 3 {
+                    toolNames.append(t.displayName)
+                }
+                let detail = toolNames.isEmpty ? "" : "（\(toolNames.joined(separator: "、"))）"
+                appendPoint("执行 \(tools.count) 步工具操作\(detail)")
+            }
+            if let lastGov = message.qaGovernanceEvents.last,
+               let stage = lastGov.stageName ?? lastGov.summary,
+               !stage.isEmpty {
+                appendPoint(stage)
+            }
+            if attCount > 0 {
+                appendPoint("包含 \(attCount) 个附件")
+            }
+        }
+
+        // Build clean live streaming excerpt (head + latest tail so streaming progress is always visible).
+        let liveExcerpt: String
+        if flatProse.isEmpty {
+            if codeBlockCount > 0 {
+                let langSuffix = codeLanguages.isEmpty ? "" : "（\(codeLanguages.joined(separator: " / "))）"
+                liveExcerpt = "正在生成代码片段\(langSuffix)…"
+            } else {
+                liveExcerpt = ""
+            }
+        } else if flatProse.count <= 170 {
+            liveExcerpt = flatProse
+        } else {
+            let head = String(flatProse.prefix(68)).trimmingCharacters(in: .whitespaces)
+            let tail = String(flatProse.suffix(92)).trimmingCharacters(in: .whitespaces)
+            liveExcerpt = "\(head) … \(tail)"
+        }
+
+        let headline = keyPoints.first ?? truncateSummaryText(liveExcerpt, limit: 88)
+        let summaryCharCount = keyPoints.reduce(0) { $0 + $1.count }
+
+        return AgentMessageSummary(
+            headline: headline,
+            keyPoints: keyPoints,
+            liveExcerpt: liveExcerpt,
+            charCount: charCount,
+            summaryCharCount: summaryCharCount > 0 ? summaryCharCount : headline.count,
+            codeBlockCount: codeBlockCount,
+            codeLanguages: codeLanguages,
+            totalTools: tools.count,
+            completedTools: completedTools,
+            runningTools: runningTools,
+            awaitingTools: awaitingTools,
+            failedTools: failedTools,
+            governanceCount: govCount,
+            totalFindings: findings.count,
+            confirmedFindings: confirmedFindings,
+            suspectedFindings: suspectedFindings,
+            attachmentCount: attCount
+        )
+    }
+
+    private static func isSeparatorLine(_ trimmed: String) -> Bool {
+        let stripped = trimmed.replacingOccurrences(of: " ", with: "")
+        guard stripped.count >= 3 else { return false }
+        if let first = stripped.first, (first == "-" || first == "*" || first == "_"),
+           stripped.allSatisfy({ $0 == first }) {
+            return true
+        }
+        // Markdown table divider like | --- | :---: |
+        let tableChars = CharacterSet(charactersIn: "|-:")
+        return stripped.contains("-") && stripped.unicodeScalars.allSatisfy { tableChars.contains($0) }
+    }
+
+    private static func parseHeadingText(_ trimmed: String) -> String? {
+        var hashes = 0
+        for ch in trimmed {
+            if ch == "#" { hashes += 1 } else { break }
+        }
+        guard (1...6).contains(hashes) else { return nil }
+        let rest = trimmed.dropFirst(hashes)
+        guard rest.first == " " else { return nil }
+        return rest.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func parseListItemText(_ trimmed: String) -> String? {
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("• ") {
+            return String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        var digits = 0
+        for ch in trimmed {
+            if ch.isNumber { digits += 1 } else { break }
+        }
+        if digits > 0 {
+            let rest = trimmed.dropFirst(digits)
+            if rest.hasPrefix(". ") || rest.hasPrefix(") ") {
+                return String(rest.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    private static func stripInlineMarkdown(_ input: String) -> String {
+        // Convert markdown links [label](url) -> label without regex overhead.
+        var linkStripped = ""
+        linkStripped.reserveCapacity(input.count)
+        let chars = Array(input)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "[" {
+                var closeBracket = i + 1
+                while closeBracket < chars.count && chars[closeBracket] != "]" {
+                    closeBracket += 1
+                }
+                if closeBracket + 1 < chars.count && chars[closeBracket + 1] == "(" {
+                    var closeParen = closeBracket + 2
+                    while closeParen < chars.count && chars[closeParen] != ")" {
+                        closeParen += 1
+                    }
+                    if closeParen < chars.count {
+                        linkStripped.append(contentsOf: chars[(i + 1)..<closeBracket])
+                        i = closeParen + 1
+                        continue
+                    }
+                }
+            }
+            linkStripped.append(chars[i])
+            i += 1
+        }
+
+        let cleaned = linkStripped
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned
+    }
+
+    private static func firstSentence(of text: String, maxLength: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxLength else { return trimmed }
+
+        let chars = Array(trimmed)
+        let searchLimit = min(chars.count, maxLength)
+        if searchLimit > 12 {
+            for i in 12..<searchLimit {
+                let ch = chars[i]
+                if ch == "。" || ch == "！" || ch == "？" || ch == "；" {
+                    return String(chars[0...i])
+                }
+                if (ch == "." || ch == "!" || ch == "?") && (i + 1 == chars.count || chars[i + 1] == " ") {
+                    return String(chars[0...i])
+                }
+            }
+        }
+        return truncateSummaryText(trimmed, limit: maxLength)
+    }
+
+    private static func splitSentences(_ text: String) -> [String] {
+        var result: [String] = []
+        let chars = Array(text)
+        var start = 0
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            let isCJKBoundary = ch == "。" || ch == "！" || ch == "？"
+            let isLatinBoundary = (ch == "." || ch == "!" || ch == "?") && (i + 1 == chars.count || chars[i + 1] == " ")
+            if isCJKBoundary || isLatinBoundary {
+                let seg = String(chars[start...i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if seg.count >= 6 {
+                    result.append(seg)
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if start < chars.count {
+            let tail = String(chars[start..<chars.count]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if tail.count >= 6 {
+                result.append(tail)
+            }
+        }
+        return result
+    }
+
+    private static func truncateSummaryText(_ text: String, limit: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        return String(trimmed.prefix(max(1, limit - 1))).trimmingCharacters(in: .whitespaces) + "…"
     }
 }
 
@@ -1508,20 +2214,12 @@ struct ConversationContextMetrics: Sendable {
         var cjkCount = 0
         var otherCount = 0
 
-        func countText(_ text: String) {
-            for scalar in text.unicodeScalars {
-                activeChars += 1
-                let v = scalar.value
-                if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
-                    cjkCount += 1
-                } else {
-                    otherCount += 1
-                }
-            }
-        }
-
+        // Use O(1) precomputed scalar metrics cached on each MessageModel instead of rescanning all text.
         for msg in activeMessages {
-            countText(msg.displayText)
+            let stats = msg.cachedTextScalarMetrics
+            activeChars += stats.total
+            cjkCount += stats.cjk
+            otherCount += stats.other
         }
 
         let summaryText = (conversation?.rollingSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1617,8 +2315,27 @@ struct WSEventPayload: Codable, Sendable {
     let afterRunes: Int?
     let summaryUptoMsgID: String?
 
+    // Token usage real-time event fields
+    let recordID: String?
+    let callID: String?
+    let source: String?
+    let provider: String?
+    let model: String?
+    let estimated: Bool?
+    let dayKey: String?
+    let deltaInputTokens: Int64?
+    let deltaOutputTokens: Int64?
+    let deltaTotalTokens: Int64?
+    let liveInputTokens: Int64?
+    let liveOutputTokens: Int64?
+    let liveTotalTokens: Int64?
+    let conversationUsage: ConversationTokenStatsModel?
+    let todayUsage: DailyTokenStatsModel?
+    let allTimeUsage: TokenUsageTotalsModel?
+
     enum CodingKeys: String, CodingKey {
         case delta, status, error, kind, summary, output, finding, reason, mode
+        case source, provider, model, estimated
         case latencyMS = "latency_ms"
         case eventType = "event_type"
         case executionID = "execution_id"
@@ -1644,6 +2361,18 @@ struct WSEventPayload: Codable, Sendable {
         case beforeRunes = "before_runes"
         case afterRunes = "after_runes"
         case summaryUptoMsgID = "summary_upto_msg_id"
+        case recordID = "record_id"
+        case callID = "call_id"
+        case dayKey = "day_key"
+        case deltaInputTokens = "delta_input_tokens"
+        case deltaOutputTokens = "delta_output_tokens"
+        case deltaTotalTokens = "delta_total_tokens"
+        case liveInputTokens = "live_input_tokens"
+        case liveOutputTokens = "live_output_tokens"
+        case liveTotalTokens = "live_total_tokens"
+        case conversationUsage = "conversation_usage"
+        case todayUsage = "today_usage"
+        case allTimeUsage = "all_time_usage"
     }
 
     func asQAGovernanceEvent() -> QAGovernanceEventModel? {
@@ -1793,5 +2522,204 @@ struct StreamEnvelope: Codable, Sendable {
         case messageID = "message_id"
         case agentID = "agent_id"
         case taskRunID = "task_run_id"
+    }
+}
+
+// MARK: - Token Usage Models
+
+struct TokenUsageTotalsModel: Codable, Equatable, Sendable {
+    var inputTokens: Int64
+    var outputTokens: Int64
+    var totalTokens: Int64
+    var callCount: Int64
+    var estimatedCalls: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case totalTokens = "total_tokens"
+        case callCount = "call_count"
+        case estimatedCalls = "estimated_calls"
+    }
+
+    static let zero = TokenUsageTotalsModel(inputTokens: 0, outputTokens: 0, totalTokens: 0, callCount: 0, estimatedCalls: 0)
+}
+
+struct ConversationTokenStatsModel: Codable, Identifiable, Equatable, Sendable {
+    let conversationID: String
+    var conversationTitle: String
+    var conversationType: String
+    var inputTokens: Int64
+    var outputTokens: Int64
+    var totalTokens: Int64
+    var callCount: Int64
+    var estimatedCalls: Int64
+    var lastUsedAt: String?
+
+    var id: String { conversationID }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case conversationTitle = "conversation_title"
+        case conversationType = "conversation_type"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case totalTokens = "total_tokens"
+        case callCount = "call_count"
+        case estimatedCalls = "estimated_calls"
+        case lastUsedAt = "last_used_at"
+    }
+}
+
+struct DailyTokenStatsModel: Codable, Identifiable, Equatable, Sendable {
+    let date: String
+    var inputTokens: Int64
+    var outputTokens: Int64
+    var totalTokens: Int64
+    var callCount: Int64
+    var estimatedCalls: Int64
+
+    var id: String { date }
+
+    enum CodingKeys: String, CodingKey {
+        case date
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case totalTokens = "total_tokens"
+        case callCount = "call_count"
+        case estimatedCalls = "estimated_calls"
+    }
+
+    static func emptyToday() -> DailyTokenStatsModel {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return DailyTokenStatsModel(
+            date: formatter.string(from: Date()),
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            callCount: 0,
+            estimatedCalls: 0
+        )
+    }
+}
+
+struct TokenUsageOverviewModel: Codable, Equatable, Sendable {
+    var today: DailyTokenStatsModel
+    var allTime: TokenUsageTotalsModel
+    var daily: [DailyTokenStatsModel]
+    var conversations: [ConversationTokenStatsModel]
+
+    enum CodingKeys: String, CodingKey {
+        case today, daily, conversations
+        case allTime = "all_time"
+    }
+
+    static func empty() -> TokenUsageOverviewModel {
+        TokenUsageOverviewModel(
+            today: .emptyToday(),
+            allTime: .zero,
+            daily: [],
+            conversations: []
+        )
+    }
+}
+
+struct TokenUsageRecordModel: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let conversationID: String
+    let messageID: String?
+    let taskRunID: String?
+    let agentID: String?
+    let source: String
+    let provider: String?
+    let model: String?
+    let inputTokens: Int64
+    let outputTokens: Int64
+    let totalTokens: Int64
+    let estimated: Bool
+    let dayKey: String
+    let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, source, provider, model, estimated
+        case conversationID = "conversation_id"
+        case messageID = "message_id"
+        case taskRunID = "task_run_id"
+        case agentID = "agent_id"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case totalTokens = "total_tokens"
+        case dayKey = "day_key"
+        case createdAt = "created_at"
+    }
+}
+
+struct TokenUsageRecordListResponse: Codable, Sendable {
+    let items: [TokenUsageRecordModel]
+}
+
+struct LiveTokenCallModel: Equatable, Sendable {
+    let callID: String
+    let conversationID: String
+    let messageID: String
+    var inputTokens: Int64
+    var outputTokens: Int64
+    var totalTokens: Int64
+    var estimated: Bool
+}
+
+struct EffectiveTokenUsage: Equatable, Sendable {
+    let inputTokens: Int64
+    let outputTokens: Int64
+    let totalTokens: Int64
+    let callCount: Int64
+    let estimatedCalls: Int64
+    let isLive: Bool
+    let liveInputDelta: Int64
+    let liveOutputDelta: Int64
+
+    var hasAnyUsage: Bool {
+        totalTokens > 0 || callCount > 0 || isLive
+    }
+}
+
+enum TokenNumberFormatter {
+    private static let groupedFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.groupingSeparator = ","
+        return f
+    }()
+
+    static func exact(_ n: Int64) -> String {
+        groupedFormatter.string(from: NSNumber(value: n)) ?? "\(n)"
+    }
+
+    static func compact(_ n: Int64) -> String {
+        if n >= 1_000_000 {
+            return String(format: "%.2fM", Double(n) / 1_000_000.0)
+        }
+        if n >= 10_000 {
+            return String(format: "%.1fk", Double(n) / 1_000.0)
+        }
+        if n >= 1_000 {
+            return String(format: "%.2fk", Double(n) / 1_000.0)
+        }
+        return "\(n)"
+    }
+
+    static func sourceLabel(_ source: String) -> String {
+        switch source {
+        case "chat": return "对话回复"
+        case "harness": return "工具执行步"
+        case "summary": return "上下文压缩"
+        case "memory_extract": return "记忆提炼"
+        case "moderator_route": return "主持人分诊"
+        case "remote_a2a": return "远程 A2A"
+        default: return source.isEmpty ? "对话" : source
+        }
     }
 }

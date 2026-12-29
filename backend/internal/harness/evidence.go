@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
-	"github.com/google/uuid"
 )
 
 var (
@@ -34,7 +33,7 @@ func VerifyQAFinding(
 ) domain.QAFinding {
 	out := in
 	if strings.TrimSpace(out.ID) == "" {
-		out.ID = "finding_" + uuid.NewString()[:8]
+		out.ID = domain.NewID("finding_")
 	}
 	if out.CreatedAt.IsZero() {
 		out.CreatedAt = time.Now()

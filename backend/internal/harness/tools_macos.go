@@ -167,20 +167,20 @@ func execSystemInfo(ctx context.Context, _ string, execCtx ExecContext) (*ToolRe
 	perms := CheckMacPermissions()
 
 	info := map[string]any{
-		"os":              runtime.GOOS,
-		"arch":            runtime.GOARCH,
-		"hostname":        hostname,
-		"user":            username,
-		"home_dir":        home,
-		"working_dir":     resolveWorkingDir("", execCtx.WorkingDir),
-		"now":             time.Now().Format(time.RFC3339),
-		"permissions":     perms,
-		"macos_version":   quickCmdOutput(ctx, "sw_vers", "-productVersion"),
-		"macos_build":     quickCmdOutput(ctx, "sw_vers", "-buildVersion"),
-		"uptime":          quickCmdOutput(ctx, "uptime"),
-		"disk_root":       quickCmdOutput(ctx, "df", "-h", "/"),
-		"battery":         quickCmdOutput(ctx, "pmset", "-g", "batt"),
-		"frontmost_app":   quickCmdOutput(ctx, "osascript", "-e", `tell application "System Events" to get name of first application process whose frontmost is true`),
+		"os":            runtime.GOOS,
+		"arch":          runtime.GOARCH,
+		"hostname":      hostname,
+		"user":          username,
+		"home_dir":      home,
+		"working_dir":   resolveWorkingDir("", execCtx.WorkingDir),
+		"now":           time.Now().Format(time.RFC3339),
+		"permissions":   perms,
+		"macos_version": quickCmdOutput(ctx, "sw_vers", "-productVersion"),
+		"macos_build":   quickCmdOutput(ctx, "sw_vers", "-buildVersion"),
+		"uptime":        quickCmdOutput(ctx, "uptime"),
+		"disk_root":     quickCmdOutput(ctx, "df", "-h", "/"),
+		"battery":       quickCmdOutput(ctx, "pmset", "-g", "batt"),
+		"frontmost_app": quickCmdOutput(ctx, "osascript", "-e", `tell application "System Events" to get name of first application process whose frontmost is true`),
 	}
 	b, _ := json.MarshalIndent(info, "", "  ")
 	return &ToolResult{Output: string(b)}, nil

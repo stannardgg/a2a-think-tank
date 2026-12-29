@@ -9,7 +9,7 @@ struct QAGovernanceEventsView: View {
                 governanceCard(ev)
             }
         }
-        .frame(maxWidth: 540, alignment: .leading)
+        .frame(maxWidth: AppTheme.Layout.cardMaxWidth, alignment: .leading)
     }
 
     @ViewBuilder
@@ -20,42 +20,32 @@ struct QAGovernanceEventsView: View {
                 Image(systemName: style.icon)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(style.color)
+                    .accessibilityHidden(true)
                 Text(style.title)
                     .font(.caption.bold())
                     .foregroundStyle(style.color)
                 if !ev.runID.isEmpty {
                     Text(ev.runID)
-                        .font(.system(.caption2, design: .monospaced))
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
                 if let stageIdx = ev.stageIndex {
-                    Text("Stage \(stageIdx)")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(style.color.opacity(0.14))
-                        .foregroundStyle(style.color)
-                        .clipShape(Capsule())
+                    StatusPill(text: "阶段 \(stageIdx)", color: style.color)
                 }
                 if let mode = ev.mode, !mode.isEmpty {
-                    Text(mode == "sequential" ? "串行隔离" : "并行隔离")
-                        .font(.caption2)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.14))
-                        .clipShape(Capsule())
+                    StatusPill(text: mode == "sequential" ? "串行隔离" : "并行隔离", color: .secondary)
                 }
                 Spacer(minLength: 4)
                 if let confirmed = ev.confirmedDefects, let suspected = ev.suspectedAlerts {
                     HStack(spacing: 4) {
                         Text("确认缺陷 \(confirmed)")
-                            .font(.caption2.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(.red)
                         Text("·")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                         Text("疑似告警 \(suspected)")
-                            .font(.caption2.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(.orange)
                     }
                 }
@@ -81,28 +71,27 @@ struct QAGovernanceEventsView: View {
                 HStack(spacing: 10) {
                     Label("5xx: \(cb.observed5xx)/\(cb.observedTotal) (\(String(format: "%.1f%%", cb.observed5xxRate * 100)))", systemImage: "waveform.path.ecg")
                     if cb.canceledTasksCount > 0 {
-                        Label("已发送 A2A Cancel: \(cb.canceledTasksCount)", systemImage: "bolt.slash.fill")
+                        Label("已发送取消指令: \(cb.canceledTasksCount)", systemImage: "bolt.slash.fill")
                             .foregroundStyle(.red)
                     }
                 }
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
             }
         }
-        .padding(9)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(style.color.opacity(0.08))
+        .background(style.color.opacity(0.08), in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
         .overlay(
-            RoundedRectangle(cornerRadius: 9)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
                 .strokeBorder(style.color.opacity(0.35), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
     private func cardStyle(for eventType: String) -> (title: String, icon: String, color: Color) {
         switch eventType {
         case "scope_blocked":
-            return ("Scope 白名单拦截", "shield.slash.fill", .red)
+            return ("白名单拦截", "shield.slash.fill", .red)
         case "circuit_breaker_tripped":
             return ("5xx 全局熔断触发", "bolt.trianglebadge.exclamationmark.fill", .red)
         case "run_started":
@@ -138,42 +127,29 @@ struct QAFindingCardView: View {
                 Image(systemName: finding.isConfirmedDefect ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(accentColor)
-                    .frame(width: 22, height: 22)
-                    .background(accentColor.opacity(0.14))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .frame(width: 24, height: 24)
+                    .background(accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(finding.isConfirmedDefect ? "确认缺陷" : "疑似告警")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(accentColor.opacity(0.16))
-                            .foregroundStyle(accentColor)
-                            .clipShape(Capsule())
-
-                        Text(finding.severity)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(severityColor.opacity(0.16))
-                            .foregroundStyle(severityColor)
-                            .clipShape(Capsule())
+                        StatusPill(text: finding.isConfirmedDefect ? "确认缺陷" : "疑似告警", color: accentColor)
+                        StatusPill(text: finding.severity, color: severityColor)
 
                         if let agentName = finding.agentName, !agentName.isEmpty {
                             Text(agentName)
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         if let skill = finding.skill, !skill.isEmpty {
                             Text(skill)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.indigo)
                         }
                     }
 
                     Text(finding.title)
-                        .font(.caption.weight(.semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(.primary)
                 }
 
@@ -186,9 +162,9 @@ struct QAFindingCardView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Text("证据 \(finding.evidence.count)")
-                            .font(.caption2)
+                            .font(.caption)
                         Image(systemName: ui.isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2)
+                            .font(.caption)
                     }
                     .foregroundStyle(.secondary)
                 }
@@ -206,23 +182,23 @@ struct QAFindingCardView: View {
             if let downgrade = finding.downgradeReason, !downgrade.isEmpty {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "info.circle.fill")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
                     Text(downgrade)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.orange)
                 }
-                .padding(7)
+                .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.1))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
             }
 
             if ui.isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     if finding.evidence.isEmpty {
                         Text("未附带任何证据项")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(finding.evidence.enumerated()), id: \.offset) { _, ev in
@@ -233,84 +209,83 @@ struct QAFindingCardView: View {
                     if let rec = finding.recommendation, !rec.isEmpty {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("修复建议")
-                                .font(.caption2.bold())
+                                .font(.caption.bold())
                                 .foregroundStyle(.secondary)
                             Text(rec)
-                                .font(.caption2)
+                                .font(.caption)
                                 .textSelection(.enabled)
                         }
                     }
                 }
             }
         }
-        .padding(10)
-        .frame(maxWidth: 540, alignment: .leading)
-        .background(accentColor.opacity(0.06))
+        .padding(11)
+        .frame(maxWidth: AppTheme.Layout.cardMaxWidth, alignment: .leading)
+        .background(accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
                 .strokeBorder(accentColor.opacity(0.35), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private func evidenceItemView(_ ev: EvidenceItemModel) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: ev.verified ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(ev.verified ? .green : .orange)
+                    .accessibilityHidden(true)
                 Text(ev.type)
-                    .font(.system(.caption2, design: .monospaced).bold())
+                    .font(.system(.caption, design: .monospaced).bold())
                 if let title = ev.title, !title.isEmpty {
                     Text(title)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Text(ev.verified ? "已核验" : "未通过")
-                    .font(.caption2.bold())
+                    .font(.caption.bold())
                     .foregroundStyle(ev.verified ? .green : .orange)
             }
 
             if let note = ev.verifyNote, !note.isEmpty {
                 Text(note)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             if let path = ev.artifactPath, !path.isEmpty {
-                Text("Artifact: \(path)")
-                    .font(.system(.caption2, design: .monospaced))
+                Text("证据文件：\(path)")
+                    .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
             }
             if let eid = ev.toolExecutionID, !eid.isEmpty {
-                Text("ToolExecutionID: \(eid)")
-                    .font(.system(.caption2, design: .monospaced))
+                Text("工具执行 ID：\(eid)")
+                    .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
             }
             if let req = ev.httpRequest, !req.isEmpty {
-                Text("REQ: \(req)")
-                    .font(.system(.caption2, design: .monospaced))
+                Text("请求：\(req)")
+                    .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(3)
             }
             if let resp = ev.httpResponse, !resp.isEmpty {
-                Text("RESP: \(resp)")
-                    .font(.system(.caption2, design: .monospaced))
+                Text("响应：\(resp)")
+                    .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(3)
             }
             if let script = ev.reproScript, !script.isEmpty {
-                Text("REPRO: \(script)")
-                    .font(.system(.caption2, design: .monospaced))
+                Text("复现脚本：\(script)")
+                    .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(4)
             }
         }
-        .padding(7)
+        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .textBackgroundColor).opacity(0.7))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .background(AppTheme.codeSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
     }
 
     private var severityColor: Color {

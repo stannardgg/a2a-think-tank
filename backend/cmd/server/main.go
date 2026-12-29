@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +20,7 @@ import (
 	"github.com/a2a-think-tank/backend/internal/config"
 	"github.com/a2a-think-tank/backend/internal/harness"
 	"github.com/a2a-think-tank/backend/internal/llm"
+	"github.com/a2a-think-tank/backend/internal/obs"
 	"github.com/a2a-think-tank/backend/internal/repository"
 	"github.com/a2a-think-tank/backend/internal/security"
 	"github.com/a2a-think-tank/backend/internal/service"
@@ -31,14 +32,18 @@ import (
 const appVersion = "1.1.0-harness"
 
 func main() {
+	obs.Init(false)
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		slog.Error("load config failed", "error", err)
+		os.Exit(1)
 	}
+	obs.Init(cfg.Debug)
 
 	db, err := repository.OpenSQLite(cfg.DBPath(), cfg.Debug)
 	if err != nil {
-		log.Fatalf("init database: %v", err)
+		slog.Error("init database failed", "error", err)
+		os.Exit(1)
 	}
 
 	diskStorage := storage.NewLocalDiskStorage(cfg.AttachmentsDir())
@@ -51,24 +56,30 @@ func main() {
 	settingRepo := repository.NewSettingRepo(db)
 	toolExecRepo := repository.NewToolExecutionRepo(db)
 	qaRunRepo := repository.NewQARunRepo(db)
+	tokenUsageRepo := repository.NewTokenUsageRepo(db)
 
 	hub := ws.NewHub()
+	tokenUsageSvc := service.NewTokenUsageService(tokenUsageRepo, runRepo, hub)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("listen %s: %v", addr, err)
+		slog.Error("listen failed", "addr", addr, "error", err)
+		os.Exit(1)
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 	selfBaseURL := fmt.Sprintf("http://%s:%d", cfg.Host, actualPort)
 
-	secretBox, err := security.NewSecretBox(cfg.DataDir)
+	secretBox, err := security.NewSecretBoxWithKeychain(cfg.DataDir, cfg.UseKeychain)
 	if err != nil {
-		log.Fatalf("init secret box: %v", err)
+		slog.Error("init secret box failed", "error", err)
+		os.Exit(1)
 	}
 	a2aClient := a2acli.New()
 	agentSvc := service.NewAgentService(agentRepo, func() string { return selfBaseURL }, a2aClient, secretBox)
 	llmProvider := llm.NewEinoProvider(settingRepo)
+	llmProvider.SetSecretBox(secretBox)
+	llmProvider.SetUsageRecorder(tokenUsageSvc)
 	fileSvc := service.NewFileService(attRepo, diskStorage)
 	memorySvc := service.NewMemoryService(memRepo, convRepo, msgRepo, llmProvider)
 	memorySvc.SetSettingRepo(settingRepo)
@@ -79,19 +90,46 @@ func main() {
 	harnessRunner.SetA2ABridge(service.NewA2AHarnessBridge(agentSvc, a2aClient, qaGovernance))
 	hostedSrv := hosted.NewServer(agentSvc, llmProvider, harnessRunner)
 	chatSvc := service.NewChatService(agentSvc, convRepo, msgRepo, runRepo, fileSvc, memorySvc, a2aClient, hub)
+	hostedSrv.SetHistoryLoader(chatSvc.BuildConversationContext)
+	chatSvc.SetUsageRecorder(tokenUsageSvc)
+	chatSvc.SetOnCancelConversation(func(conversationID string) {
+		hostedSrv.CancelConversation(conversationID)
+	})
+
+	if recoveredMsgs, recoveredRuns, err := chatSvc.RecoverStaleRuns(context.Background()); err != nil {
+		slog.Warn("recover stale streaming runs failed", "error", err)
+	} else if recoveredMsgs > 0 || recoveredRuns > 0 {
+		slog.Info("recovered stale runs on startup", "messages", recoveredMsgs, "task_runs", recoveredRuns)
+	}
+	// Also reset QA runs and tool executions that were left in non-terminal states by a crash.
+	if recoveredQARuns, recoveredTools, err := qaGovernance.RecoverStaleRuns(context.Background()); err != nil {
+		slog.Warn("recover stale QA/tool runs failed", "error", err)
+	} else if recoveredQARuns > 0 || recoveredTools > 0 {
+		slog.Info("recovered stale runs on startup", "qa_runs", recoveredQARuns, "tool_executions", recoveredTools)
+	}
+
+	// Periodic garbage collection for unbound attachments, deleted-conversation attachments,
+	// and historical QA sandbox directories.
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	gcDone := service.StartStorageGCLoop(bgCtx, attRepo, diskStorage, cfg.QASandboxesDir(), time.Hour, service.DefaultStorageGCOptions())
 
 	if err := service.SeedDefaultQASuiteOnStartup(context.Background(), settingRepo, agentSvc, chatSvc); err != nil {
-		log.Printf("warning: seed default QA agent suite failed: %v", err)
+		slog.Warn("seed default QA agent suite failed", "error", err)
 	}
 
 	authToken := strings.TrimSpace(os.Getenv("THINKTANK_AUTH_TOKEN"))
 	if authToken == "" {
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
-			log.Fatalf("generate auth token: %v", err)
+			slog.Error("generate auth token failed", "error", err)
+			os.Exit(1)
 		}
 		authToken = hex.EncodeToString(raw)
 	}
+
+	// Internal calls to hosted A2A endpoints and the endpoints themselves share the local auth token.
+	agentSvc.SetLocalAuthToken(authToken)
+	hostedSrv.SetAuthToken(authToken)
 
 	router := transporthttp.NewRouter(transporthttp.Dependencies{
 		DB:            db,
@@ -102,7 +140,9 @@ func main() {
 		MemorySvc:     memorySvc,
 		HarnessRunner: harnessRunner,
 		QAGovernance:  qaGovernance,
+		TokenUsageSvc: tokenUsageSvc,
 		SettingRepo:   settingRepo,
+		SecretBox:     secretBox,
 		AuthToken:     authToken,
 		Debug:         cfg.Debug,
 		Version:       appVersion,
@@ -129,14 +169,28 @@ func main() {
 
 	select {
 	case sig := <-sigCh:
-		log.Printf("received signal %s, shutting down...", sig)
+		slog.Info("shutdown signal received", "signal", sig.String())
 	case serveErr := <-errCh:
-		log.Fatalf("server error: %v", serveErr)
+		slog.Error("server error", "error", serveErr)
+		os.Exit(1)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Ordered graceful shutdown: stop accepting HTTP requests, cancel active streaming /
+	// QA / background memory work, close WebSocket clients, stop GC, then close SQLite pools.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("graceful shutdown error: %v", err)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("graceful shutdown error", "error", err)
+	}
+	chatSvc.Shutdown(shutdownCtx)
+	qaGovernance.Shutdown(shutdownCtx)
+	hub.Close()
+	bgCancel()
+	select {
+	case <-gcDone:
+	case <-shutdownCtx.Done():
+	}
+	if err := repository.CloseSQLite(db); err != nil {
+		slog.Error("sqlite close error", "error", err)
 	}
 }

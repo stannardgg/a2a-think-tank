@@ -15,7 +15,8 @@ final class GroupFormState: ObservableObject {
         self.title = group?.title ?? ""
         self.groupMode = group?.groupMode ?? "broadcast"
         self.moderatorAgentID = group?.moderatorAgentID ?? ""
-        self.maxRounds = 1
+        // Preserve existing max_rounds when editing an existing round-robin group (F8)
+        self.maxRounds = group?.maxRounds ?? 1
         if let group {
             self.selectedMemberIDs = Set(group.memberAgentIDs)
         } else {
@@ -33,60 +34,83 @@ final class GroupFormState: ObservableObject {
             selectedMemberIDs.insert(id)
         }
     }
+
+    func selectAll(_ agents: [AgentModel]) {
+        selectedMemberIDs = Set(agents.map(\.id))
+    }
+
+    func clearAll() {
+        selectedMemberIDs.removeAll()
+    }
 }
 
 struct GroupFormView: View {
     @StateObject private var form: GroupFormState
     let allAgents: [AgentModel]
+    let isSaving: Bool
+    let errorMessage: String?
+    let onDismissError: () -> Void
     let onCancel: () -> Void
     let onSave: (String?, String, String, String?, Int, [String]) -> Void
 
     init(
         group: ConversationModel?,
         allAgents: [AgentModel],
+        isSaving: Bool = false,
+        errorMessage: String? = nil,
+        onDismissError: @escaping () -> Void = {},
         onCancel: @escaping () -> Void,
         onSave: @escaping (String?, String, String, String?, Int, [String]) -> Void
     ) {
         _form = StateObject(wrappedValue: GroupFormState(group: group, allAgents: allAgents))
         self.allAgents = allAgents
+        self.isSaving = isSaving
+        self.errorMessage = errorMessage
+        self.onDismissError = onDismissError
         self.onCancel = onCancel
         self.onSave = onSave
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Text(form.editingID == nil ? "创建智囊团群聊" : "编辑群聊设置")
                 .font(.title2.bold())
 
+            if let errorMessage {
+                InlineErrorBanner(message: errorMessage, onDismiss: onDismissError)
+            }
+
             Form {
-                TextField("群聊名称（如：架构评审委员会）", text: $form.title)
+                Section("群聊信息") {
+                    TextField("群聊名称（如：架构评审委员会）", text: $form.title)
 
-                Picker("发言模式", selection: $form.groupMode) {
-                    Text("广播并发（全员同时回复）").tag("broadcast")
-                    Text("@点名模式（仅被 @ 的成员回复）").tag("mention")
-                    Text("主持人模式（自动分诊挑选专家 + 总控汇总）").tag("moderator")
-                    Text("轮流辩论（按序发言、互见观点）").tag("round_robin")
-                }
-
-                if form.groupMode == "moderator" {
-                    Picker("指定总控 / 主持人", selection: $form.moderatorAgentID) {
-                        Text("自动分诊（不指定固定总控）").tag("")
-                        Divider()
-                        ForEach(allAgents) { agent in
-                            Text(agent.isOrchestrator ? "\(agent.name)（总控）" : agent.name)
-                                .tag(agent.id)
-                        }
+                    Picker("发言模式", selection: $form.groupMode) {
+                        Text("广播并发（全员同时回复）").tag("broadcast")
+                        Text("@点名模式（仅被 @ 的成员回复）").tag("mention")
+                        Text("主持人模式（自动分诊挑选专家 + 总控汇总）").tag("moderator")
+                        Text("轮流辩论（按序发言、互见观点）").tag("round_robin")
                     }
-                    Text("指定总控后，系统将依据专家声明的 A2A Skills 分诊派单，并在专家完成后由总控输出最终汇总裁决。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+
+                    if form.groupMode == "moderator" {
+                        Picker("指定总控 / 主持人", selection: $form.moderatorAgentID) {
+                            Text("自动分诊（不指定固定总控）").tag("")
+                            Divider()
+                            ForEach(allAgents) { agent in
+                                Text(agent.isOrchestrator ? "\(agent.name)（总控）" : agent.name)
+                                    .tag(agent.id)
+                            }
+                        }
+                        Text("指定总控后，系统将依据专家声明的 A2A Skills 分诊派单，并在专家完成后由总控输出最终汇总裁决。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if form.groupMode == "round_robin" {
+                        Stepper("最大辩论轮次：\(form.maxRounds) 轮（上限 5 轮防死循环）", value: $form.maxRounds, in: 1...5)
+                    }
                 }
 
-                if form.groupMode == "round_robin" {
-                    Stepper("最大辩论轮次：\(form.maxRounds) 轮（上限 5 轮防死循环）", value: $form.maxRounds, in: 1...5)
-                }
-
-                Section("选择群成员（已选 \(form.selectedMemberIDs.count) 位）") {
+                Section {
                     if allAgents.isEmpty {
                         Text("暂无可选 Agent，请先创建托管 Agent。")
                             .font(.caption)
@@ -95,23 +119,18 @@ struct GroupFormView: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 8) {
                                 ForEach(allAgents) { agent in
+                                    let tint = AppTheme.agentTint(for: agent.id, isOrchestrator: agent.isOrchestrator)
                                     Toggle(isOn: Binding(
                                         get: { form.selectedMemberIDs.contains(agent.id) },
                                         set: { _ in form.toggle(agent.id) }
                                     )) {
                                         HStack(spacing: 8) {
                                             Image(systemName: agent.avatar.isEmpty ? "brain.head.profile" : agent.avatar)
-                                                .foregroundStyle(agent.isOrchestrator ? .purple : .accentColor)
+                                                .foregroundStyle(tint)
                                             Text(agent.name)
                                                 .font(.body)
                                             if agent.isOrchestrator {
-                                                Text("总控")
-                                                    .font(.caption2.bold())
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(Color.purple.opacity(0.16))
-                                                    .foregroundStyle(.purple)
-                                                    .clipShape(Capsule())
+                                                StatusPill(text: "总控", color: tint)
                                             }
                                             if !agent.description.isEmpty {
                                                 Text("· \(agent.description)")
@@ -126,29 +145,55 @@ struct GroupFormView: View {
                             }
                             .padding(.vertical, 4)
                         }
-                        .frame(maxHeight: 180)
+                        .frame(maxHeight: 190)
+                    }
+                } header: {
+                    HStack {
+                        Text("选择群成员（已选 \(form.selectedMemberIDs.count)/\(allAgents.count) 位）")
+                        Spacer()
+                        if !allAgents.isEmpty {
+                            Button("全选") { form.selectAll(allAgents) }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                            Button("清空") { form.clearAll() }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                        }
                     }
                 }
             }
+            .formStyle(.grouped)
 
             HStack {
                 Spacer()
                 Button("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("保存") {
+                    .disabled(isSaving)
+
+                Button {
                     let orderedIDs = allAgents.map(\.id).filter { form.selectedMemberIDs.contains($0) }
                     let modID: String? = (form.groupMode == "moderator" && !form.moderatorAgentID.isEmpty) ? form.moderatorAgentID : nil
                     onSave(form.editingID, form.title, form.groupMode, modID, form.maxRounds, orderedIDs)
+                } label: {
+                    if isSaving {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("保存中…")
+                        }
+                    } else {
+                        Text("保存")
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
                 .disabled(
+                    isSaving ||
                     form.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                     form.selectedMemberIDs.isEmpty
                 )
             }
         }
         .padding(20)
-        .frame(minWidth: 440, idealWidth: 500, maxWidth: 560)
+        .frame(minWidth: 460, idealWidth: 520, maxWidth: 600, minHeight: 400, idealHeight: 480)
     }
 }

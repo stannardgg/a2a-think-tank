@@ -237,8 +237,8 @@ func a2aTools() []*ToolSpec {
 			},
 			Summarize: func(argsJSON string) string {
 				var a struct {
-					TargetURL string            `json:"target_url"`
-					Tasks     []QAPlanTaskInput `json:"tasks"`
+					TargetURL string             `json:"target_url"`
+					Tasks     []QAPlanTaskInput  `json:"tasks"`
 					Stages    []QAPlanStageInput `json:"stages"`
 				}
 				_ = json.Unmarshal([]byte(argsJSON), &a)

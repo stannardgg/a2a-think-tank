@@ -10,7 +10,6 @@ import (
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/cloudwego/eino/schema"
-	"github.com/google/uuid"
 )
 
 func qaTools() []*ToolSpec {
@@ -137,7 +136,7 @@ func execReportQAFinding(_ context.Context, argsJSON string, execCtx ExecContext
 	}
 
 	rawFinding := domain.QAFinding{
-		ID:             "finding_" + uuid.NewString()[:8],
+		ID:             domain.NewID("finding_"),
 		RunID:          runID,
 		AgentID:        execCtx.AgentID,
 		AgentName:      execCtx.AgentName,

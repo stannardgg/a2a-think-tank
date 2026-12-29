@@ -3,11 +3,10 @@ package harness
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/a2a-think-tank/backend/internal/domain"
 )
 
 // ApprovalDecision represents a user's response to a pending laptop operation prompt.
@@ -82,7 +81,7 @@ func (m *ApprovalManager) IsSessionAutoApprove(conversationID string) bool {
 // Register creates a new pending approval entry and returns its ID and waiter channel.
 func (m *ApprovalManager) Register(req PendingApproval) (string, <-chan ApprovalOutcome) {
 	if req.ID == "" {
-		req.ID = "appr_" + uuid.NewString()[:8]
+		req.ID = domain.NewID("appr_")
 	}
 	if req.CreatedAt.IsZero() {
 		req.CreatedAt = time.Now()
@@ -118,14 +117,14 @@ func (m *ApprovalManager) Resolve(approvalID string, decision ApprovalDecision, 
 	switch decision {
 	case DecisionApprove, DecisionApproveSession, DecisionReject:
 	default:
-		return nil, fmt.Errorf("invalid approval decision: %q", decision)
+		return nil, domain.NewValidationError("invalid approval decision: %q", decision)
 	}
 
 	m.mu.Lock()
 	entry, ok := m.pending[approvalID]
 	if !ok {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("approval %s not found or already resolved", approvalID)
+		return nil, domain.NewNotFoundError("approval %s not found or already resolved", approvalID)
 	}
 	delete(m.pending, approvalID)
 	if decision == DecisionApproveSession && entry.info.ConversationID != "" {

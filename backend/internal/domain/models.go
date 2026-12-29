@@ -1,12 +1,18 @@
 package domain
 
 import (
+	"encoding/json"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 const (
+	// MessageSearchIndexVersion is bumped whenever the search_text extraction / FTS indexing
+	// pipeline changes; messages below this version are reindexed once at startup.
+	MessageSearchIndexVersion = 1
 	// MaxPageLimit caps all paginated list queries to prevent unbounded scans / DoS amplification.
 	MaxPageLimit = 200
 	// MaxMessageTextRunes caps user message text length (in Unicode characters).
@@ -205,14 +211,64 @@ const (
 
 // Message stores a single turn in a conversation using A2A Part JSON.
 type Message struct {
-	ID             string        `gorm:"primaryKey;type:text" json:"id"`
-	ConversationID string        `gorm:"type:text;not null;index" json:"conversation_id"`
-	SenderType     SenderType    `gorm:"type:text;not null" json:"sender_type"`
-	SenderAgentID  *string       `gorm:"type:text;index" json:"sender_agent_id,omitempty"`
-	PartsJSON      string        `gorm:"type:text;not null" json:"parts_json"`
-	Status         MessageStatus `gorm:"type:text;not null;default:completed" json:"status"`
-	ErrorMessage   string        `gorm:"type:text" json:"error_message,omitempty"`
-	CreatedAt      time.Time     `gorm:"index" json:"created_at"`
+	ID             string     `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID string     `gorm:"type:text;not null;index" json:"conversation_id"`
+	SenderType     SenderType `gorm:"type:text;not null" json:"sender_type"`
+	SenderAgentID  *string    `gorm:"type:text;index" json:"sender_agent_id,omitempty"`
+	PartsJSON      string     `gorm:"type:text;not null" json:"parts_json"`
+	SearchText     string     `gorm:"type:text;not null;default:''" json:"-"`
+	// SearchIndexVersion records the indexing pipeline version applied to this row so
+	// backfill only visits rows that have not been indexed yet.
+	SearchIndexVersion int           `gorm:"not null;default:0" json:"-"`
+	Status             MessageStatus `gorm:"type:text;not null;default:completed" json:"status"`
+	ErrorMessage       string        `gorm:"type:text" json:"error_message,omitempty"`
+	CreatedAt          time.Time     `gorm:"index" json:"created_at"`
+}
+
+// MessageSearchHit represents a matched message returned by global or in-conversation search.
+type MessageSearchHit struct {
+	MessageID         string           `json:"message_id"`
+	ConversationID    string           `json:"conversation_id"`
+	ConversationTitle string           `json:"conversation_title"`
+	ConversationType  ConversationType `json:"conversation_type"`
+	SenderType        SenderType       `json:"sender_type"`
+	SenderAgentID     *string          `json:"sender_agent_id,omitempty"`
+	Snippet           string           `json:"snippet"`
+	CreatedAt         time.Time        `json:"created_at"`
+}
+
+// ExtractPartsSearchText extracts plain searchable text from A2A PartsJSON
+// (text parts and attachment file names), excluding JSON keys and binary payloads.
+func ExtractPartsSearchText(partsJSON string) string {
+	if strings.TrimSpace(partsJSON) == "" {
+		return ""
+	}
+	var parts []Part
+	if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range parts {
+		switch p.Kind {
+		case "text":
+			if t := strings.TrimSpace(p.Text); t != "" {
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(t)
+			}
+		case "file":
+			if p.File != nil {
+				if name := strings.TrimSpace(p.File.Name); name != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(name)
+				}
+			}
+		}
+	}
+	return sb.String()
 }
 
 // Attachment represents an uploaded multimodal file.
@@ -331,5 +387,106 @@ type StreamEnvelope struct {
 	AgentID        string `json:"agent_id,omitempty"`
 	TaskRunID      string `json:"task_run_id,omitempty"`
 	Timestamp      int64  `json:"timestamp"`
-	Data           any    `json:"data,omitempty"`
+	// Seq is a per-conversation monotonically increasing sequence number assigned by the
+	// WebSocket hub, used by clients to resume after reconnect via last_seq.
+	Seq  int64 `json:"seq,omitempty"`
+	Data any   `json:"data,omitempty"`
+}
+
+// TokenUsage represents token consumption for a single LLM invocation or aggregate.
+type TokenUsage struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	TotalTokens  int64 `json:"total_tokens"`
+	Estimated    bool  `json:"estimated,omitempty"`
+}
+
+// TokenUsageRecord persists one LLM call's token consumption for real-time conversation and daily analytics.
+type TokenUsageRecord struct {
+	ID             string    `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID string    `gorm:"type:text;index" json:"conversation_id"`
+	MessageID      string    `gorm:"type:text;index" json:"message_id,omitempty"`
+	TaskRunID      string    `gorm:"type:text;index" json:"task_run_id,omitempty"`
+	AgentID        string    `gorm:"type:text;index" json:"agent_id,omitempty"`
+	Source         string    `gorm:"type:text;not null;default:chat;index" json:"source"` // chat | harness | summary | memory_extract | moderator_route | remote_a2a
+	Provider       string    `gorm:"type:text" json:"provider,omitempty"`
+	Model          string    `gorm:"type:text" json:"model,omitempty"`
+	InputTokens    int64     `gorm:"not null;default:0" json:"input_tokens"`
+	OutputTokens   int64     `gorm:"not null;default:0" json:"output_tokens"`
+	TotalTokens    int64     `gorm:"not null;default:0" json:"total_tokens"`
+	Estimated      bool      `gorm:"not null;default:false" json:"estimated"`
+	DayKey         string    `gorm:"type:text;not null;index" json:"day_key"` // YYYY-MM-DD in local timezone
+	CreatedAt      time.Time `gorm:"index" json:"created_at"`
+}
+
+// TokenUsageTotals aggregates input/output/total tokens across any scope.
+type TokenUsageTotals struct {
+	InputTokens    int64 `json:"input_tokens"`
+	OutputTokens   int64 `json:"output_tokens"`
+	TotalTokens    int64 `json:"total_tokens"`
+	CallCount      int64 `json:"call_count"`
+	EstimatedCalls int64 `json:"estimated_calls"`
+}
+
+// ConversationTokenStats aggregates real-time token consumption for a single conversation.
+type ConversationTokenStats struct {
+	ConversationID    string           `json:"conversation_id"`
+	ConversationTitle string           `json:"conversation_title"`
+	ConversationType  ConversationType `json:"conversation_type"`
+	InputTokens       int64            `json:"input_tokens"`
+	OutputTokens      int64            `json:"output_tokens"`
+	TotalTokens       int64            `json:"total_tokens"`
+	CallCount         int64            `json:"call_count"`
+	EstimatedCalls    int64            `json:"estimated_calls"`
+	LastUsedAt        *time.Time       `json:"last_used_at,omitempty"`
+}
+
+// DailyTokenStats aggregates total token consumption for a calendar day (local YYYY-MM-DD).
+type DailyTokenStats struct {
+	Date           string `json:"date"`
+	InputTokens    int64  `json:"input_tokens"`
+	OutputTokens   int64  `json:"output_tokens"`
+	TotalTokens    int64  `json:"total_tokens"`
+	CallCount      int64  `json:"call_count"`
+	EstimatedCalls int64  `json:"estimated_calls"`
+}
+
+// TokenUsageOverview bundles today's total, all-time total, daily history, and per-conversation breakdown.
+type TokenUsageOverview struct {
+	Today         DailyTokenStats          `json:"today"`
+	AllTime       TokenUsageTotals         `json:"all_time"`
+	Daily         []DailyTokenStats        `json:"daily"`
+	Conversations []ConversationTokenStats `json:"conversations"`
+}
+
+// TokenUsageRollup is a materialized incremental aggregate over token_usage_records.
+// Scope is one of "global" (ScopeKey ""), "day" (YYYY-MM-DD), "conversation" (conversation ID)
+// or "task_run" (task run ID). Rows are UPSERT-incremented in the same transaction as the raw record.
+type TokenUsageRollup struct {
+	Scope          string    `gorm:"primaryKey;type:text" json:"scope"`
+	ScopeKey       string    `gorm:"primaryKey;type:text" json:"scope_key"`
+	InputTokens    int64     `gorm:"not null;default:0" json:"input_tokens"`
+	OutputTokens   int64     `gorm:"not null;default:0" json:"output_tokens"`
+	TotalTokens    int64     `gorm:"not null;default:0" json:"total_tokens"`
+	CallCount      int64     `gorm:"not null;default:0" json:"call_count"`
+	EstimatedCalls int64     `gorm:"not null;default:0" json:"estimated_calls"`
+	LastUsedAt     time.Time `json:"last_used_at"`
+}
+
+// TokenUsage rollup scopes.
+const (
+	TokenUsageScopeGlobal       = "global"
+	TokenUsageScopeDay          = "day"
+	TokenUsageScopeConversation = "conversation"
+	TokenUsageScopeTaskRun      = "task_run"
+)
+
+// NewID returns a prefixed, time-ordered UUIDv7 identifier. UUIDv7 keeps primary-key inserts
+// sequential for SQLite B-tree locality while retaining full 128-bit uniqueness (unlike 8-char
+// truncated UUIDv4 prefixes, which collide at ~2^16 rows).
+func NewID(prefix string) string {
+	if id, err := uuid.NewV7(); err == nil {
+		return prefix + id.String()
+	}
+	return prefix + uuid.NewString()
 }

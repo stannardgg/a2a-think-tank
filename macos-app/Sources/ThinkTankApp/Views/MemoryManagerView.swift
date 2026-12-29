@@ -6,6 +6,7 @@ final class MemoryEditorState: ObservableObject {
     @Published var category: String = "preference"
     @Published var content: String = ""
     @Published var importance: Double = 0.8
+    @Published var pendingDeleteMemory: MemoryModel?
 }
 
 struct MemoryManagerView: View {
@@ -18,8 +19,19 @@ struct MemoryManagerView: View {
                 Label("长期记忆管理", systemImage: "brain")
                     .font(.title2.bold())
                 Spacer()
+                if vm.isLoadingMemories {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Button("关闭") {
                     vm.showMemoryManager = false
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            if let err = vm.sheetErrorMessage {
+                InlineErrorBanner(message: err) {
+                    vm.sheetErrorMessage = nil
                 }
             }
 
@@ -28,9 +40,10 @@ struct MemoryManagerView: View {
                 Picker("作用域", selection: $vm.memoryFilterScope) {
                     Text("全部").tag("")
                     Text("用户全局").tag("global")
-                    Text("当前 Agent 专属").tag("agent")
+                    Text("当前 Agent").tag("agent")
                     Text("群组共识").tag("group")
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 320)
                 .onChange(of: vm.memoryFilterScope) { _, _ in
@@ -46,38 +59,43 @@ struct MemoryManagerView: View {
                 Button("搜索") {
                     Task { await vm.refreshMemories() }
                 }
+                .disabled(vm.isLoadingMemories)
             }
 
             // Memory list
-            if vm.memories.isEmpty {
+            if vm.isLoadingMemories && vm.memories.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在加载长期记忆…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 200)
+            } else if vm.memories.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "tray")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text("暂无长期记忆")
+                        .font(.headline)
                         .foregroundStyle(.secondary)
                     Text("对话中提及个人偏好、项目背景或决策时会自动提炼，也可以在下方手动添加。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .frame(maxWidth: .infinity, minHeight: 180)
+                .frame(maxWidth: .infinity, minHeight: 200)
             } else {
                 List {
                     ForEach(vm.memories) { mem in
                         HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 6) {
-                                    Text(scopeLabel(mem.scope))
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.15))
-                                        .clipShape(Capsule())
-                                    Text(mem.category)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    StatusPill(text: AppLabels.memoryScopeLabel(mem.scope), color: .accentColor)
+                                    StatusPill(text: AppLabels.memoryCategoryLabel(mem.category), color: .secondary)
                                     Text(String(format: "权重 %.1f", mem.importance))
-                                        .font(.caption2)
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 Text(mem.content)
@@ -86,7 +104,7 @@ struct MemoryManagerView: View {
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                Task { await vm.deleteMemory(mem) }
+                                editor.pendingDeleteMemory = mem
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -131,35 +149,58 @@ struct MemoryManagerView: View {
                 HStack(spacing: 10) {
                     TextField("例如：我的后端技术栈偏好 Go + SQLite，回复尽量简洁", text: $editor.content)
                         .textFieldStyle(.roundedBorder)
+                        .onSubmit { submitNewMemory() }
 
-                    Button("添加") {
-                        let text = editor.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty else { return }
-                        editor.content = ""
-                        Task {
-                            await vm.addMemory(
-                                scope: editor.scope,
-                                category: editor.category,
-                                content: text,
-                                importance: editor.importance
-                            )
+                    Button {
+                        submitNewMemory()
+                    } label: {
+                        if vm.isSavingMemory {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("添加")
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(editor.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(vm.isSavingMemory || editor.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
         .padding(20)
-        .frame(minWidth: 520, idealWidth: 620, maxWidth: 740, minHeight: 400, idealHeight: 480, maxHeight: 620)
+        .frame(minWidth: 540, idealWidth: 640, maxWidth: 760, minHeight: 420, idealHeight: 500, maxHeight: 640)
+        .confirmationDialog(
+            "确定删除这条长期记忆？",
+            isPresented: Binding(
+                get: { editor.pendingDeleteMemory != nil },
+                set: { if !$0 { editor.pendingDeleteMemory = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: editor.pendingDeleteMemory
+        ) { mem in
+            Button("确认删除", role: .destructive) {
+                editor.pendingDeleteMemory = nil
+                Task { await vm.deleteMemory(mem) }
+            }
+            Button("取消", role: .cancel) {
+                editor.pendingDeleteMemory = nil
+            }
+        } message: { mem in
+            Text(mem.content)
+        }
     }
 
-    private func scopeLabel(_ scope: String) -> String {
-        switch scope {
-        case "global": return "全局"
-        case "agent": return "Agent 专属"
-        case "group": return "群组"
-        default: return scope
+    private func submitNewMemory() {
+        let text = editor.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !vm.isSavingMemory else { return }
+        Task {
+            let ok = await vm.addMemory(
+                scope: editor.scope,
+                category: editor.category,
+                content: text,
+                importance: editor.importance
+            )
+            if ok {
+                editor.content = ""
+            }
         }
     }
 }

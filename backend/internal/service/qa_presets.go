@@ -3,11 +3,10 @@ package service
 import (
 	"context"
 	"fmt"
-	"log"
 	"strings"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
-	"github.com/a2a-think-tank/backend/internal/repository"
+	"github.com/a2a-think-tank/backend/internal/obs"
 )
 
 const (
@@ -60,12 +59,12 @@ type QASuiteResult struct {
 func ListQAPresets() []QAPresetDescriptor {
 	return []QAPresetDescriptor{
 		{
-			PresetKey: PresetKeyQAOrchestrator,
-			Name:      "测试总控 Agent",
-			Role:      domain.AgentRoleOrchestrator,
-			Avatar:    "point.3.connected.trianglepath.dotted",
-			Optional:  false,
-			Focus:     "测试策略制定、风险分级、A2A 专家编排调度与质量门禁裁决",
+			PresetKey:   PresetKeyQAOrchestrator,
+			Name:        "测试总控 Agent",
+			Role:        domain.AgentRoleOrchestrator,
+			Avatar:      "point.3.connected.trianglepath.dotted",
+			Optional:    false,
+			Focus:       "测试策略制定、风险分级、A2A 专家编排调度与质量门禁裁决",
 			Description: "测试总控编排中心：解析测试目标与变更风险，通过 A2A 协议动态发现并调度各领域专家 Agent 并行/串行执行，汇总 Artifact 产出最终质量门禁报告",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -130,12 +129,12 @@ func ListQAPresets() []QAPresetDescriptor {
 - 严格遵守 Scope 白名单与防失控熔断护栏。`,
 		},
 		{
-			PresetKey: PresetKeyQAFunctionalContract,
-			Name:      "功能与契约 Agent",
-			Role:      domain.AgentRoleSpecialist,
-			Avatar:    "checkmark.seal.fill",
-			Optional:  false,
-			Focus:     "业务逻辑、边界值、接口契约",
+			PresetKey:   PresetKeyQAFunctionalContract,
+			Name:        "功能与契约 Agent",
+			Role:        domain.AgentRoleSpecialist,
+			Avatar:      "checkmark.seal.fill",
+			Optional:    false,
+			Focus:       "业务逻辑、边界值、接口契约",
 			Description: "专注业务逻辑验证、边界值分析与 API 接口契约测试（Pytest / Schemathesis），产出用例集、断言结果 JSON 与失败复现 curl",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -188,12 +187,12 @@ func ListQAPresets() []QAPresetDescriptor {
 3. **失败请求复现 curl**：对每条失败断言提供可直接复制执行的脱敏 curl 复现命令及根因分析。`,
 		},
 		{
-			PresetKey: PresetKeyQAUIInteraction,
-			Name:      "UI 与交互 Agent",
-			Role:      domain.AgentRoleSpecialist,
-			Avatar:    "macwindow",
-			Optional:  false,
-			Focus:     "视觉布局、交互死链、响应式、无障碍(a11y)",
+			PresetKey:   PresetKeyQAUIInteraction,
+			Name:        "UI 与交互 Agent",
+			Role:        domain.AgentRoleSpecialist,
+			Avatar:      "macwindow",
+			Optional:    false,
+			Focus:       "视觉布局、交互死链、响应式、无障碍(a11y)",
 			Description: "专注前端视觉布局巡检、交互死链探索、响应式适配与无障碍(a11y)检查（Playwright + 视觉模型），产出异常截图、DOM 快照与 Console/Network 报错",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -247,12 +246,12 @@ func ListQAPresets() []QAPresetDescriptor {
 3. **Console/Network 报错**：按严重度整理控制台异常堆栈、失败网络请求（URL / Method / Status / 耗时）与复现步骤。`,
 		},
 		{
-			PresetKey: PresetKeyQASecurityCompliance,
-			Name:      "安全与合规 Agent",
-			Role:      domain.AgentRoleSpecialist,
-			Avatar:    "shield.lefthalf.filled",
-			Optional:  false,
-			Focus:     "注入、越权(IDOR)、敏感信息泄露、配置缺陷",
+			PresetKey:   PresetKeyQASecurityCompliance,
+			Name:        "安全与合规 Agent",
+			Role:        domain.AgentRoleSpecialist,
+			Avatar:      "shield.lefthalf.filled",
+			Optional:    false,
+			Focus:       "注入、越权(IDOR)、敏感信息泄露、配置缺陷",
 			Description: "专注注入漏洞、水平/垂直越权(IDOR)、敏感信息泄露与安全配置审计（Nuclei / ZAP / 自定义脚本），产出漏洞 PoC、CVSS 风险等级与修复建议",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -306,12 +305,12 @@ func ListQAPresets() []QAPresetDescriptor {
 3. **修复建议**：给出可直接落地的代码级修复方案、配置加固项与回归验证方法。`,
 		},
 		{
-			PresetKey: PresetKeyQAPerformance,
-			Name:      "性能与韧性 Agent",
-			Role:      domain.AgentRoleSpecialist,
-			Avatar:    "speedometer",
-			Optional:  false,
-			Focus:     "吞吐、P99 延迟、并发竞争、弱网/容错",
+			PresetKey:   PresetKeyQAPerformance,
+			Name:        "性能与韧性 Agent",
+			Role:        domain.AgentRoleSpecialist,
+			Avatar:      "speedometer",
+			Optional:    false,
+			Focus:       "吞吐、P99 延迟、并发竞争、弱网/容错",
 			Description: "专注负载压测、P99 延迟分析、并发竞争定位与弱网故障注入（k6 / Locust / Toxiproxy），产出延迟分位图、瓶颈接口列表与错误率曲线",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -364,12 +363,12 @@ func ListQAPresets() []QAPresetDescriptor {
 3. **错误率曲线**：展示随并发压力或故障注入阶段变化的错误率时间序列及主要错误码分布。`,
 		},
 		{
-			PresetKey: PresetKeyQACodeRegression,
-			Name:      "代码变更回归 Agent",
-			Role:      domain.AgentRoleSpecialist,
-			Avatar:    "arrow.triangle.branch",
-			Optional:  false,
-			Focus:     "精准影响面分析、历史 Bug 防复发",
+			PresetKey:   PresetKeyQACodeRegression,
+			Name:        "代码变更回归 Agent",
+			Role:        domain.AgentRoleSpecialist,
+			Avatar:      "arrow.triangle.branch",
+			Optional:    false,
+			Focus:       "精准影响面分析、历史 Bug 防复发",
 			Description: "基于 Git Diff 与 AST/调用链分析精准识别变更影响面并结合历史 Bug 执行定向回归（Git Diff + AST 分析），产出受影响模块清单与定向回归报告",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -413,12 +412,12 @@ func ListQAPresets() []QAPresetDescriptor {
 2. **定向回归报告**：列出已执行和建议补充的回归用例清单、执行结果（通过/失败/跳过）、覆盖缺口及防复发建议。`,
 		},
 		{
-			PresetKey: PresetKeyQAA2AConformance,
-			Name:      "A2A 合规 Agent",
-			Role:      domain.AgentRoleSpecialist,
-			Avatar:    "antenna.radiowaves.left.and.right",
-			Optional:  true,
-			Focus:     "若被测软件本身也是 Agent",
+			PresetKey:   PresetKeyQAA2AConformance,
+			Name:        "A2A 合规 Agent",
+			Role:        domain.AgentRoleSpecialist,
+			Avatar:      "antenna.radiowaves.left.and.right",
+			Optional:    true,
+			Focus:       "若被测软件本身也是 Agent",
 			Description: "（可选）当被测软件本身也是 A2A Agent 时使用：内置协议校验器自动验证 Agent Card 合规性、任务状态机流转与 SSE 断连恢复",
 			Skills: []domain.AgentSkillSpec{
 				{
@@ -483,7 +482,7 @@ func (s *AgentService) EnsureQATestingSuite(ctx context.Context, chatSvc *ChatSe
 
 	existingAgents, err := s.List(ctx, nil, nil)
 	if err != nil {
-		return nil, fmt.Errorf("list existing agents: %w", err)
+		return nil, domain.NewInternalError(fmt.Errorf("list existing agents: %w", err))
 	}
 	byPreset := make(map[string]*domain.Agent, len(existingAgents))
 	byName := make(map[string]*domain.Agent, len(existingAgents))
@@ -534,7 +533,7 @@ func (s *AgentService) EnsureQATestingSuite(ctx context.Context, chatSvc *ChatSe
 				InputModes:    preset.InputModes,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("create preset %s: %w", preset.PresetKey, err)
+				return nil, domain.NewInternalError(fmt.Errorf("create preset %s: %w", preset.PresetKey, err))
 			}
 			agent = created
 			res.CreatedIDs = append(res.CreatedIDs, created.ID)
@@ -574,7 +573,7 @@ func (s *AgentService) EnsureQATestingSuite(ctx context.Context, chatSvc *ChatSe
 				MemberIDs:        allMemberIDs,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("create default qa group: %w", err)
+				return nil, domain.NewInternalError(fmt.Errorf("create default qa group: %w", err))
 			}
 			res.Group = grp
 		}
@@ -587,7 +586,7 @@ func (s *AgentService) EnsureQATestingSuite(ctx context.Context, chatSvc *ChatSe
 // once per database so they are ready out of the box without overriding subsequent user edits/deletions.
 func SeedDefaultQASuiteOnStartup(
 	ctx context.Context,
-	settingRepo *repository.SettingRepo,
+	settingRepo domain.SettingRepository,
 	agentSvc *AgentService,
 	chatSvc *ChatService,
 ) error {
@@ -616,7 +615,7 @@ func SeedDefaultQASuiteOnStartup(
 	}); err != nil {
 		return err
 	}
-	log.Printf("seeded built-in QA agent suite: created=%d existing=%d group=%v",
-		len(res.CreatedIDs), len(res.ExistingIDs), res.Group != nil)
+	obs.Logger(ctx).Info("seeded built-in QA agent suite",
+		"created", len(res.CreatedIDs), "existing", len(res.ExistingIDs), "has_group", res.Group != nil)
 	return nil
 }

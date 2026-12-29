@@ -2,15 +2,18 @@ package hosted
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/harness"
+	"github.com/a2a-think-tank/backend/internal/obs"
 	"github.com/a2a-think-tank/backend/internal/repository"
 	"github.com/a2a-think-tank/backend/internal/service"
 	"github.com/a2aproject/a2a-go/a2a"
@@ -19,20 +22,45 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type hostedActiveTask struct {
+	cancel         context.CancelFunc
+	conversationID string
+}
+
+// HistoryLoader rebuilds hosted-agent prompt history from the persisted conversation store.
+// SQLite is the single source of truth; hosted execution never keeps its own transcript.
+type HistoryLoader func(ctx context.Context, conversationID, excludeMessageID string, maxMessages int) ([]domain.LLMMessage, error)
+
+const (
+	// maxHostedHistoryCacheEntries bounds the short-TTL read cache used to coalesce repeated
+	// loads within the same turn (e.g. retries) without retaining long-lived in-memory history.
+	maxHostedHistoryCacheEntries = 128
+	maxHostedHandlers            = 256
+	// defaultHostedHistoryCacheTTL is the short read-cache TTL; each turn uses its own key.
+	defaultHostedHistoryCacheTTL = 5 * time.Second
+	maxHostedContextMessages     = 40
+)
+
+type hostedHistoryCacheEntry struct {
+	messages   []domain.LLMMessage
+	expiresAt  time.Time
+	lastAccess time.Time
+}
+
 // Server dynamically serves A2A AgentCard and JSON-RPC endpoints for hosted agents.
 type Server struct {
 	agentSvc      *service.AgentService
 	llm           domain.LLMProvider
 	harnessRunner *harness.Runner
+	historyLoader HistoryLoader
 
-	mu            sync.Mutex
-	handlers      map[string]http.Handler
-	history       map[string][]domain.LLMMessage // key: agentID + ":" + contextID
-	activeCancels map[a2a.TaskID]context.CancelFunc
-
-	MaxContextRunes        int // triggers automatic in-context compression when history exceeds this rune budget
-	HarnessMaxContextRunes int // higher rune budget for tool-enabled harness agents (code/shell/QA workflows)
-	KeepRecentMsgs         int // number of recent messages preserved verbatim during compression
+	authToken       string
+	mu              sync.Mutex
+	handlers        map[string]http.Handler
+	handlersAccess  map[string]int64
+	historyCache    map[string]hostedHistoryCacheEntry // short-TTL read cache keyed by agent/context/turn
+	historyCacheTTL time.Duration
+	activeCancels   map[a2a.TaskID]hostedActiveTask
 }
 
 func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRunner ...*harness.Runner) *Server {
@@ -41,21 +69,59 @@ func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRu
 		runner = harnessRunner[0]
 	}
 	return &Server{
-		agentSvc:               agentSvc,
-		llm:                    llm,
-		harnessRunner:          runner,
-		handlers:               make(map[string]http.Handler),
-		history:                make(map[string][]domain.LLMMessage),
-		activeCancels:          make(map[a2a.TaskID]context.CancelFunc),
-		MaxContextRunes:        100000,
-		HarnessMaxContextRunes: 180000,
-		KeepRecentMsgs:         12,
+		agentSvc:        agentSvc,
+		llm:             llm,
+		harnessRunner:   runner,
+		handlers:        make(map[string]http.Handler),
+		handlersAccess:  make(map[string]int64),
+		historyCache:    make(map[string]hostedHistoryCacheEntry),
+		historyCacheTTL: defaultHostedHistoryCacheTTL,
+		activeCancels:   make(map[a2a.TaskID]hostedActiveTask),
+	}
+}
+
+// SetHistoryLoader registers the callback that rebuilds hosted agent context from persisted history.
+func (s *Server) SetHistoryLoader(loader HistoryLoader) {
+	s.mu.Lock()
+	s.historyLoader = loader
+	s.mu.Unlock()
+}
+
+// SetAuthToken configures the local auth token required for hosted A2A JSON-RPC execution.
+func (s *Server) SetAuthToken(token string) {
+	s.mu.Lock()
+	s.authToken = strings.TrimSpace(token)
+	s.mu.Unlock()
+}
+
+func (s *Server) hostedAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		s.mu.Lock()
+		expected := s.authToken
+		s.mu.Unlock()
+		// Agent Card discovery is public metadata; execution (POST) requires the local auth token.
+		if expected == "" || c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead || c.Request.Method == http.MethodOptions {
+			c.Next()
+			return
+		}
+		provided := ""
+		if authHeader := strings.TrimSpace(c.GetHeader("Authorization")); len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			provided = strings.TrimSpace(authHeader[7:])
+		} else if headerToken := strings.TrimSpace(c.GetHeader("X-ThinkTank-Token")); headerToken != "" {
+			provided = headerToken
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized: hosted A2A endpoint requires local auth token"})
+			return
+		}
+		c.Next()
 	}
 }
 
 // RegisterRoutes mounts hosted A2A endpoints on the Gin router.
 func (s *Server) RegisterRoutes(r *gin.Engine) {
 	a2aGroup := r.Group("/a2a/agents/:id")
+	a2aGroup.Use(s.hostedAuthMiddleware())
 	{
 		a2aGroup.GET("/.well-known/agent.json", s.handleAgentCard)
 		a2aGroup.GET("/.well-known/agent-card.json", s.handleAgentCard)
@@ -106,8 +172,27 @@ func (s *Server) handleJSONRPC(c *gin.Context) {
 func (s *Server) getOrCreateHandler(agentID string) http.Handler {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now().UnixNano()
 	if h, ok := s.handlers[agentID]; ok {
+		s.handlersAccess[agentID] = now
 		return h
+	}
+	if len(s.handlers) >= maxHostedHandlers {
+		var victim string
+		var oldest int64
+		first := true
+		for k := range s.handlers {
+			ts := s.handlersAccess[k]
+			if first || ts < oldest {
+				victim = k
+				oldest = ts
+				first = false
+			}
+		}
+		if victim != "" {
+			delete(s.handlers, victim)
+			delete(s.handlersAccess, victim)
+		}
 	}
 	exec := &hostedExecutor{
 		agentID: agentID,
@@ -116,152 +201,108 @@ func (s *Server) getOrCreateHandler(agentID string) http.Handler {
 	reqHandler := a2asrv.NewHandler(exec)
 	rpcHandler := a2asrv.NewJSONRPCHandler(reqHandler)
 	s.handlers[agentID] = rpcHandler
+	s.handlersAccess[agentID] = now
 	return rpcHandler
 }
 
-func (s *Server) getHistory(key string) []domain.LLMMessage {
+// loadHistory returns the persisted prompt history for a hosted execution, backed by a
+// short-TTL read cache keyed per turn so retries within the same turn reuse one database read.
+func (s *Server) loadHistory(ctx context.Context, cacheKey, conversationID, excludeMessageID string) []domain.LLMMessage {
+	now := time.Now()
+	ttl := s.historyCacheTTL
+	if ttl <= 0 {
+		ttl = defaultHostedHistoryCacheTTL
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	src := s.history[key]
-	out := make([]domain.LLMMessage, len(src))
-	copy(out, src)
+	if entry, ok := s.historyCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+		entry.lastAccess = now
+		s.historyCache[cacheKey] = entry
+		out := make([]domain.LLMMessage, len(entry.messages))
+		copy(out, entry.messages)
+		s.mu.Unlock()
+		return out
+	}
+	loader := s.historyLoader
+	s.mu.Unlock()
+
+	if loader == nil || strings.TrimSpace(conversationID) == "" {
+		return nil
+	}
+	msgs, err := loader(ctx, conversationID, excludeMessageID, maxHostedContextMessages)
+	if err != nil {
+		obs.Logger(ctx).Warn("load persisted hosted history failed", "error", err)
+		return nil
+	}
+	sanitized := make([]domain.LLMMessage, len(msgs))
+	for i, m := range msgs {
+		sanitized[i] = sanitizeHistoryMessage(m)
+	}
+
+	s.mu.Lock()
+	if s.historyCache == nil {
+		s.historyCache = make(map[string]hostedHistoryCacheEntry)
+	}
+	s.evictHistoryCacheLocked(now)
+	s.historyCache[cacheKey] = hostedHistoryCacheEntry{
+		messages:   sanitized,
+		expiresAt:  now.Add(ttl),
+		lastAccess: now,
+	}
+	s.mu.Unlock()
+
+	out := make([]domain.LLMMessage, len(sanitized))
+	copy(out, sanitized)
 	return out
 }
 
-func (s *Server) appendHistory(key string, msgs ...domain.LLMMessage) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.history[key] = append(s.history[key], msgs...)
-	// Keep working window bounded for Phase 1 (rolling summary comes in Phase 2).
-	const maxWindow = 80
-	if len(s.history[key]) > maxWindow {
-		s.history[key] = s.history[key][len(s.history[key])-maxWindow:]
-	}
-}
-
-func (s *Server) replaceHistory(key string, msgs []domain.LLMMessage) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cp := make([]domain.LLMMessage, len(msgs))
-	copy(cp, msgs)
-	s.history[key] = cp
-}
-
-type historyCompressionStats struct {
-	Compressed      bool
-	CompressedCount int
-	BeforeRunes     int
-	AfterRunes      int
-	Summary         string
-}
-
-func (s *Server) compactHistoryIfNeeded(ctx context.Context, key string, history []domain.LLMMessage, currentMsg domain.LLMMessage, isHarness bool) ([]domain.LLMMessage, historyCompressionStats) {
-	budget := s.MaxContextRunes
-	if budget <= 0 {
-		budget = 100000
-	}
-	if isHarness {
-		harnessBudget := s.HarnessMaxContextRunes
-		if harnessBudget <= 0 {
-			harnessBudget = 180000
-		}
-		if harnessBudget > budget {
-			budget = harnessBudget
+// evictHistoryCacheLocked drops expired entries and enforces the cache entry bound.
+func (s *Server) evictHistoryCacheLocked(now time.Time) {
+	for k, entry := range s.historyCache {
+		if !now.Before(entry.expiresAt) {
+			delete(s.historyCache, k)
 		}
 	}
-	keep := s.KeepRecentMsgs
-	if keep < 2 {
-		keep = 2
-	}
-
-	totalRunes := countLLMMsgRunes(currentMsg)
-	for _, m := range history {
-		totalRunes += countLLMMsgRunes(m)
-	}
-	if totalRunes <= budget || len(history) <= 2 {
-		return history, historyCompressionStats{}
-	}
-
-	if keep >= len(history) {
-		keep = 2
-	}
-	for keep > 2 {
-		recentRunes := countLLMMsgRunes(currentMsg)
-		for _, m := range history[len(history)-keep:] {
-			recentRunes += countLLMMsgRunes(m)
+	for len(s.historyCache) >= maxHostedHistoryCacheEntries {
+		var victim string
+		var oldest time.Time
+		first := true
+		for k, entry := range s.historyCache {
+			if first || entry.lastAccess.Before(oldest) {
+				victim = k
+				oldest = entry.lastAccess
+				first = false
+			}
 		}
-		if recentRunes <= budget*2/3 {
+		if victim == "" {
 			break
 		}
-		keep--
-	}
-
-	cut := len(history) - keep
-	if cut <= 0 {
-		return history, historyCompressionStats{}
-	}
-	older := history[:cut]
-	recent := history[cut:]
-
-	beforeRunes := 0
-	var transcript strings.Builder
-	for _, m := range older {
-		txt := extractLLMMsgText(m)
-		if txt == "" {
-			continue
-		}
-		beforeRunes += len([]rune(txt))
-		role := "用户"
-		if m.Role == "assistant" || m.Role == "agent" {
-			role = "助手"
-		} else if m.Role == "system" {
-			role = "历史摘要"
-		}
-		transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateHostedRunes(txt, 1600)))
-	}
-
-	var summary string
-	if completer, ok := s.llm.(interface {
-		CompleteOnce(ctx context.Context, systemPrompt, userPrompt string) (string, error)
-	}); ok {
-		prompt := "请将以下较早的对话记录压缩为简洁、高密度的中文上下文摘要（保留关键事实、目标、约束、代码/文件结论与未决问题，不超过 1200 字）：\n\n" + transcript.String()
-		if out, err := completer.CompleteOnce(ctx, "你是对话上下文压缩助手，只输出精炼摘要正文。", prompt); err == nil && strings.TrimSpace(out) != "" {
-			summary = strings.TrimSpace(out)
-		}
-	}
-	if summary == "" {
-		summary = buildHostedExtractiveSummary(older)
-	}
-
-	summaryMsg := domain.LLMMessage{
-		Role:  "system",
-		Parts: []domain.Part{{Kind: "text", Text: "[自动压缩的历史上下文摘要]\n" + summary}},
-	}
-	compacted := make([]domain.LLMMessage, 0, 1+len(recent))
-	compacted = append(compacted, summaryMsg)
-	compacted = append(compacted, recent...)
-	s.replaceHistory(key, compacted)
-
-	return compacted, historyCompressionStats{
-		Compressed:      true,
-		CompressedCount: len(older),
-		BeforeRunes:     beforeRunes,
-		AfterRunes:      len([]rune(summary)),
-		Summary:         summary,
+		delete(s.historyCache, victim)
 	}
 }
 
-func countLLMMsgRunes(m domain.LLMMessage) int {
-	n := 0
-	for _, p := range m.Parts {
-		if p.Text != "" {
-			n += len([]rune(p.Text))
-		}
+// sanitizeHistoryMessage strips inline base64 payloads from multimodal file parts so cached history
+// only retains lightweight text/metadata references.
+func sanitizeHistoryMessage(m domain.LLMMessage) domain.LLMMessage {
+	if len(m.Parts) == 0 {
+		return m
 	}
-	return n
+	parts := make([]domain.Part, len(m.Parts))
+	for i, p := range m.Parts {
+		if p.File != nil {
+			f := *p.File
+			if f.Bytes != "" {
+				f.Bytes = ""
+			}
+			p.File = &f
+		}
+		parts[i] = p
+	}
+	m.Parts = parts
+	return m
 }
 
-func extractLLMMsgText(m domain.LLMMessage) string {
+// messageText concatenates the text parts of an LLMMessage.
+func messageText(m domain.LLMMessage) string {
 	var b strings.Builder
 	for _, p := range m.Parts {
 		if p.Text != "" {
@@ -274,36 +315,15 @@ func extractLLMMsgText(m domain.LLMMessage) string {
 	return strings.TrimSpace(b.String())
 }
 
-func truncateHostedRunes(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max]) + "…"
-}
-
-func buildHostedExtractiveSummary(msgs []domain.LLMMessage) string {
-	var segs []string
-	for _, m := range msgs {
-		txt := extractLLMMsgText(m)
-		if txt == "" {
-			continue
-		}
-		role := "用户"
-		if m.Role == "assistant" || m.Role == "agent" {
-			role = "助手"
-		}
-		segs = append(segs, role+"："+truncateHostedRunes(txt, 80))
-	}
-	return truncateHostedRunes(strings.Join(segs, "；"), 450)
-}
-
-func (s *Server) registerTaskCancel(taskID a2a.TaskID, cancel context.CancelFunc) {
+func (s *Server) registerTaskCancel(taskID a2a.TaskID, conversationID string, cancel context.CancelFunc) {
 	if taskID == "" || cancel == nil {
 		return
 	}
 	s.mu.Lock()
-	s.activeCancels[taskID] = cancel
+	s.activeCancels[taskID] = hostedActiveTask{
+		cancel:         cancel,
+		conversationID: strings.TrimSpace(conversationID),
+	}
 	s.mu.Unlock()
 }
 
@@ -321,11 +341,32 @@ func (s *Server) cancelRunningTask(taskID a2a.TaskID) {
 		return
 	}
 	s.mu.Lock()
-	cancel := s.activeCancels[taskID]
+	entry := s.activeCancels[taskID]
 	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if entry.cancel != nil {
+		entry.cancel()
 	}
+}
+
+// CancelConversation immediately cancels all in-process hosted A2A tasks belonging to conversationID,
+// unblocking any waiting approval gates, running tools, or delegated sub-agent tasks.
+func (s *Server) CancelConversation(conversationID string) int {
+	target := strings.TrimSpace(conversationID)
+	if target == "" {
+		return 0
+	}
+	s.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, entry := range s.activeCancels {
+		if entry.conversationID == target && entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
+	}
+	s.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	return len(cancels)
 }
 
 type hostedExecutor struct {
@@ -335,7 +376,27 @@ type hostedExecutor struct {
 
 func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, queue eventqueue.Queue) error {
 	execCtx, execCancel := context.WithCancel(ctx)
-	e.server.registerTaskCancel(reqCtx.TaskID, execCancel)
+	convID := ""
+	msgID := ""
+	taskRunID := ""
+	if reqCtx.Metadata != nil {
+		if rawConv, ok := reqCtx.Metadata["conversation_id"].(string); ok {
+			convID = strings.TrimSpace(rawConv)
+		}
+		if rawMsg, ok := reqCtx.Metadata["message_id"].(string); ok {
+			msgID = strings.TrimSpace(rawMsg)
+		}
+		if rawRun, ok := reqCtx.Metadata["task_run_id"].(string); ok {
+			taskRunID = strings.TrimSpace(rawRun)
+		}
+	}
+	execCtx = obs.WithAttribution(execCtx, obs.Attribution{
+		ConversationID: convID,
+		TaskRunID:      taskRunID,
+		AgentID:        e.agentID,
+	})
+	logger := obs.Logger(execCtx)
+	e.server.registerTaskCancel(reqCtx.TaskID, convID, execCancel)
 	defer func() {
 		execCancel()
 		e.server.unregisterTaskCancel(reqCtx.TaskID)
@@ -367,8 +428,16 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 	}
 
 	userParts := convertFromA2AParts(reqCtx.Message)
-	histKey := e.agentID + ":" + reqCtx.ContextID
-	history := e.server.getHistory(histKey)
+	userMsgID := ""
+	if reqCtx.Metadata != nil {
+		if rawUID, ok := reqCtx.Metadata["user_message_id"].(string); ok {
+			userMsgID = strings.TrimSpace(rawUID)
+		}
+	}
+	// Hosted context always comes from the persisted conversation store (SQLite rolling summary +
+	// messages after SummaryUptoMsgID); no separate in-process transcript is maintained here.
+	cacheKey := e.agentID + ":" + reqCtx.ContextID + ":" + userMsgID
+	history := e.server.loadHistory(execCtx, cacheKey, convID, userMsgID)
 	userMsg := domain.LLMMessage{Role: "user", Parts: userParts}
 
 	var artifactID a2a.ArtifactID
@@ -387,20 +456,23 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 	disableHarness, _ := reqCtx.Metadata["disable_harness"].(bool)
 	isHarnessAgent := !disableHarness && agent.HarnessConfig != nil && agent.HarnessConfig.Enabled && e.server.harnessRunner != nil
 
-	var compStats historyCompressionStats
-	history, compStats = e.server.compactHistoryIfNeeded(execCtx, histKey, history, userMsg, isHarnessAgent)
-	if compStats.Compressed {
-		_ = writeArtifactPart(a2a.DataPart{
-			Data: normalizeDataPartMap(map[string]any{
-				"kind":             "context_compressed",
-				"compressed_count": compStats.CompressedCount,
-				"before_runes":     compStats.BeforeRunes,
-				"after_runes":      compStats.AfterRunes,
-				"summary":          compStats.Summary,
-			}),
-		})
+	// The chat service already folds the rolling summary into memory_context for direct chats;
+	// drop the duplicate summary message from persisted history in that case.
+	if len(history) > 0 && history[0].Role == "system" {
+		const summaryPrefix = "[早期对话摘要]"
+		if txt := messageText(history[0]); strings.HasPrefix(txt, summaryPrefix) {
+			summary := strings.TrimSpace(strings.TrimPrefix(txt, summaryPrefix))
+			if summary != "" && strings.Contains(systemPrompt, summary) {
+				history = history[1:]
+			}
+		}
 	}
-	callMsgs := append(history, userMsg)
+	callMsgs := make([]domain.LLMMessage, 0, len(history)+1)
+	callMsgs = append(callMsgs, history...)
+	callMsgs = append(callMsgs, userMsg)
+	if isHarnessAgent {
+		logger.Debug("hosted harness turn with persisted context", "history_messages", len(history))
+	}
 
 	llmCfg := domain.LLMConfig{
 		Provider: agent.ModelProvider,
@@ -418,9 +490,6 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 		}
 	}
 	if !disableHarness && agent.HarnessConfig != nil && agent.HarnessConfig.Enabled && e.server.harnessRunner != nil {
-		convID, _ := reqCtx.Metadata["conversation_id"].(string)
-		msgID, _ := reqCtx.Metadata["message_id"].(string)
-		taskRunID, _ := reqCtx.Metadata["task_run_id"].(string)
 		delegationDepth := metadataInt(reqCtx.Metadata, "delegation_depth")
 		effectiveHarnessCfg := *agent.HarnessConfig
 		if convWorkingDir != "" {
@@ -485,7 +554,14 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 			}
 			systemPrompt += "[当前对话本地操作空间]\n- 目录路径: " + convWorkingDir
 		}
-		streamCh, err := e.server.llm.StreamChat(execCtx, llmCfg, systemPrompt, callMsgs)
+		chatAttrCtx := domain.WithTokenUsageAttribution(execCtx, domain.TokenUsageAttribution{
+			ConversationID: convID,
+			MessageID:      msgID,
+			TaskRunID:      taskRunID,
+			AgentID:        agent.ID,
+			Source:         "chat",
+		})
+		streamCh, err := e.server.llm.StreamChat(chatAttrCtx, llmCfg, systemPrompt, callMsgs)
 		if err != nil {
 			return e.writeFailure(execCtx, reqCtx, queue, err)
 		}
@@ -512,13 +588,7 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 		}
 	}
 
-	if fullText.Len() > 0 {
-		e.server.appendHistory(histKey, userMsg, domain.LLMMessage{
-			Role:  "assistant",
-			Parts: []domain.Part{{Kind: "text", Text: fullText.String()}},
-		})
-	}
-
+	// The assistant reply is persisted by ChatService (the A2A stream consumer); no RAM copy is kept.
 	doneEv := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCompleted, nil)
 	doneEv.Final = true
 	return queue.Write(execCtx, doneEv)
@@ -532,6 +602,7 @@ func (e *hostedExecutor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestConte
 }
 
 func (e *hostedExecutor) writeFailure(ctx context.Context, reqCtx *a2asrv.RequestContext, queue eventqueue.Queue, err error) error {
+	obs.Logger(ctx).Error("hosted execution failed", "error", err, "task_id", string(reqCtx.TaskID))
 	errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: err.Error()})
 	ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateFailed, errMsg)
 	ev.Final = true

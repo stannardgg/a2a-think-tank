@@ -10,8 +10,8 @@ import (
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/llm"
+	"github.com/a2a-think-tank/backend/internal/obs"
 	"github.com/a2a-think-tank/backend/internal/repository"
-	"github.com/google/uuid"
 )
 
 // CreateMemoryInput defines parameters for manually creating a long-term memory.
@@ -50,10 +50,10 @@ type ContextPolicy struct {
 
 // MemoryService manages both short-term rolling summaries and long-term memory extraction/recall.
 type MemoryService struct {
-	memRepo     *repository.MemoryRepo
-	convRepo    *repository.ConversationRepo
-	msgRepo     *repository.MessageRepo
-	settingRepo *repository.SettingRepo
+	memRepo     domain.MemoryRepository
+	convRepo    domain.ConversationRepository
+	msgRepo     domain.MessageRepository
+	settingRepo domain.SettingRepository
 	llm         *llm.EinoProvider
 
 	SummaryThreshold     int // trigger rolling summary when uncompressed messages exceed this count
@@ -61,7 +61,7 @@ type MemoryService struct {
 	KeepRecentWindow     int // number of most recent messages left uncompressed
 }
 
-func (s *MemoryService) SetSettingRepo(repo *repository.SettingRepo) {
+func (s *MemoryService) SetSettingRepo(repo domain.SettingRepository) {
 	s.settingRepo = repo
 }
 
@@ -101,9 +101,9 @@ func (s *MemoryService) EffectiveContextPolicy(ctx context.Context) ContextPolic
 }
 
 func NewMemoryService(
-	memRepo *repository.MemoryRepo,
-	convRepo *repository.ConversationRepo,
-	msgRepo *repository.MessageRepo,
+	memRepo domain.MemoryRepository,
+	convRepo domain.ConversationRepository,
+	msgRepo domain.MessageRepository,
 	llmProvider *llm.EinoProvider,
 ) *MemoryService {
 	return &MemoryService{
@@ -120,7 +120,7 @@ func NewMemoryService(
 func (s *MemoryService) Create(ctx context.Context, in CreateMemoryInput) (*domain.Memory, error) {
 	content := strings.TrimSpace(in.Content)
 	if content == "" {
-		return nil, fmt.Errorf("memory content is required")
+		return nil, domain.NewValidationError("memory content is required")
 	}
 	scope := in.Scope
 	if scope == "" {
@@ -137,7 +137,7 @@ func (s *MemoryService) Create(ctx context.Context, in CreateMemoryInput) (*doma
 
 	now := time.Now()
 	mem := &domain.Memory{
-		ID:             "mem_" + uuid.NewString()[:8],
+		ID:             domain.NewID("mem_"),
 		Scope:          scope,
 		AgentID:        in.AgentID,
 		ConversationID: in.ConversationID,
@@ -246,22 +246,25 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := s.msgRepo.ListByConversation(ctx, conversationID, domain.MaxPageLimit, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	startIdx := 0
+	var uncompressed []domain.Message
 	if conv.SummaryUptoMsgID != nil && *conv.SummaryUptoMsgID != "" {
-		for i, m := range msgs {
-			if m.ID == *conv.SummaryUptoMsgID {
-				startIdx = i + 1
-				break
+		afterMsgs, _, err := s.msgRepo.ListAfterMessage(ctx, conversationID, *conv.SummaryUptoMsgID, domain.MaxPageLimit)
+		if err == nil {
+			uncompressed = afterMsgs
+		} else {
+			msgs, _, err := s.msgRepo.ListLatestByConversation(ctx, conversationID, domain.MaxPageLimit)
+			if err != nil {
+				return nil, err
 			}
+			uncompressed = msgs
 		}
+	} else {
+		msgs, _, err := s.msgRepo.ListLatestByConversation(ctx, conversationID, domain.MaxPageLimit)
+		if err != nil {
+			return nil, err
+		}
+		uncompressed = msgs
 	}
-
-	uncompressed := msgs[startIdx:]
 	if len(uncompressed) <= 2 {
 		return &CompactResult{
 			Compressed:       false,
@@ -340,7 +343,11 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 
 	var newSummary string
 	if s.llm != nil {
-		if out, err := s.llm.CompleteOnce(ctx, "你是专业对话记忆压缩助手，只输出精炼摘要正文。", prompt); err == nil && out != "" {
+		sumCtx := domain.WithTokenUsageAttribution(ctx, domain.TokenUsageAttribution{
+			ConversationID: conversationID,
+			Source:         "summary",
+		})
+		if out, err := s.llm.CompleteOnce(sumCtx, "你是专业对话记忆压缩助手，只输出精炼摘要正文。", prompt); err == nil && out != "" {
 			newSummary = out
 		}
 	}
@@ -368,12 +375,20 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 // ExtractAndStoreFromTurn extracts durable long-term facts/preferences from a completed turn
 // with deduplication and conflict updates.
 func (s *MemoryService) ExtractAndStoreFromTurn(ctx context.Context, agentID, conversationID, sourceMsgID, userText, agentReply string) {
-	extracted := s.extractCandidates(ctx, userText, agentReply)
+	extCtx := domain.WithTokenUsageAttribution(ctx, domain.TokenUsageAttribution{
+		ConversationID: conversationID,
+		MessageID:      sourceMsgID,
+		AgentID:        agentID,
+		Source:         "memory_extract",
+	})
+	extracted := s.extractCandidates(extCtx, userText, agentReply)
 	if len(extracted) == 0 {
 		return
 	}
 
-	existing, _ := s.memRepo.List(ctx, nil, nil, "", 200)
+	// Only memories visible to this agent/conversation (global + this agent + this group) are
+	// candidates for deduplication.
+	existing, _ := s.memRepo.ListForDedupe(ctx, agentID, conversationID, 300)
 	now := time.Now()
 
 	for _, item := range extracted {
@@ -381,11 +396,19 @@ func (s *MemoryService) ExtractAndStoreFromTurn(ctx context.Context, agentID, co
 		if content == "" {
 			continue
 		}
+		if item.Scope == "" {
+			item.Scope = domain.MemoryScopeGlobal
+		}
 
-		// Dedup / conflict update: merge if highly similar memory already exists in same scope.
+		// Dedup / conflict update: merge only when the existing memory belongs to the SAME
+		// scope owner (global, this agent's private memory, or this group's memory). Comparing
+		// Scope alone would let one agent's private memory overwrite another agent's.
 		var matched *domain.Memory
 		for i := range existing {
-			if existing[i].Scope == item.Scope && repository.TextSimilarity(existing[i].Content, content) >= 0.72 {
+			if !sameMemoryScope(&existing[i], item.Scope, agentID, conversationID) {
+				continue
+			}
+			if repository.TextSimilarity(existing[i].Content, content) >= 0.72 {
 				matched = &existing[i]
 				break
 			}
@@ -396,7 +419,9 @@ func (s *MemoryService) ExtractAndStoreFromTurn(ctx context.Context, agentID, co
 			matched.Importance = maxFloat(matched.Importance, item.Importance)
 			matched.UpdatedAt = now
 			matched.LastAccessedAt = now
-			_ = s.memRepo.Update(ctx, matched)
+			if err := s.memRepo.Update(ctx, matched); err != nil {
+				obs.Logger(ctx).Warn("update merged memory failed", "memory_id", matched.ID, "error", err)
+			}
 			continue
 		}
 
@@ -412,7 +437,7 @@ func (s *MemoryService) ExtractAndStoreFromTurn(ctx context.Context, agentID, co
 		}
 		srcCopy := sourceMsgID
 		mem := &domain.Memory{
-			ID:              "mem_" + uuid.NewString()[:8],
+			ID:              domain.NewID("mem_"),
 			Scope:           item.Scope,
 			AgentID:         aID,
 			ConversationID:  cID,
@@ -427,6 +452,23 @@ func (s *MemoryService) ExtractAndStoreFromTurn(ctx context.Context, agentID, co
 		if err := s.memRepo.Create(ctx, mem); err == nil {
 			existing = append(existing, *mem)
 		}
+	}
+}
+
+// sameMemoryScope reports whether an existing memory belongs to the same ownership scope as a
+// newly extracted item. Agent-scoped memories must match AgentID and group-scoped memories must
+// match ConversationID; global memories are shared by all.
+func sameMemoryScope(m *domain.Memory, scope domain.MemoryScope, agentID, conversationID string) bool {
+	if m == nil || m.Scope != scope {
+		return false
+	}
+	switch scope {
+	case domain.MemoryScopeAgent:
+		return m.AgentID != nil && strings.TrimSpace(*m.AgentID) != "" && *m.AgentID == agentID
+	case domain.MemoryScopeGroup:
+		return m.ConversationID != nil && strings.TrimSpace(*m.ConversationID) != "" && *m.ConversationID == conversationID
+	default:
+		return true
 	}
 }
 

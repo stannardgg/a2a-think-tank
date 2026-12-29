@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"strings"
 
-	a2acli "github.com/a2a-think-tank/backend/internal/a2a/client"
 	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/obs"
 	"github.com/a2a-think-tank/backend/internal/repository"
 	"github.com/a2a-think-tank/backend/internal/security"
 	"github.com/a2aproject/a2a-go/a2a"
-	"github.com/google/uuid"
 )
 
 // CreateAgentInput defines parameters for creating a hosted or remote agent.
@@ -68,13 +67,19 @@ type DiscoverResult struct {
 
 // AgentService manages Agent CRUD, remote A2A discovery, and AgentCard generation.
 type AgentService struct {
-	repo      *repository.AgentRepo
-	baseURLFn func() string
-	a2aClient *a2acli.Client
-	secrets   *security.SecretBox
+	repo           domain.AgentRepository
+	baseURLFn      func() string
+	a2aClient      domain.A2AClient
+	secrets        *security.SecretBox
+	localAuthToken string
 }
 
-func NewAgentService(repo *repository.AgentRepo, baseURLFn func() string, a2aClient *a2acli.Client, secrets *security.SecretBox) *AgentService {
+// SetLocalAuthToken configures the loopback auth token attached automatically when calling hosted agents.
+func (s *AgentService) SetLocalAuthToken(token string) {
+	s.localAuthToken = strings.TrimSpace(token)
+}
+
+func NewAgentService(repo domain.AgentRepository, baseURLFn func() string, a2aClient domain.A2AClient, secrets *security.SecretBox) *AgentService {
 	return &AgentService{
 		repo:      repo,
 		baseURLFn: baseURLFn,
@@ -89,11 +94,11 @@ func (s *AgentService) DiscoverRemote(ctx context.Context, rawURL, authHeader st
 		return nil, err
 	}
 	if s.a2aClient == nil {
-		return nil, fmt.Errorf("a2a client not initialized")
+		return nil, domain.NewInternalError(fmt.Errorf("a2a client not initialized"))
 	}
 	card, rawJSON, err := s.a2aClient.DiscoverCard(ctx, rawURL, authHeader)
 	if err != nil {
-		return nil, fmt.Errorf("探测远程 Agent Card 失败: %w", err)
+		return nil, domain.NewValidationError("探测远程 Agent Card 失败: %v", err)
 	}
 	endpoint := strings.TrimSpace(card.URL)
 	if endpoint == "" {
@@ -111,8 +116,15 @@ func (s *AgentService) DiscoverRemote(ctx context.Context, rawURL, authHeader st
 }
 
 // DecryptAuthHeader returns the plaintext Authorization header for a remote agent.
+// Hosted agents (served on the loopback A2A endpoint) receive the local auth token automatically.
 func (s *AgentService) DecryptAuthHeader(agent *domain.Agent) string {
-	if agent == nil || agent.AuthConfigEncrypted == "" || s.secrets == nil {
+	if agent == nil {
+		return ""
+	}
+	if agent.AuthConfigEncrypted == "" || s.secrets == nil {
+		if agent.Type == domain.AgentTypeHosted && s.localAuthToken != "" {
+			return "Bearer " + s.localAuthToken
+		}
 		return ""
 	}
 	plain, err := s.secrets.Decrypt(agent.AuthConfigEncrypted)
@@ -193,7 +205,9 @@ func (s *AgentService) RefreshRemoteCard(ctx context.Context, id string) (*domai
 	res, err := s.DiscoverRemote(ctx, agent.EndpointURL, authHeader)
 	if err != nil {
 		agent.Status = domain.AgentStatusUnreachable
-		_ = s.repo.Update(ctx, agent)
+		if updateErr := s.repo.Update(ctx, agent); updateErr != nil {
+			obs.Logger(ctx).Error("persist unreachable agent status failed", "error", updateErr)
+		}
 		return nil, err
 	}
 	agent.AgentCardJSON = res.AgentCardJSON
@@ -210,14 +224,14 @@ func (s *AgentService) RefreshRemoteCard(ctx context.Context, id string) (*domai
 func (s *AgentService) Create(ctx context.Context, in CreateAgentInput) (*domain.Agent, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		return nil, fmt.Errorf("agent name is required")
+		return nil, domain.NewValidationError("agent name is required")
 	}
 	agentType := in.Type
 	if agentType == "" {
 		agentType = domain.AgentTypeHosted
 	}
 
-	id := "agent_" + uuid.NewString()[:8]
+	id := domain.NewID("agent_")
 	avatar := strings.TrimSpace(in.Avatar)
 	if avatar == "" {
 		avatar = "brain.head.profile"
@@ -266,7 +280,7 @@ func (s *AgentService) Create(ctx context.Context, in CreateAgentInput) (*domain
 		if strings.TrimSpace(in.ModelAPIKey) != "" && s.secrets != nil {
 			enc, err := s.secrets.Encrypt(strings.TrimSpace(in.ModelAPIKey))
 			if err != nil {
-				return nil, fmt.Errorf("encrypt model api key: %w", err)
+				return nil, domain.NewInternalError(fmt.Errorf("encrypt model api key: %w", err))
 			}
 			agent.ModelAPIKeyEncrypted = enc
 		}
@@ -274,7 +288,7 @@ func (s *AgentService) Create(ctx context.Context, in CreateAgentInput) (*domain
 		card := s.BuildHostedCard(agent, in.InputModes)
 		cardBytes, err := json.Marshal(card)
 		if err != nil {
-			return nil, fmt.Errorf("marshal agent card: %w", err)
+			return nil, domain.NewInternalError(fmt.Errorf("marshal agent card: %w", err))
 		}
 		agent.AgentCardJSON = string(cardBytes)
 	} else if agent.Type == domain.AgentTypeRemote {
@@ -284,7 +298,7 @@ func (s *AgentService) Create(ctx context.Context, in CreateAgentInput) (*domain
 		if strings.TrimSpace(in.AuthHeader) != "" && s.secrets != nil {
 			enc, err := s.secrets.Encrypt(strings.TrimSpace(in.AuthHeader))
 			if err != nil {
-				return nil, fmt.Errorf("encrypt auth header: %w", err)
+				return nil, domain.NewInternalError(fmt.Errorf("encrypt auth header: %w", err))
 			}
 			agent.AuthConfigEncrypted = enc
 		}
@@ -314,6 +328,25 @@ func (s *AgentService) GetByID(ctx context.Context, id string) (*domain.Agent, e
 	}
 	s.hydrateAgent(agent)
 	return agent, nil
+}
+
+// GetByIDs batch-loads agents by ID, returning a map keyed by agent ID. Missing IDs are omitted.
+func (s *AgentService) GetByIDs(ctx context.Context, ids []string) (map[string]*domain.Agent, error) {
+	unique := dedupeStrings(ids)
+	out := make(map[string]*domain.Agent, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	rows, err := s.repo.GetByIDs(ctx, unique)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		a := rows[i]
+		s.hydrateAgent(&a)
+		out[a.ID] = &a
+	}
+	return out, nil
 }
 
 func (s *AgentService) List(ctx context.Context, agentType *domain.AgentType, status *domain.AgentStatus) ([]domain.Agent, error) {
@@ -376,7 +409,7 @@ func (s *AgentService) Update(ctx context.Context, id string, in UpdateAgentInpu
 		} else if in.ModelAPIKey != nil && strings.TrimSpace(*in.ModelAPIKey) != "" && s.secrets != nil {
 			enc, err := s.secrets.Encrypt(strings.TrimSpace(*in.ModelAPIKey))
 			if err != nil {
-				return nil, fmt.Errorf("encrypt model api key: %w", err)
+				return nil, domain.NewInternalError(fmt.Errorf("encrypt model api key: %w", err))
 			}
 			agent.ModelAPIKeyEncrypted = enc
 		}

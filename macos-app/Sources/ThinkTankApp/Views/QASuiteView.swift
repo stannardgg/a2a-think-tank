@@ -86,6 +86,7 @@ struct QASuiteView: View {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
                     .font(.title2)
                     .foregroundStyle(.purple)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("软件测试总控与治理中心")
                         .font(.title3.bold())
@@ -97,6 +98,13 @@ struct QASuiteView: View {
                 Button("关闭") {
                     vm.showQASuiteManager = false
                 }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            if let err = vm.sheetErrorMessage {
+                InlineErrorBanner(message: err) {
+                    vm.sheetErrorMessage = nil
+                }
             }
 
             Picker("", selection: $ui.selectedTab) {
@@ -105,6 +113,7 @@ struct QASuiteView: View {
                 Text("运行审计与证据 (\(vm.qaRuns.count))").tag(2)
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
 
             Divider()
 
@@ -117,7 +126,7 @@ struct QASuiteView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 620, idealWidth: 740, maxWidth: 860, minHeight: 440, idealHeight: 500, maxHeight: 680)
+        .frame(minWidth: 640, idealWidth: 760, maxWidth: 880, minHeight: 460, idealHeight: 540, maxHeight: 700)
         .onAppear {
             ui.load(from: vm.qaGuardrails)
             Task {
@@ -162,12 +171,17 @@ struct QASuiteView: View {
                 Spacer()
                 Button {
                     Task {
-                        await vm.ensureQASuite(includeOptional: ui.includeOptional, createGroup: ui.createGroup)
-                        vm.showQASuiteManager = false
+                        let ok = await vm.ensureQASuite(includeOptional: ui.includeOptional, createGroup: ui.createGroup)
+                        if ok {
+                            vm.showQASuiteManager = false
+                        }
                     }
                 } label: {
                     if vm.isProvisioningQASuite {
-                        ProgressView().controlSize(.small)
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("配置中…")
+                        }
                     } else {
                         Label("一键补齐全部测试 Agent", systemImage: "wand.and.stars")
                     }
@@ -183,11 +197,11 @@ struct QASuiteView: View {
     private var guardrailsTab: some View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
-                Section("1. 环境污染与执行隔离") {
+                Section("环境污染与执行隔离") {
                     Toggle("强制分阶段编排（Stage 1 变更分析 → Stage 2 只读/轻量并行 → Stage 3 破坏性/高负载隔离）", isOn: $ui.stagedExecution)
                     Toggle("Stage 3 破坏性扫描与压测专家严格串行隔离（防止并发压测与安全扫描互扰）", isOn: $ui.isolateHeavySequential)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("隔离租户池（逗号分隔，每位专家自动分配专属 Tenant / Account / DataPrefix / Sandbox）")
+                        Text("隔离租户池（逗号分隔，每位专家自动分配专属租户、账号、数据前缀与沙箱）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextField("qa-tenant-alpha, qa-tenant-beta, qa-tenant-gamma", text: $ui.tenantPoolText)
@@ -195,37 +209,40 @@ struct QASuiteView: View {
                     }
                 }
 
-                Section("2. 抑制 AI 幻觉与误报（证据链门禁）") {
-                    Toggle("启用确定性证据链强核验（无真实 HTTP 报文 / Playwright Trace / 复现脚本 / 工具执行 ID 将自动降级为「疑似告警」）", isOn: $ui.requireEvidenceChain)
-                    Text("遵循「LLM 负责探索与用例设计，确定性工具负责执行与断言」：仅附带通过核验的可复现 Artifact 才认定为「确认缺陷」。")
+                Section("抑制 AI 幻觉与误报（证据链门禁）") {
+                    Toggle("启用确定性证据链强核验（无真实报文 / 轨迹 / 复现脚本 / 工具执行记录将自动降级为「疑似告警」）", isOn: $ui.requireEvidenceChain)
+                    Text("遵循「LLM 负责探索与用例设计，确定性工具负责执行与断言」：仅附带通过核验的可复现证据才认定为「确认缺陷」。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                Section("3. 安全边界：Scope 白名单") {
-                    Toggle("强制启用 Scope 白名单（拦截任何未授权域名与 IP 段的扫描/请求）", isOn: $ui.enforceScope)
+                Section("安全边界：Scope 白名单") {
+                    Toggle("强制启用 Scope 白名单（拦截未授权域名与 IP 段的扫描/请求）", isOn: $ui.enforceScope)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("允许域名 / 通配符（每行或逗号分隔，如 localhost、127.0.0.1、*.staging.local）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $ui.allowedDomainsText)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .frame(height: 62)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: AppTheme.Radius.sm).strokeBorder(AppTheme.subtleBorder, lineWidth: 1))
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("允许 IP / CIDR 网段（每行或逗号分隔，如 127.0.0.0/8、10.0.0.0/8、192.168.0.0/16）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $ui.allowedCIDRsText)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .frame(height: 62)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: AppTheme.Radius.sm).strokeBorder(AppTheme.subtleBorder, lineWidth: 1))
                     }
 
                     HStack(spacing: 8) {
                         TextField("输入目标 URL 测试当前已保存的白名单…", text: $ui.scopeProbeInput)
                             .font(.system(.caption, design: .monospaced))
+                            .onSubmit {
+                                Task { await vm.checkQAScope(url: ui.scopeProbeInput) }
+                            }
                         Button("校验 URL") {
                             Task { await vm.checkQAScope(url: ui.scopeProbeInput) }
                         }
@@ -242,7 +259,7 @@ struct QASuiteView: View {
                     }
                 }
 
-                Section("4. 防失控：全局 5xx 熔断器（自动广播 A2A Task Cancel）") {
+                Section("防失控：全局 5xx 熔断器（自动广播 A2A Task Cancel）") {
                     Toggle("启用实时 5xx 健康监测与自动熔断", isOn: $ui.cbEnabled)
                     HStack {
                         Text("5xx 错误率熔断阈值：\(Int(ui.cbMax5xxRatePercent))%")
@@ -279,7 +296,10 @@ struct QASuiteView: View {
                     }
                 } label: {
                     if vm.isSavingGuardrails {
-                        ProgressView().controlSize(.small)
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("保存中…")
+                        }
                     } else {
                         Label("保存治理策略", systemImage: "checkmark.shield.fill")
                     }
@@ -315,10 +335,11 @@ struct QASuiteView: View {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text("暂无分阶段治理测试记录")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("在「测试总控 Agent」中发起测试任务并调用 run_staged_qa_plan 后，隔离上下文、证据链与 5xx 遥测将实时记录于此。")
+                    Text("在「测试总控 Agent」中发起测试任务并启动分阶段编排后，隔离上下文、证据链与 5xx 遥测将实时记录于此。")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -339,16 +360,10 @@ struct QASuiteView: View {
     }
 
     private func runAuditCard(_ run: QARunRecordModel) -> some View {
-        let statusColor = runStatusColor(run.status)
+        let statusColor = AppLabels.qaRunStatusColor(run.status)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text(runStatusLabel(run.status))
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(statusColor.opacity(0.16))
-                    .foregroundStyle(statusColor)
-                    .clipShape(Capsule())
+                StatusPill(text: AppLabels.qaRunStatusLabel(run.status), color: statusColor)
 
                 Text(run.id)
                     .font(.system(.caption, design: .monospaced).bold())
@@ -367,7 +382,7 @@ struct QASuiteView: View {
                         Task { await vm.abortQARun(id: run.id) }
                     } label: {
                         Label("紧急熔断", systemImage: "bolt.slash.fill")
-                            .font(.caption2)
+                            .font(.caption)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -392,60 +407,53 @@ struct QASuiteView: View {
                 )
                 .foregroundStyle(run.circuitBreaker.tripped ? .red : .secondary)
                 if run.circuitBreaker.canceledTasksCount > 0 {
-                    Label("A2A Cancel: \(run.circuitBreaker.canceledTasksCount)", systemImage: "stop.circle.fill")
+                    Label("已取消任务: \(run.circuitBreaker.canceledTasksCount)", systemImage: "stop.circle.fill")
                         .foregroundStyle(.red)
                 }
             }
-            .font(.caption2)
+            .font(.caption)
 
             if !run.stages.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(run.stages) { stage in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text("Stage \(stage.stageIndex)")
-                                    .font(.caption2.bold())
+                                Text("阶段 \(stage.stageIndex)")
+                                    .font(.caption.bold())
                                     .foregroundStyle(.purple)
                                 Text(stage.name)
-                                    .font(.caption2.weight(.semibold))
-                                Text(stage.mode == "sequential" ? "串行隔离" : "并行隔离")
-                                    .font(.caption2)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.indigo.opacity(0.12))
-                                    .foregroundStyle(.indigo)
-                                    .clipShape(Capsule())
+                                    .font(.caption.weight(.semibold))
+                                StatusPill(text: stage.mode == "sequential" ? "串行隔离" : "并行隔离", color: .indigo)
                                 Spacer()
-                                Text(stage.status)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                Text(AppLabels.qaStageStatusLabel(stage.status))
+                                    .font(.caption)
+                                    .foregroundStyle(AppLabels.qaTaskStatusColor(stage.status))
                             }
                             ForEach(stage.tasks) { t in
                                 HStack(spacing: 8) {
                                     Text("• \(t.agentName)")
-                                        .font(.caption2.weight(.medium))
+                                        .font(.caption.weight(.medium))
                                     if let tc = t.testContext {
                                         Text("租户: \(tc.tenantID)")
-                                            .font(.system(.caption2, design: .monospaced))
+                                            .font(.system(.caption, design: .monospaced))
                                             .foregroundStyle(.teal)
                                         Text("前缀: \(tc.dataPrefix)")
-                                            .font(.system(.caption2, design: .monospaced))
+                                            .font(.system(.caption, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     Text("确认 \(t.confirmedCount) / 疑似 \(t.suspectedCount)")
-                                        .font(.caption2)
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
-                                    Text(t.status)
-                                        .font(.caption2)
-                                        .foregroundStyle(t.status == "completed" ? .green : (t.status == "skipped_circuit_breaker" || t.status == "canceled" ? .orange : .red))
+                                    Text(AppLabels.qaTaskStatusLabel(t.status))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(AppLabels.qaTaskStatusColor(t.status))
                                 }
                                 .padding(.leading, 8)
                             }
                         }
-                        .padding(7)
-                        .background(Color.secondary.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .padding(8)
+                        .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.md))
                     }
                 }
             }
@@ -453,7 +461,7 @@ struct QASuiteView: View {
             if !run.findings.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("证据链核验明细 (\(run.findings.count))")
-                        .font(.caption2.bold())
+                        .font(.caption.bold())
                         .foregroundStyle(.secondary)
                     ForEach(run.findings) { f in
                         QAFindingCardView(finding: f)
@@ -462,32 +470,11 @@ struct QASuiteView: View {
             }
         }
         .padding(12)
-        .background(statusColor.opacity(0.05))
+        .background(statusColor.opacity(0.05), in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
                 .strokeBorder(statusColor.opacity(0.32), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func runStatusLabel(_ status: String) -> String {
-        switch status {
-        case "running": return "运行中"
-        case "completed": return "已完成"
-        case "aborted_circuit_breaker": return "已熔断中止"
-        case "blocked_scope": return "Scope 拦截"
-        case "canceled": return "已取消"
-        default: return status
-        }
-    }
-
-    private func runStatusColor(_ status: String) -> Color {
-        switch status {
-        case "running": return .blue
-        case "completed": return .green
-        case "aborted_circuit_breaker", "blocked_scope", "failed": return .red
-        default: return .orange
-        }
     }
 
     private func presetRow(_ preset: QAPresetItem) -> some View {
@@ -496,41 +483,30 @@ struct QASuiteView: View {
             $0.name.caseInsensitiveCompare(preset.name) == .orderedSame
         }
         let isOrchestrator = preset.role == "orchestrator"
+        let tint = AppTheme.agentTint(for: preset.presetKey, isOrchestrator: isOrchestrator)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: preset.avatar)
                     .font(.title3)
-                    .foregroundStyle(isOrchestrator ? .purple : .accentColor)
-                    .frame(width: 28, height: 28)
-                    .background((isOrchestrator ? Color.purple : Color.accentColor).opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .foregroundStyle(tint)
+                    .frame(width: 30, height: 30)
+                    .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(preset.name)
                             .font(.subheadline.weight(.semibold))
                         if isOrchestrator {
-                            Text("总控")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.purple.opacity(0.16))
-                                .foregroundStyle(.purple)
-                                .clipShape(Capsule())
+                            StatusPill(text: "总控", color: tint)
                         }
                         if preset.optional {
-                            Text("可选")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.orange.opacity(0.16))
-                                .foregroundStyle(.orange)
-                                .clipShape(Capsule())
+                            StatusPill(text: "可选", color: .orange)
                         }
                         if installedAgent != nil {
                             Label("已就绪", systemImage: "checkmark.circle.fill")
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.green)
                         }
                     }
@@ -551,7 +527,7 @@ struct QASuiteView: View {
                 } else {
                     Button("添加") {
                         Task {
-                            await vm.ensureQASuite(
+                            _ = await vm.ensureQASuite(
                                 includeOptional: true,
                                 createGroup: false,
                                 presetKeys: [preset.presetKey]
@@ -566,18 +542,17 @@ struct QASuiteView: View {
 
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("典型 Skill 声明")
+                    Text("声明技能")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
                     HStack(spacing: 4) {
                         ForEach(preset.skills) { sk in
-                            Text(sk.id)
-                                .font(.system(.caption2, design: .monospaced))
-                                .padding(.horizontal, 5)
+                            Text(sk.name.isEmpty ? sk.id : sk.name)
+                                .font(.caption)
+                                .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.indigo.opacity(0.12))
+                                .background(Color.indigo.opacity(0.11), in: RoundedRectangle(cornerRadius: AppTheme.Radius.xs))
                                 .foregroundStyle(.indigo)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
                         }
                     }
                 }
@@ -587,28 +562,27 @@ struct QASuiteView: View {
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
                     Text(preset.recommendedTools.joined(separator: "、"))
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.primary)
                 }
 
                 Spacer(minLength: 8)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("产出 Artifact")
+                    Text("产出证据")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
                     Text(preset.outputArtifacts.joined(separator: "、"))
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.primary)
                 }
             }
         }
         .padding(12)
-        .background(isOrchestrator ? Color.purple.opacity(0.06) : Color.secondary.opacity(0.07))
+        .background(isOrchestrator ? tint.opacity(0.06) : AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isOrchestrator ? Color.purple.opacity(0.32) : Color.secondary.opacity(0.16), lineWidth: 1)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
+                .strokeBorder(isOrchestrator ? tint.opacity(0.32) : AppTheme.subtleBorder, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }

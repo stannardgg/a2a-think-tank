@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/security"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2aclient"
 )
@@ -19,8 +20,21 @@ type Client struct {
 }
 
 func New() *Client {
+	return NewWithHTTPClient(nil)
+}
+
+// NewWithHTTPClient constructs a Client backed by a custom *http.Client (e.g. for in-process testing).
+func NewWithHTTPClient(hc *http.Client) *Client {
+	if hc == nil {
+		// No overall timeout for SSE streams; controlled via context.
+		// Safe transport validates resolved dial IPs to block DNS rebinding / metadata SSRF.
+		hc = &http.Client{
+			Timeout:   0,
+			Transport: security.NewSafeTransport(nil, security.RejectDangerousIP),
+		}
+	}
 	return &Client{
-		httpClient: &http.Client{Timeout: 0}, // No overall timeout for SSE streams; controlled via context.
+		httpClient: hc,
 	}
 }
 
@@ -68,14 +82,8 @@ func (c *Client) buildA2AClient(ctx context.Context, agent *domain.Agent, authHe
 }
 
 // StreamEvent carries normalized A2A stream updates back to ChatService.
-type StreamEvent struct {
-	TaskID    string
-	Delta     string
-	DataParts []map[string]any
-	State     a2a.TaskState
-	Final     bool
-	Err       error
-}
+// It aliases domain.A2AStreamEvent so the domain.A2AClient interface matches this client exactly.
+type StreamEvent = domain.A2AStreamEvent
 
 // SendStreamingMessage sends a user message to an A2A agent and streams events.
 func (c *Client) SendStreamingMessage(ctx context.Context, agent *domain.Agent, authHeader string, contextID string, parts []domain.Part, metadata map[string]any) (<-chan StreamEvent, error) {
@@ -119,13 +127,21 @@ func (c *Client) SendStreamingMessage(ctx context.Context, agent *domain.Agent, 
 	}
 
 	out := make(chan StreamEvent, 32)
+	sendEvent := func(se StreamEvent) bool {
+		select {
+		case out <- se:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	go func() {
 		defer close(out)
 		defer a2aCli.Destroy()
 
 		for ev, err := range a2aCli.SendStreamingMessage(ctx, params) {
 			if err != nil {
-				out <- StreamEvent{Err: err, Final: true}
+				sendEvent(StreamEvent{Err: err, Final: true})
 				return
 			}
 			switch e := ev.(type) {
@@ -134,10 +150,12 @@ func (c *Client) SendStreamingMessage(ctx context.Context, agent *domain.Agent, 
 					text := extractA2AText(e.Artifact.Parts)
 					dataParts := extractA2ADataParts(e.Artifact.Parts)
 					if text != "" || len(dataParts) > 0 {
-						out <- StreamEvent{
+						if !sendEvent(StreamEvent{
 							TaskID:    string(e.TaskID),
 							Delta:     text,
 							DataParts: dataParts,
+						}) {
+							return
 						}
 					}
 				}
@@ -150,15 +168,19 @@ func (c *Client) SendStreamingMessage(ctx context.Context, agent *domain.Agent, 
 				if e.Status.State == a2a.TaskStateFailed && e.Status.Message != nil {
 					se.Err = fmt.Errorf("%s", extractA2AText(e.Status.Message.Parts))
 				}
-				out <- se
+				if !sendEvent(se) {
+					return
+				}
 			case *a2a.Message:
 				text := extractA2AText(e.Parts)
 				if text != "" {
-					out <- StreamEvent{
+					if !sendEvent(StreamEvent{
 						TaskID: string(e.TaskID),
 						Delta:  text,
 						State:  a2a.TaskStateCompleted,
 						Final:  true,
+					}) {
+						return
 					}
 				}
 			}

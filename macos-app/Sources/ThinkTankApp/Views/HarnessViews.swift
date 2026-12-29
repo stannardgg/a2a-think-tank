@@ -24,10 +24,11 @@ struct PendingApprovalDockView: View {
                 Image(systemName: "hand.raised.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
                 Text(items.count == 1 ? "待批准操作" : "待批准操作（\(items.count)）")
                     .font(.caption.weight(.semibold))
                 Text("确认后才会继续执行")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -79,42 +80,33 @@ private struct PendingApprovalRowView: View {
                 Image(systemName: harnessToolIconName(for: item.event.toolName))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
-                    .frame(width: 22, height: 22)
-                    .background(Color.orange.opacity(0.16))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .frame(width: 24, height: 24)
+                    .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(item.event.displayName)
-                            .font(.caption.weight(.semibold))
-                        Text(harnessRiskLabel(for: item.event.riskLevel))
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(harnessRiskColor(for: item.event.riskLevel).opacity(0.15))
-                            .foregroundStyle(harnessRiskColor(for: item.event.riskLevel))
-                            .clipShape(Capsule())
+                            .font(.callout.weight(.semibold))
+                        StatusPill(
+                            text: AppLabels.harnessRiskLabel(item.event.riskLevel),
+                            color: AppLabels.harnessRiskColor(item.event.riskLevel)
+                        )
                         Text("#\(item.event.stepIndex)")
-                            .font(.caption2)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.tertiary)
                         if !item.agentName.isEmpty {
-                            HStack(spacing: 3) {
-                                Image(systemName: item.agentAvatar.isEmpty ? "brain.head.profile" : item.agentAvatar)
-                                    .font(.system(size: 9))
-                                Text(item.agentName)
-                                    .font(.caption2)
-                            }
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.1))
-                            .clipShape(Capsule())
+                            StatusPill(
+                                text: item.agentName,
+                                color: .secondary,
+                                icon: item.agentAvatar.isEmpty ? "brain.head.profile" : item.agentAvatar
+                            )
                         }
                     }
 
                     if !item.event.summary.isEmpty {
                         Text(item.event.summary)
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
                             .textSelection(.enabled)
@@ -129,8 +121,8 @@ private struct PendingApprovalRowView: View {
                             ui.showArguments.toggle()
                         }
                     } label: {
-                        Label(ui.showArguments ? "收起参数" : "参数", systemImage: ui.showArguments ? "chevron.up" : "chevron.down")
-                            .font(.caption2)
+                        Label(ui.showArguments ? "收起参数" : "查看参数", systemImage: ui.showArguments ? "chevron.up" : "chevron.down")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -140,21 +132,20 @@ private struct PendingApprovalRowView: View {
 
             if let reason = item.event.error, !reason.isEmpty {
                 Label(reason, systemImage: "exclamationmark.shield.fill")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.orange)
             }
 
             if ui.showArguments && hasArguments {
                 ScrollView {
-                    Text(prettyFormatJSON(item.event.argumentsJSON))
-                        .font(.system(.caption2, design: .monospaced))
+                    Text(AppTheme.prettyFormatJSON(item.event.argumentsJSON))
+                        .font(.system(size: 11.5, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 110)
-                .padding(7)
-                .background(Color(nsColor: .textBackgroundColor).opacity(0.85))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .frame(maxHeight: 120)
+                .padding(8)
+                .background(AppTheme.codeSurface.opacity(0.9), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
             }
 
             HStack(spacing: 8) {
@@ -198,14 +189,13 @@ private struct PendingApprovalRowView: View {
                 Spacer(minLength: 0)
             }
         }
-        .padding(10)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(AppTheme.cardSurface, in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
                 .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1.25)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -232,38 +222,6 @@ private func harnessToolIconName(for toolName: String) -> String {
     case "send_notification": return "bell.badge.fill"
     default: return "laptopcomputer"
     }
-}
-
-private func harnessRiskLabel(for riskLevel: String) -> String {
-    switch riskLevel {
-    case "read": return "只读"
-    case "write": return "写入"
-    case "exec": return "命令"
-    case "gui": return "GUI"
-    case "critical": return "高危"
-    default: return riskLevel
-    }
-}
-
-private func harnessRiskColor(for riskLevel: String) -> Color {
-    switch riskLevel {
-    case "read": return .teal
-    case "write": return .indigo
-    case "exec": return .orange
-    case "gui": return .purple
-    case "critical": return .red
-    default: return .secondary
-    }
-}
-
-private func prettyFormatJSON(_ raw: String) -> String {
-    guard let data = raw.data(using: .utf8),
-          let obj = try? JSONSerialization.jsonObject(with: data),
-          let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
-          let str = String(data: pretty, encoding: .utf8) else {
-        return raw
-    }
-    return str
 }
 
 @MainActor
@@ -301,31 +259,28 @@ struct ToolEventCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: toolIconName)
+                Image(systemName: harnessToolIconName(for: event.toolName))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(statusColor)
-                    .frame(width: 22, height: 22)
-                    .background(statusColor.opacity(0.14))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .frame(width: 24, height: 24)
+                    .background(statusColor.opacity(0.14), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(event.displayName)
                             .font(.caption.weight(.semibold))
-                        Text(riskLabel)
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(riskColor.opacity(0.15))
-                            .foregroundStyle(riskColor)
-                            .clipShape(Capsule())
+                        StatusPill(
+                            text: AppLabels.harnessRiskLabel(event.riskLevel),
+                            color: AppLabels.harnessRiskColor(event.riskLevel)
+                        )
                         Text("#\(event.stepIndex)")
-                            .font(.caption2)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                     }
                     if !event.summary.isEmpty {
                         Text(event.summary)
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(shouldShowDetails ? 4 : 1)
                     }
@@ -341,7 +296,7 @@ struct ToolEventCardView: View {
                     }
                 } label: {
                     Image(systemName: shouldShowDetails ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -349,7 +304,6 @@ struct ToolEventCardView: View {
                 .help(shouldShowDetails ? "收起详情" : "展开参数与输出")
             }
 
-            // Human-in-the-loop approval bar (shown inline only if explicitly enabled; otherwise handled in dock above composer)
             if effectiveStatus == "awaiting_approval", let approvalID = event.approvalID {
                 if showInlineApprovalActions {
                     VStack(alignment: .leading, spacing: 8) {
@@ -402,15 +356,14 @@ struct ToolEventCardView: View {
                 } else {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.down.circle.fill")
-                            .font(.caption2)
+                            .font(.caption)
                         Text("待批准 · 请在下方输入框上方确认")
-                            .font(.caption2)
+                            .font(.caption)
                     }
                     .foregroundStyle(.orange)
                 }
             }
 
-            // Inline screenshot preview when take_screenshot produces an attachment
             if let attID = event.attachmentID, !attID.isEmpty, let url = attachmentURLProvider(attID) {
                 Button {
                     ui.showFullScreenshot = true
@@ -421,11 +374,11 @@ struct ToolEventCardView: View {
                             image
                                 .resizable()
                                 .scaledToFit()
-                                .frame(maxWidth: 360, maxHeight: 210)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .frame(maxWidth: 380, maxHeight: 220)
+                                .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.md))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: AppTheme.Radius.md)
+                                        .strokeBorder(AppTheme.subtleBorder, lineWidth: 1)
                                 )
                         default:
                             Label("加载截图中…", systemImage: "camera.viewfinder")
@@ -436,6 +389,7 @@ struct ToolEventCardView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("查看完整屏幕截图")
                 .help("点击查看大图")
                 .sheet(isPresented: $ui.showFullScreenshot) {
                     VStack(spacing: 12) {
@@ -444,6 +398,7 @@ struct ToolEventCardView: View {
                                 .font(.headline)
                             Spacer()
                             Button("关闭") { ui.showFullScreenshot = false }
+                                .keyboardShortcut(.cancelAction)
                         }
                         AsyncImage(url: url) { phase in
                             if case .success(let img) = phase {
@@ -458,123 +413,94 @@ struct ToolEventCardView: View {
                 }
             }
 
-            // Collapsible arguments & output block
             if shouldShowDetails {
                 VStack(alignment: .leading, spacing: 6) {
                     if !event.argumentsJSON.isEmpty && event.argumentsJSON != "{}" {
                         Text("参数")
-                            .font(.caption2.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(.secondary)
-                        Text(prettyJSON(event.argumentsJSON))
-                            .font(.system(.caption2, design: .monospaced))
+                        Text(AppTheme.prettyFormatJSON(event.argumentsJSON))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.75))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .background(AppTheme.codeSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
                     }
 
                     if let out = event.output, !out.isEmpty {
                         Text("执行输出")
-                            .font(.caption2.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(.secondary)
                         ScrollView {
                             Text(out)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.system(size: 11.5, design: .monospaced))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 160)
+                        .frame(maxHeight: 180)
                         .padding(8)
-                        .background(Color(nsColor: .textBackgroundColor).opacity(0.75))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .background(AppTheme.codeSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
                     } else if let err = event.error, !err.isEmpty, effectiveStatus != "awaiting_approval" {
                         Text(err)
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.red)
                     }
                 }
             }
         }
         .padding(10)
-        .frame(maxWidth: 540, alignment: .leading)
-        .background(cardBackground)
+        .frame(maxWidth: AppTheme.Layout.cardMaxWidth, alignment: .leading)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(cardBorderColor, lineWidth: effectiveStatus == "awaiting_approval" ? 1.5 : 1)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
+                .strokeBorder(cardBorderColor, lineWidth: effectiveStatus == "awaiting_approval" ? 1.5 : 0.85)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder
     private var statusBadge: some View {
         switch effectiveStatus {
         case "awaiting_approval":
-            Text("待确认")
-                .font(.caption2.bold())
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.18))
-                .foregroundStyle(.orange)
-                .clipShape(Capsule())
+            StatusPill(text: "待确认", color: .orange)
         case "running":
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
                 Text("执行中")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.blue)
             }
         case "completed":
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.green)
                 if let ms = event.durationMS, ms > 0 {
                     Text("\(ms)ms")
-                        .font(.caption2)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
         case "rejected":
             Label("已拒绝", systemImage: "hand.raised.fill")
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.orange)
         case "blocked":
             Label("已拦截", systemImage: "shield.slash.fill")
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.red)
         case "canceled":
             Label("已取消", systemImage: "stop.circle")
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
         default:
             Label("失败", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.red)
         }
     }
 
-    private var toolIconName: String {
-        harnessToolIconName(for: event.toolName)
-    }
-
-    private var riskLabel: String {
-        harnessRiskLabel(for: event.riskLevel)
-    }
-
-    private var riskColor: Color {
-        harnessRiskColor(for: event.riskLevel)
-    }
-
     private var statusColor: Color {
-        switch effectiveStatus {
-        case "awaiting_approval": return .orange
-        case "running": return .blue
-        case "completed": return .green
-        case "rejected": return .orange
-        case "blocked", "failed": return .red
-        default: return .secondary
-        }
+        AppLabels.harnessStatusColor(effectiveStatus)
     }
 
     private var cardBackground: Color {
@@ -584,7 +510,7 @@ struct ToolEventCardView: View {
         if effectiveStatus == "blocked" || effectiveStatus == "failed" {
             return Color.red.opacity(0.06)
         }
-        return Color.secondary.opacity(0.07)
+        return AppTheme.subtleFill
     }
 
     private var cardBorderColor: Color {
@@ -594,11 +520,7 @@ struct ToolEventCardView: View {
         if effectiveStatus == "blocked" || effectiveStatus == "failed" {
             return Color.red.opacity(0.35)
         }
-        return Color.secondary.opacity(0.2)
-    }
-
-    private func prettyJSON(_ raw: String) -> String {
-        prettyFormatJSON(raw)
+        return AppTheme.subtleBorder
     }
 }
 
@@ -619,8 +541,9 @@ struct HarnessInspectorView: View {
                 Image(systemName: "laptopcomputer.and.arrow.down")
                     .font(.title2)
                     .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Mac Harness 本机操控中心")
+                    Text("Mac 本机操控中心（Harness）")
                         .font(.title3.bold())
                     Text("检查 macOS 系统权限、内置工具能力与本机操作审计记录")
                         .font(.caption)
@@ -635,6 +558,13 @@ struct HarnessInspectorView: View {
                 Button("关闭") {
                     vm.showHarnessInspector = false
                 }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            if let err = vm.sheetErrorMessage {
+                InlineErrorBanner(message: err) {
+                    vm.sheetErrorMessage = nil
+                }
             }
 
             Picker("", selection: $ui.selectedTab) {
@@ -643,6 +573,7 @@ struct HarnessInspectorView: View {
                 Text("内置工具清单 (\(vm.harnessStatus?.tools.count ?? 0))").tag(2)
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
 
             if ui.selectedTab == 0 {
                 permissionsTab
@@ -653,7 +584,7 @@ struct HarnessInspectorView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 540, idealWidth: 640, maxWidth: 760, minHeight: 420, idealHeight: 490, maxHeight: 620)
+        .frame(minWidth: 560, idealWidth: 660, maxWidth: 780, minHeight: 440, idealHeight: 520, maxHeight: 640)
         .onAppear {
             refreshAll()
         }
@@ -667,7 +598,7 @@ struct HarnessInspectorView: View {
 
                 permissionRow(
                     title: "辅助功能（Accessibility）",
-                    detail: "用于鼠标点击、移动、拖拽、滚轮与键盘快捷键模拟（GUI 控制必需）",
+                    detail: "用于鼠标点击、移动、拖拽、滚轮与键盘快捷键模拟（桌面控制必需）",
                     granted: ui.localAccessibility || sidecarAcc,
                     onRequest: {
                         MacPermissionHelper.requestAccessibilityPrompt()
@@ -712,21 +643,30 @@ struct HarnessInspectorView: View {
                     .font(.caption)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
                 }
 
                 HStack {
                     Spacer()
                     Button {
                         Task {
-                            await vm.createMacOperatorPreset()
-                            vm.showHarnessInspector = false
+                            let ok = await vm.createMacOperatorPreset()
+                            if ok {
+                                vm.showHarnessInspector = false
+                            }
                         }
                     } label: {
-                        Label("一键创建「Mac 操作助手」Agent", systemImage: "wand.and.stars")
+                        if vm.isCreatingMacOperator {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("创建中…")
+                            }
+                        } else {
+                            Label("一键创建「Mac 操作助手」Agent", systemImage: "wand.and.stars")
+                        }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(vm.isCreatingMacOperator)
                 }
             }
         }
@@ -744,17 +684,15 @@ struct HarnessInspectorView: View {
             Image(systemName: granted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                 .font(.title2)
                 .foregroundStyle(granted ? .green : .orange)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(title).font(.subheadline.weight(.semibold))
-                    Text(statusLabelOverride ?? (granted ? "已授权" : "未授权"))
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background((granted ? Color.green : Color.orange).opacity(0.16))
-                        .foregroundStyle(granted ? .green : .orange)
-                        .clipShape(Capsule())
+                    StatusPill(
+                        text: statusLabelOverride ?? (granted ? "已授权" : "未授权"),
+                        color: granted ? .green : .orange
+                    )
                 }
                 Text(detail)
                     .font(.caption)
@@ -771,8 +709,7 @@ struct HarnessInspectorView: View {
                 .controlSize(.small)
         }
         .padding(12)
-        .background(Color.secondary.opacity(0.07))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
     }
 
     private var auditLogTab: some View {
@@ -782,6 +719,7 @@ struct HarnessInspectorView: View {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text("暂无本机操作记录")
                         .foregroundStyle(.secondary)
                 }
@@ -789,34 +727,30 @@ struct HarnessInspectorView: View {
             } else {
                 List(vm.toolExecutions) { item in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(item.toolName)
-                                .font(.caption.bold())
-                            Text(item.toolGroup)
-                                .font(.caption2)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.14))
-                                .clipShape(Capsule())
-                            Text(item.status)
-                                .font(.caption2)
-                                .foregroundStyle(item.status == "completed" ? .green : (item.status == "failed" || item.status == "blocked" ? .red : .orange))
+                                .font(.callout.bold())
+                            StatusPill(text: AppLabels.harnessToolGroupLabel(item.toolGroup), color: .accentColor)
+                            StatusPill(
+                                text: AppLabels.harnessStatusLabel(item.status),
+                                color: AppLabels.harnessStatusColor(item.status)
+                            )
                             Spacer()
                             if item.durationMS > 0 {
                                 Text("\(item.durationMS)ms")
-                                    .font(.caption2)
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
                         }
                         if !item.summary.isEmpty {
                             Text(item.summary)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
                         if let err = item.errorMessage, !err.isEmpty {
                             Text(err)
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.red)
                                 .lineLimit(2)
                         }
@@ -830,7 +764,7 @@ struct HarnessInspectorView: View {
 
     private var toolCatalogTab: some View {
         List(vm.harnessStatus?.tools ?? []) { tool in
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(tool.displayName)
                         .font(.subheadline.weight(.semibold))
@@ -838,24 +772,17 @@ struct HarnessInspectorView: View {
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(tool.group)
-                        .font(.caption2)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12))
-                        .clipShape(Capsule())
-                    Text(tool.baseRisk)
-                        .font(.caption2)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.14))
-                        .clipShape(Capsule())
+                    StatusPill(text: AppLabels.harnessToolGroupLabel(tool.group), color: .accentColor)
+                    StatusPill(
+                        text: AppLabels.harnessRiskLabel(tool.baseRisk),
+                        color: AppLabels.harnessRiskColor(tool.baseRisk)
+                    )
                 }
                 Text(tool.description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.vertical, 3)
+            .padding(.vertical, 4)
         }
         .listStyle(.inset)
     }

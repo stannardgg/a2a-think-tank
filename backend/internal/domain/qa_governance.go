@@ -1,7 +1,7 @@
 package domain
 
 import (
-	"fmt"
+	"context"
 	"net"
 	"net/url"
 	"regexp"
@@ -29,10 +29,10 @@ type CircuitBreakerConfig struct {
 
 // QAGuardrailPolicy stores orchestrator-level isolation, evidence-chain, scope, and circuit-breaker rules.
 type QAGuardrailPolicy struct {
-	StagedExecution        bool                 `json:"staged_execution"`          // Enforce Stage 1 -> Stage 2 -> Stage 3 ordering
-	IsolateHeavySequential bool                 `json:"isolate_heavy_sequential"`  // Run Stage 3 intrusive/load specialists sequentially
-	RequireEvidenceChain   bool                 `json:"require_evidence_chain"`    // Enforce deterministic evidence verification
-	TenantPool             []string             `json:"tenant_pool"`               // Optional pre-defined tenant/account IDs
+	StagedExecution        bool                 `json:"staged_execution"`         // Enforce Stage 1 -> Stage 2 -> Stage 3 ordering
+	IsolateHeavySequential bool                 `json:"isolate_heavy_sequential"` // Run Stage 3 intrusive/load specialists sequentially
+	RequireEvidenceChain   bool                 `json:"require_evidence_chain"`   // Enforce deterministic evidence verification
+	TenantPool             []string             `json:"tenant_pool"`              // Optional pre-defined tenant/account IDs
 	Scope                  ScopePolicy          `json:"scope"`
 	CircuitBreaker         CircuitBreakerConfig `json:"circuit_breaker"`
 }
@@ -99,20 +99,82 @@ func (s ScopePolicy) ValidateURL(rawURL string) error {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("无效的目标 URL %q: %w", trimmed, err)
+		return NewValidationError("无效的目标 URL %q: %v", trimmed, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
-		return fmt.Errorf("不支持的协议 %q（仅允许 http/https/ws/wss）", u.Scheme)
+		return NewValidationError("不支持的协议 %q（仅允许 http/https/ws/wss）", u.Scheme)
 	}
 	host := u.Hostname()
 	if host == "" {
-		return fmt.Errorf("目标 URL %q 缺少主机名", trimmed)
+		return NewValidationError("目标 URL %q 缺少主机名", trimmed)
 	}
 	if !s.EnforceScope {
 		return nil
 	}
 	return s.ValidateHost(host, u.Host)
+}
+
+// CheckResolvedIP validates a DNS-resolved address against the scope policy.
+// It is intended to be called from http.Transport.DialContext so DNS rebinding cannot bypass the whitelist.
+func (s ScopePolicy) CheckResolvedIP(ip net.IP) error {
+	if ip == nil {
+		return NewValidationError("无法解析目标 IP")
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return NewValidationError("目标解析地址 %s 属于禁止访问的保留网段", ip.String())
+	}
+	if !s.EnforceScope || len(s.AllowedCIDRs) == 0 {
+		return nil
+	}
+	for _, rawCIDR := range s.AllowedCIDRs {
+		c := strings.TrimSpace(rawCIDR)
+		if c == "" {
+			continue
+		}
+		if strings.Contains(c, "/") {
+			if _, ipNet, err := net.ParseCIDR(c); err == nil && ipNet.Contains(ip) {
+				return nil
+			}
+		} else if allowedIP := net.ParseIP(c); allowedIP != nil && allowedIP.Equal(ip) {
+			return nil
+		}
+	}
+	return NewValidationError("目标解析地址 %s 不在 Scope 允许的 IP 网段内（允许网段: %v）", ip.String(), s.AllowedCIDRs)
+}
+
+// ValidateURLWithDNS performs string-level validation first, then resolves the hostname and verifies
+// every resolved address against AllowedCIDRs (best-effort: unresolvable hosts defer enforcement to DialContext).
+func (s ScopePolicy) ValidateURLWithDNS(ctx context.Context, rawURL string) error {
+	if err := s.ValidateURL(rawURL); err != nil {
+		return err
+	}
+	if !s.EnforceScope {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return s.CheckResolvedIP(ip)
+	}
+	if len(s.AllowedCIDRs) == 0 {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	for _, ip := range ips {
+		if err := s.CheckResolvedIP(ip.IP); err == nil {
+			return nil
+		}
+	}
+	return NewValidationError("目标主机 %q 解析后的 IP 均不在 Scope 允许网段内（允许网段: %v）", host, s.AllowedCIDRs)
 }
 
 // ValidateHost checks a hostname or IP address against AllowedDomains and AllowedCIDRs.
@@ -121,7 +183,7 @@ func (s ScopePolicy) ValidateHost(hostname, hostPort string) error {
 		return nil
 	}
 	if len(s.AllowedDomains) == 0 && len(s.AllowedCIDRs) == 0 {
-		return fmt.Errorf("Scope 白名单已启用但未配置任何允许的域名或 IP 段，已拒绝访问 %q", hostname)
+		return NewValidationError("Scope 白名单已启用但未配置任何允许的域名或 IP 段，已拒绝访问 %q", hostname)
 	}
 
 	h := strings.ToLower(strings.TrimSpace(hostname))
@@ -162,7 +224,7 @@ func (s ScopePolicy) ValidateHost(hostname, hostPort string) error {
 		}
 	}
 
-	return fmt.Errorf("目标主机 %q 不在 Scope 白名单内（允许域名: %v，允许网段: %v）", hostname, s.AllowedDomains, s.AllowedCIDRs)
+	return NewValidationError("目标主机 %q 不在 Scope 白名单内（允许域名: %v，允许网段: %v）", hostname, s.AllowedDomains, s.AllowedCIDRs)
 }
 
 var urlExtractPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'` + "`" + `<>(){}\[\];,|]+`)
@@ -214,15 +276,15 @@ func (tc *TestContext) EnvMap() map[string]string {
 		return nil
 	}
 	return map[string]string{
-		"QA_RUN_ID":         tc.RunID,
-		"QA_STAGE_NAME":     tc.StageName,
-		"QA_STAGE_KIND":     string(tc.StageKind),
-		"QA_TARGET_URL":     tc.TargetURL,
-		"QA_TENANT_ID":      tc.TenantID,
-		"QA_ACCOUNT_ID":     tc.AccountID,
-		"QA_DATA_PREFIX":    tc.DataPrefix,
-		"QA_SANDBOX_DIR":    tc.SandboxDir,
-		"QA_ALLOWED_SCOPE":  strings.Join(append(append([]string{}, tc.ScopePolicy.AllowedDomains...), tc.ScopePolicy.AllowedCIDRs...), ","),
+		"QA_RUN_ID":        tc.RunID,
+		"QA_STAGE_NAME":    tc.StageName,
+		"QA_STAGE_KIND":    string(tc.StageKind),
+		"QA_TARGET_URL":    tc.TargetURL,
+		"QA_TENANT_ID":     tc.TenantID,
+		"QA_ACCOUNT_ID":    tc.AccountID,
+		"QA_DATA_PREFIX":   tc.DataPrefix,
+		"QA_SANDBOX_DIR":   tc.SandboxDir,
+		"QA_ALLOWED_SCOPE": strings.Join(append(append([]string{}, tc.ScopePolicy.AllowedDomains...), tc.ScopePolicy.AllowedCIDRs...), ","),
 	}
 }
 
@@ -313,7 +375,7 @@ type QAStageSummary struct {
 	StageIndex int                 `json:"stage_index"`
 	Name       string              `json:"name"`
 	Kind       QAStageKind         `json:"kind"`
-	Mode       string              `json:"mode"` // parallel | sequential
+	Mode       string              `json:"mode"`   // parallel | sequential
 	Status     string              `json:"status"` // pending | running | completed | partial_failed | aborted_circuit_breaker | canceled
 	DurationMS int64               `json:"duration_ms"`
 	Tasks      []QAStageTaskResult `json:"tasks"`
@@ -321,23 +383,23 @@ type QAStageSummary struct {
 
 // QARunRecord persists an orchestrated QA run (stages, tenant sandboxes, findings, circuit breaker) in SQLite.
 type QARunRecord struct {
-	ID                 string               `gorm:"primaryKey;type:text" json:"id"`
-	ConversationID     string               `gorm:"type:text;index" json:"conversation_id"`
-	TargetURL          string               `gorm:"type:text" json:"target_url"`
-	Status             string               `gorm:"type:text;index" json:"status"` // running | completed | aborted_circuit_breaker | blocked_scope | canceled | failed
-	Summary            string               `gorm:"type:text" json:"summary"`
-	ScopeJSON          string               `gorm:"type:text" json:"-"`
-	Scope              ScopePolicy          `gorm:"-" json:"scope"`
-	CircuitBreakerJSON string               `gorm:"type:text" json:"-"`
-	CircuitBreaker     CircuitBreakerState  `gorm:"-" json:"circuit_breaker"`
-	StagesJSON         string               `gorm:"type:text" json:"-"`
-	Stages             []QAStageSummary     `gorm:"-" json:"stages"`
-	FindingsJSON       string               `gorm:"type:text" json:"-"`
-	Findings           []QAFinding          `gorm:"-" json:"findings"`
-	ConfirmedDefects   int                  `json:"confirmed_defects"`
-	SuspectedAlerts    int                  `json:"suspected_alerts"`
-	StartedAt          time.Time            `gorm:"index" json:"started_at"`
-	FinishedAt         *time.Time           `json:"finished_at,omitempty"`
+	ID                 string              `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID     string              `gorm:"type:text;index" json:"conversation_id"`
+	TargetURL          string              `gorm:"type:text" json:"target_url"`
+	Status             string              `gorm:"type:text;index" json:"status"` // running | completed | aborted_circuit_breaker | blocked_scope | canceled | failed
+	Summary            string              `gorm:"type:text" json:"summary"`
+	ScopeJSON          string              `gorm:"type:text" json:"-"`
+	Scope              ScopePolicy         `gorm:"-" json:"scope"`
+	CircuitBreakerJSON string              `gorm:"type:text" json:"-"`
+	CircuitBreaker     CircuitBreakerState `gorm:"-" json:"circuit_breaker"`
+	StagesJSON         string              `gorm:"type:text" json:"-"`
+	Stages             []QAStageSummary    `gorm:"-" json:"stages"`
+	FindingsJSON       string              `gorm:"type:text" json:"-"`
+	Findings           []QAFinding         `gorm:"-" json:"findings"`
+	ConfirmedDefects   int                 `json:"confirmed_defects"`
+	SuspectedAlerts    int                 `json:"suspected_alerts"`
+	StartedAt          time.Time           `gorm:"index" json:"started_at"`
+	FinishedAt         *time.Time          `json:"finished_at,omitempty"`
 }
 
 func cleanStringList(in []string) []string {

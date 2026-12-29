@@ -1,15 +1,17 @@
 package ws
 
 import (
+	"context"
 	"encoding/json"
-	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/obs"
 	"github.com/gorilla/websocket"
 )
 
@@ -17,6 +19,13 @@ const (
 	writeWait  = 10 * time.Second
 	pongWait   = 60 * time.Second
 	pingPeriod = 30 * time.Second
+	// maxClientMessageBytes bounds inbound WebSocket frames to prevent memory exhaustion.
+	maxClientMessageBytes = 64 * 1024
+	// defaultEventRingSize is the number of most recent events retained per conversation
+	// so reconnecting clients can replay everything published after their last_seq.
+	defaultEventRingSize = 256
+	// streamIdleTTL bounds how long an idle conversation event buffer stays in memory.
+	streamIdleTTL = 30 * time.Minute
 )
 
 var upgrader = websocket.Upgrader{
@@ -45,6 +54,9 @@ func isAllowedWSOrigin(r *http.Request) bool {
 type clientMsg struct {
 	Action         string `json:"action"` // subscribe | unsubscribe | ping
 	ConversationID string `json:"conversation_id,omitempty"`
+	// LastSeq requests replay of events with seq > last_seq for ConversationID.
+	// A nil pointer means the client did not ask for replay.
+	LastSeq *int64 `json:"last_seq,omitempty"`
 }
 
 type client struct {
@@ -55,16 +67,45 @@ type client struct {
 	mu            sync.RWMutex
 }
 
+type bufferedEvent struct {
+	seq     int64
+	payload []byte
+}
+
+type streamBuffer struct {
+	seq        int64
+	events     []bufferedEvent
+	lastAccess time.Time
+}
+
+func (s *streamBuffer) append(seq int64, payload []byte, maxSize int) {
+	if maxSize <= 0 {
+		maxSize = defaultEventRingSize
+	}
+	s.events = append(s.events, bufferedEvent{seq: seq, payload: payload})
+	if len(s.events) > maxSize {
+		s.events = append([]bufferedEvent(nil), s.events[len(s.events)-maxSize:]...)
+	}
+}
+
 // Hub manages active WebSocket connections and broadcasts StreamEnvelope events.
+// Every event published for a conversation receives a monotonically increasing Seq and is
+// retained in a bounded ring buffer so reconnecting clients can resume from last_seq.
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[*client]struct{}
+	mu        sync.RWMutex
+	clients   map[*client]struct{}
+	streams   map[string]*streamBuffer
+	ringSize  int
+	closed    bool
+	lastPrune time.Time
 }
 
 // NewHub creates a ready-to-use WebSocket Hub.
 func NewHub() *Hub {
 	return &Hub{
-		clients: make(map[*client]struct{}),
+		clients:  make(map[*client]struct{}),
+		streams:  make(map[string]*streamBuffer),
+		ringSize: defaultEventRingSize,
 	}
 }
 
@@ -72,7 +113,7 @@ func NewHub() *Hub {
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("ws upgrade error: %v", err)
+		obs.Logger(r.Context()).Warn("ws upgrade error", "error", err)
 		return
 	}
 
@@ -83,31 +124,70 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		subscriptions: make(map[string]struct{}),
 	}
 
-	// Optional query param ?conversation_id=xxx subscribes immediately.
-	if convID := r.URL.Query().Get("conversation_id"); convID != "" {
-		c.subscriptions[convID] = struct{}{}
+	q := r.URL.Query()
+	convID := strings.TrimSpace(q.Get("conversation_id"))
+	var lastSeq *int64
+	if raw := strings.TrimSpace(q.Get("last_seq")); raw != "" {
+		if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed >= 0 {
+			lastSeq = &parsed
+		}
 	}
 
-	h.register(c)
+	h.addClient(c, convID, lastSeq)
 	go c.writePump()
 	go c.readPump()
 }
 
+// addClient registers the client and (optionally) subscribes it to convID atomically, replaying
+// buffered events after lastSeq before any new publish can be delivered out of order.
+func (h *Hub) addClient(c *client, convID string, lastSeq *int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		close(c.send)
+		return
+	}
+	h.clients[c] = struct{}{}
+	if convID != "" {
+		c.mu.Lock()
+		c.subscriptions[convID] = struct{}{}
+		c.mu.Unlock()
+		if lastSeq != nil {
+			h.replayLocked(c, convID, *lastSeq)
+		}
+	}
+}
+
 // Publish implements domain.EventPublisher by fanning out env to subscribed clients.
 // If a client has no explicit subscriptions, it receives all conversation events.
+// Slow consumers whose send buffer is full are disconnected instead of silently dropping frames;
+// they can reconnect with last_seq to replay missed events from the ring buffer.
 func (h *Hub) Publish(conversationID string, env domain.StreamEnvelope) {
 	if env.Timestamp == 0 {
 		env.Timestamp = time.Now().UnixMilli()
 	}
-	payload, err := json.Marshal(env)
-	if err != nil {
-		log.Printf("ws marshal error: %v", err)
+	now := time.Now()
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		return
 	}
+	stream := h.streamLocked(conversationID, now)
+	stream.seq++
+	env.Seq = stream.seq
+	payload, err := json.Marshal(env)
+	if err != nil {
+		h.mu.Unlock()
+		obs.Logger(context.Background()).Error("ws marshal error", "conversation_id", conversationID, "event", env.Event, "error", err)
+		return
+	}
+	stream.append(stream.seq, payload, h.ringSize)
+	if now.Sub(h.lastPrune) > time.Minute {
+		h.pruneStreamsLocked(now)
+	}
 
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
+	var slow []*client
 	for c := range h.clients {
 		if !c.matches(conversationID) {
 			continue
@@ -115,16 +195,130 @@ func (h *Hub) Publish(conversationID string, env domain.StreamEnvelope) {
 		select {
 		case c.send <- payload:
 		default:
-			// Drop slow consumer frame instead of blocking other clients.
-			log.Printf("ws send buffer full; dropping event %s", env.Event)
+			slow = append(slow, c)
+		}
+	}
+	for _, c := range slow {
+		if _, ok := h.clients[c]; ok {
+			delete(h.clients, c)
+			close(c.send)
+		}
+	}
+	h.mu.Unlock()
+
+	if len(slow) > 0 {
+		obs.Logger(context.Background()).Warn("ws slow consumers disconnected for replay",
+			"conversation_id", conversationID, "event", env.Event, "seq", env.Seq, "clients", len(slow))
+	}
+}
+
+func (h *Hub) streamLocked(conversationID string, now time.Time) *streamBuffer {
+	stream, ok := h.streams[conversationID]
+	if !ok {
+		stream = &streamBuffer{}
+		h.streams[conversationID] = stream
+	}
+	stream.lastAccess = now
+	return stream
+}
+
+func (h *Hub) pruneStreamsLocked(now time.Time) {
+	h.lastPrune = now
+	cutoff := now.Add(-streamIdleTTL)
+	for key, stream := range h.streams {
+		if stream.lastAccess.Before(cutoff) {
+			delete(h.streams, key)
 		}
 	}
 }
 
-func (h *Hub) register(c *client) {
+// replayLocked enqueues events with seq > lastSeq for convID, or a resync_required signal when
+// the requested range is unavailable. Caller must hold h.mu.
+func (h *Hub) replayLocked(c *client, convID string, lastSeq int64) {
+	var stream *streamBuffer
+	if s, ok := h.streams[convID]; ok && s != nil {
+		stream = s
+	}
+	current := int64(0)
+	if stream != nil {
+		current = stream.seq
+	}
+	switch {
+	case lastSeq > current:
+		h.enqueueResyncLocked(c, convID, current, "seq_ahead_of_server")
+		return
+	case lastSeq == current:
+		return
+	case stream == nil || len(stream.events) == 0:
+		h.enqueueResyncLocked(c, convID, current, "buffer_unavailable")
+		return
+	}
+
+	oldest := stream.events[0].seq
+	if lastSeq+1 < oldest {
+		h.enqueueResyncLocked(c, convID, current, "buffer_overflow")
+		return
+	}
+	replayed := 0
+	for _, ev := range stream.events {
+		if ev.seq <= lastSeq {
+			continue
+		}
+		select {
+		case c.send <- ev.payload:
+			replayed++
+		default:
+			// Cannot enqueue replay into a saturated buffer: drop the connection so the client
+			// retries instead of silently missing events.
+			delete(h.clients, c)
+			close(c.send)
+			obs.Logger(context.Background()).Warn("ws replay buffer saturated; closing client",
+				"conversation_id", convID, "last_seq", lastSeq, "current_seq", current)
+			return
+		}
+	}
+	_ = replayed
+}
+
+func (h *Hub) enqueueResyncLocked(c *client, convID string, latestSeq int64, reason string) {
+	payload, err := json.Marshal(domain.StreamEnvelope{
+		Event:          "resync_required",
+		ConversationID: convID,
+		Timestamp:      time.Now().UnixMilli(),
+		Seq:            latestSeq,
+		Data: map[string]any{
+			"latest_seq": latestSeq,
+			"reason":     reason,
+		},
+	})
+	if err != nil {
+		return
+	}
+	select {
+	case c.send <- payload:
+	default:
+		delete(h.clients, c)
+		close(c.send)
+	}
+}
+
+// Close terminates all client connections and stops the hub from broadcasting further events.
+// Used during graceful shutdown so connection goroutines do not outlive the HTTP server.
+func (h *Hub) Close() {
 	h.mu.Lock()
-	h.clients[c] = struct{}{}
+	h.closed = true
+	clients := make([]*client, 0, len(h.clients))
+	for c := range h.clients {
+		delete(h.clients, c)
+		clients = append(clients, c)
+	}
 	h.mu.Unlock()
+
+	for _, c := range clients {
+		// Deleting from h.clients first guarantees unregister() will not close c.send again.
+		close(c.send)
+		_ = c.conn.Close()
+	}
 }
 
 func (h *Hub) unregister(c *client) {
@@ -149,12 +343,52 @@ func (c *client) matches(conversationID string) bool {
 	return ok
 }
 
+func (h *Hub) subscribe(c *client, convID string, lastSeq *int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	c.mu.Lock()
+	c.subscriptions[convID] = struct{}{}
+	c.mu.Unlock()
+	if lastSeq != nil {
+		h.replayLocked(c, convID, *lastSeq)
+	}
+}
+
+func (h *Hub) unsubscribe(c *client, convID string) {
+	c.mu.Lock()
+	delete(c.subscriptions, convID)
+	c.mu.Unlock()
+}
+
+func (c *client) enqueue(payload []byte) bool {
+	h := c.hub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	select {
+	case c.send <- payload:
+		return true
+	default:
+		if _, ok := h.clients[c]; ok {
+			delete(h.clients, c)
+			close(c.send)
+		}
+		return false
+	}
+}
+
 func (c *client) readPump() {
 	defer func() {
 		c.hub.unregister(c)
 		_ = c.conn.Close()
 	}()
 
+	c.conn.SetReadLimit(maxClientMessageBytes)
 	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error {
 		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
@@ -172,24 +406,19 @@ func (c *client) readPump() {
 		switch msg.Action {
 		case "subscribe":
 			if msg.ConversationID != "" {
-				c.mu.Lock()
-				c.subscriptions[msg.ConversationID] = struct{}{}
-				c.mu.Unlock()
+				c.hub.subscribe(c, msg.ConversationID, msg.LastSeq)
 			}
 		case "unsubscribe":
 			if msg.ConversationID != "" {
-				c.mu.Lock()
-				delete(c.subscriptions, msg.ConversationID)
-				c.mu.Unlock()
+				c.hub.unsubscribe(c, msg.ConversationID)
 			}
 		case "ping":
 			pong, _ := json.Marshal(domain.StreamEnvelope{
 				Event:     "pong",
 				Timestamp: time.Now().UnixMilli(),
 			})
-			select {
-			case c.send <- pong:
-			default:
+			if !c.enqueue(pong) {
+				return
 			}
 		}
 	}

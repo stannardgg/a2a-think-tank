@@ -36,16 +36,16 @@ type AttachmentSaver func(ctx context.Context, fileName, mimeType string, r io.R
 
 // A2AInvokeResult holds the outcome of delegating a sub-task to another A2A agent.
 type A2AInvokeResult struct {
-	AgentID        string             `json:"agent_id"`
-	AgentName      string             `json:"agent_name"`
-	TaskID         string             `json:"task_id,omitempty"`
-	Status         string             `json:"status"`
-	Response       string             `json:"response"`
-	Error          string             `json:"error,omitempty"`
-	DurationMS     int64              `json:"duration_ms"`
-	Findings       []domain.QAFinding `json:"findings,omitempty"`
-	Observed5xx    int                `json:"observed_5xx,omitempty"`
-	ObservedHTTP   int                `json:"observed_http,omitempty"`
+	AgentID      string             `json:"agent_id"`
+	AgentName    string             `json:"agent_name"`
+	TaskID       string             `json:"task_id,omitempty"`
+	Status       string             `json:"status"`
+	Response     string             `json:"response"`
+	Error        string             `json:"error,omitempty"`
+	DurationMS   int64              `json:"duration_ms"`
+	Findings     []domain.QAFinding `json:"findings,omitempty"`
+	Observed5xx  int                `json:"observed_5xx,omitempty"`
+	ObservedHTTP int                `json:"observed_http,omitempty"`
 }
 
 // A2AConformanceCheckItem represents a single check inside an A2A protocol conformance report.
@@ -94,13 +94,13 @@ type StagedQAPlanRequest struct {
 	DelegationDepth int                `json:"delegation_depth,omitempty"`
 	WorkingDir      string             `json:"working_dir,omitempty"`
 	TargetURL       string             `json:"target_url"`
-	ProbeURL       string             `json:"probe_url,omitempty"`
-	ScopeDomains   []string           `json:"scope_domains,omitempty"`
-	ScopeCIDRs     []string           `json:"scope_cidrs,omitempty"`
-	Max5xxRate     *float64           `json:"max_5xx_rate,omitempty"`
-	Max5xxCount    *int               `json:"max_5xx_count,omitempty"`
-	Tasks          []QAPlanTaskInput  `json:"tasks,omitempty"`
-	Stages         []QAPlanStageInput `json:"stages,omitempty"`
+	ProbeURL        string             `json:"probe_url,omitempty"`
+	ScopeDomains    []string           `json:"scope_domains,omitempty"`
+	ScopeCIDRs      []string           `json:"scope_cidrs,omitempty"`
+	Max5xxRate      *float64           `json:"max_5xx_rate,omitempty"`
+	Max5xxCount     *int               `json:"max_5xx_count,omitempty"`
+	Tasks           []QAPlanTaskInput  `json:"tasks,omitempty"`
+	Stages          []QAPlanStageInput `json:"stages,omitempty"`
 }
 
 // A2ABridge connects the "a2a" harness tool group to the platform's Agent registry, A2A client, and QA Orchestrator.
@@ -126,16 +126,16 @@ type ExecContext struct {
 	WorkingDir             string
 	ConversationWorkingDir string
 	CommandTimeoutS        int
-	DelegationDepth  int
-	TestContext      *domain.TestContext
-	EnvVars          map[string]string
-	SaveAttachment   AttachmentSaver
-	A2A              A2ABridge
-	NotifyToolEvent  func(ev ToolEvent)
-	EmitFinding      func(f domain.QAFinding)
-	EmitGovernance   func(data map[string]any)
-	OnHTTPStatus     func(statusCode int, source string)
-	ExecutedTools    func() []domain.ToolExecution
+	DelegationDepth        int
+	TestContext            *domain.TestContext
+	EnvVars                map[string]string
+	SaveAttachment         AttachmentSaver
+	A2A                    A2ABridge
+	NotifyToolEvent        func(ev ToolEvent)
+	EmitFinding            func(f domain.QAFinding)
+	EmitGovernance         func(data map[string]any)
+	OnHTTPStatus           func(statusCode int, source string)
+	ExecutedTools          func() []domain.ToolExecution
 }
 
 // ToolResult holds the structured result of a single tool invocation.
@@ -194,7 +194,7 @@ type PermissionStatus struct {
 
 // ToolEvent is emitted live via A2A DataPart -> WebSocket and persisted inside Message.PartsJSON.
 type ToolEvent struct {
-	Kind          string `json:"kind"` // always "harness_event"
+	Kind          string `json:"kind"`       // always "harness_event"
 	EventType     string `json:"event_type"` // tool_approval_required | tool_start | tool_result
 	ExecutionID   string `json:"execution_id"`
 	ApprovalID    string `json:"approval_id,omitempty"`

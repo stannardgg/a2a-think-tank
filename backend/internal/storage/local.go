@@ -31,16 +31,37 @@ func (s *LocalDiskStorage) Save(_ context.Context, key string, r io.Reader) (int
 		return 0, "", fmt.Errorf("create attachment dir: %w", err)
 	}
 
-	f, err := os.Create(fullPath)
+	// Write to a temp file in the same directory and atomically rename into place, so readers
+	// never observe a partially written attachment (and crashes never leave a truncated file
+	// at the final path).
+	dir := filepath.Dir(fullPath)
+	tmp, err := os.CreateTemp(dir, ".upload-*")
 	if err != nil {
-		return 0, "", fmt.Errorf("create attachment file: %w", err)
+		return 0, "", fmt.Errorf("create attachment temp file: %w", err)
 	}
-	defer f.Close()
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
 
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(f, hasher), r)
+	written, err := io.Copy(io.MultiWriter(tmp, hasher), r)
 	if err != nil {
+		cleanup()
 		return 0, "", fmt.Errorf("write attachment: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return 0, "", fmt.Errorf("sync attachment: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return 0, "", fmt.Errorf("close attachment: %w", err)
+	}
+	if err := os.Rename(tmpName, fullPath); err != nil {
+		_ = os.Remove(tmpName)
+		return 0, "", fmt.Errorf("commit attachment file: %w", err)
 	}
 	return written, hex.EncodeToString(hasher.Sum(nil)), nil
 }

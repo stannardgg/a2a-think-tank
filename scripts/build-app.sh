@@ -11,7 +11,7 @@ echo "==> Building Go Sidecar (thinktank-server with FTS5)..."
 mkdir -p "$ROOT_DIR/backend/bin"
 (
   cd "$ROOT_DIR/backend"
-  CGO_ENABLED=1 go build -tags "fts5" -o "$ROOT_DIR/backend/bin/thinktank-server" ./cmd/server
+  CGO_ENABLED=1 go build -tags "sqlite_fts5" -o "$ROOT_DIR/backend/bin/thinktank-server" ./cmd/server
 )
 
 echo "==> Building SwiftUI macOS App (ThinkTankApp)..."

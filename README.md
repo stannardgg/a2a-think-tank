@@ -61,7 +61,7 @@ open dist/ThinkTank.app
 
 ```bash
 cd backend
-CGO_ENABLED=1 go build -tags fts5 -o bin/thinktank-server ./cmd/server
+CGO_ENABLED=1 go build -tags sqlite_fts5 -o bin/thinktank-server ./cmd/server
 ./bin/thinktank-server --port 8080 --data-dir ./data
 ```
 
@@ -71,6 +71,7 @@ CGO_ENABLED=1 go build -tags fts5 -o bin/thinktank-server ./cmd/server
 | `--port` | `0` | 监听端口，`0` 表示随机空闲端口 |
 | `--data-dir` | `~/Library/Application Support/ThinkTank`（macOS） | SQLite 数据库、附件与 QA 沙箱目录 |
 | `--debug` | `false` | 调试模式 |
+| `--use-keychain` | `false`（可用 `THINKTANK_USE_KEYCHAIN=1` 开启） | macOS 下将主加密密钥托管至 Keychain，失败时回退到 `.secret.key` |
 
 数据目录也可通过环境变量 `THINKTANK_DATA_DIR` 指定。
 
@@ -78,13 +79,14 @@ CGO_ENABLED=1 go build -tags fts5 -o bin/thinktank-server ./cmd/server
 
 ```bash
 cd backend
-CGO_ENABLED=1 go test -tags fts5 ./...
+CGO_ENABLED=1 go test -tags sqlite_fts5 ./...
 ```
 
 ## 数据与配置说明
 
-- 运行时数据默认位于 `~/Library/Application Support/ThinkTank/`，包含 `thinktank.db`、`attachments/`、`qa_sandboxes/` 与本地加密密钥 `.secret.key`。
-- 模型供应商、BaseURL、API Key 与模型名称在应用设置中配置。
+- 运行时数据默认位于 `~/Library/Application Support/ThinkTank/`，包含 `thinktank.db`、`attachments/`、`qa_sandboxes/` 与本地加密密钥 `.secret.key`（开启 `--use-keychain` 后优先使用 macOS Keychain）。
+- 模型供应商、BaseURL、API Key 与模型名称在应用设置中配置；全局 `llm_api_key` 与 Agent 级密钥均经 AES-256-GCM 加密后落库，旧版明文配置可平滑读取。
+- 托管 Agent 的 A2A 执行端点 `/a2a/agents/:id`（POST）需要本地鉴权令牌；`/api/v1/ws` 之外不再接受 `?token=` 查询参数，访问日志亦会剥离查询串。
 
 ## 仓库约定
 

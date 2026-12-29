@@ -31,6 +31,9 @@ struct ThinkTankApp: App {
                     wsClient.onEvent = { env in
                         viewModel.handleStreamEvent(env)
                     }
+                    wsClient.onReconnect = {
+                        viewModel.handleWebSocketReconnected()
+                    }
                     sidecar.start()
                 }
                 .onChange(of: sidecar.port) { _, newPort in
@@ -42,22 +45,107 @@ struct ThinkTankApp: App {
                 }
         }
         .defaultSize(width: 1120, height: 740)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("新建 Agent") {
+                    vm.openCreateAgent()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("新建群聊") {
+                    vm.openCreateGroup()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(vm.agents.isEmpty)
+            }
+
+            CommandGroup(after: .textEditing) {
+                Button("在当前会话中搜索") {
+                    vm.openInChatSearch()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(vm.currentConversation == nil)
+
+                Button("全局搜索历史消息") {
+                    vm.openGlobalSearch()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Divider()
+
+                Button("停止当前生成") {
+                    Task { await vm.stopStreaming() }
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!vm.isStreaming)
+            }
+        }
+
+        Settings {
+            SettingsView(vm: vm, isStandaloneWindow: true)
+        }
     }
+}
+
+private enum PendingDeleteTarget: Identifiable {
+    case agent(AgentModel)
+    case group(ConversationModel)
+    case branch(ConversationModel)
+
+    var id: String {
+        switch self {
+        case .agent(let a): return "agent-\(a.id)"
+        case .group(let g): return "group-\(g.id)"
+        case .branch(let b): return "branch-\(b.id)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .agent(let a): return "确定删除 Agent「\(a.name)」？"
+        case .group(let g): return "确定删除群聊「\(g.title)」？"
+        case .branch(let b): return "确定删除分支对话「\(b.title)」？"
+        }
+    }
+
+    var warningMessage: String {
+        switch self {
+        case .agent:
+            return "删除后将永久移除该 Agent 的人设指令、技能声明、独立 API 配置及其单聊记录，无法撤销。"
+        case .group:
+            return "删除后将永久移除该群聊及其全部历史对话消息，无法撤销。"
+        case .branch:
+            return "删除后将永久移除该分支对话中的全部消息，原会话不受影响，无法撤销。"
+        }
+    }
+}
+
+@MainActor
+private final class MainContentUIState: ObservableObject {
+    @Published var pendingDelete: PendingDeleteTarget?
 }
 
 struct MainContentView: View {
     @ObservedObject var sidecar: SidecarManager
     @ObservedObject var wsClient: WebSocketClient
     @ObservedObject var vm: ThinkTankViewModel
+    @StateObject private var ui = MainContentUIState()
 
     var body: some View {
         NavigationSplitView {
             sidebarView
-                .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
+                .navigationSplitViewColumnWidth(min: 228, ideal: 268, max: 340)
         } detail: {
             detailView
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            vm.openGlobalSearch()
+                        } label: {
+                            Label("搜索历史", systemImage: "magnifyingglass")
+                        }
+                        .help("全局搜索历史会话消息 (⌘K)")
+
                         Button {
                             vm.openQASuiteManager()
                         } label: {
@@ -73,6 +161,13 @@ struct MainContentView: View {
                         .help("Mac Harness 权限检测、内置工具与操作审计")
 
                         Button {
+                            vm.openTokenUsageDashboard()
+                        } label: {
+                            Label("Token 用量", systemImage: "chart.bar.xaxis")
+                        }
+                        .help("实时查看各对话与每日 Token 消耗统计")
+
+                        Button {
                             vm.openMemoryManager()
                         } label: {
                             Label("记忆管理", systemImage: "brain")
@@ -80,17 +175,58 @@ struct MainContentView: View {
                         .help("查看与管理长期记忆")
 
                         Button {
-                            vm.showSettings = true
+                            vm.openSettings()
                         } label: {
                             Label("模型设置", systemImage: "gearshape")
                         }
-                        .help("配置模型供应商与 API Key")
+                        .help("配置模型供应商、API Key 与上下文策略 (⌘,)")
                     }
                 }
+        }
+        .overlay(alignment: .bottom) {
+            if let toast = vm.toast {
+                GlobalToastOverlay(
+                    toast: toast,
+                    onUndo: toast.undoTitle != nil ? { vm.triggerToastUndo() } : nil,
+                    onDismiss: { vm.dismissToast() }
+                )
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(50)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: vm.toast?.id)
+        .confirmationDialog(
+            ui.pendingDelete?.title ?? "",
+            isPresented: Binding(
+                get: { ui.pendingDelete != nil },
+                set: { if !$0 { ui.pendingDelete = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: ui.pendingDelete
+        ) { target in
+            Button("确认删除", role: .destructive) {
+                ui.pendingDelete = nil
+                Task {
+                    switch target {
+                    case .agent(let a): await vm.deleteAgent(a)
+                    case .group(let g): await vm.deleteGroup(g)
+                    case .branch(let b): await vm.deleteBranchedConversation(b)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {
+                ui.pendingDelete = nil
+            }
+        } message: { target in
+            Text(target.warningMessage)
         }
         .sheet(isPresented: $vm.showAgentForm) {
             AgentFormView(
                 agent: vm.editingAgent,
+                isSaving: vm.isSavingAgent,
+                errorMessage: vm.sheetErrorMessage,
+                onDismissError: { vm.sheetErrorMessage = nil },
                 onDiscover: { url, auth in
                     try await vm.discoverRemoteAgent(endpointURL: url, authHeader: auth)
                 },
@@ -106,6 +242,9 @@ struct MainContentView: View {
             GroupFormView(
                 group: vm.editingGroup,
                 allAgents: vm.agents,
+                isSaving: vm.isSavingGroup,
+                errorMessage: vm.sheetErrorMessage,
+                onDismissError: { vm.sheetErrorMessage = nil },
                 onCancel: { vm.showGroupForm = false },
                 onSave: { id, title, mode, moderatorAgentID, maxRounds, memberIDs in
                     Task {
@@ -115,7 +254,10 @@ struct MainContentView: View {
             )
         }
         .sheet(isPresented: $vm.showSettings) {
-            SettingsView(vm: vm)
+            SettingsView(vm: vm, isStandaloneWindow: false)
+        }
+        .sheet(isPresented: $vm.showGlobalSearch) {
+            GlobalMessageSearchSheet(vm: vm)
         }
         .sheet(isPresented: $vm.showMemoryManager) {
             MemoryManagerView(vm: vm)
@@ -125,6 +267,9 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $vm.showQASuiteManager) {
             QASuiteView(vm: vm)
+        }
+        .sheet(isPresented: $vm.showTokenUsageSheet) {
+            TokenUsageDashboardView(vm: vm)
         }
         .sheet(item: $vm.inspectingCardAgent) { agent in
             AgentCardInspectorView(agent: agent) {
@@ -160,28 +305,32 @@ struct MainContentView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(vm.groupConversations) { group in
+                            let itemSel = SidebarSelection.group(group.id)
                             HStack(spacing: 10) {
                                 Image(systemName: "person.3.fill")
                                     .foregroundStyle(.tint)
                                     .frame(width: 22)
+                                    .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(group.title)
                                         .font(.body.weight(.medium))
                                         .lineLimit(1)
-                                    Text("\(group.memberAgentIDs.count) 位专家 · \(groupModeLabel(group.groupMode))")
-                                        .font(.caption2)
+                                    Text("\(group.memberAgentIDs.count) 位专家 · \(AppLabels.groupModeLabel(group.groupMode))")
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
+                                Spacer(minLength: 4)
+                                sidebarActivityIndicator(for: itemSel)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .tag(SidebarSelection.group(group.id))
+                            .tag(itemSel)
                             .contextMenu {
                                 Button("编辑群聊") { vm.openEditGroup(group) }
                                 Divider()
                                 Button("删除群聊", role: .destructive) {
-                                    Task { await vm.deleteGroup(group) }
+                                    ui.pendingDelete = .group(group)
                                 }
                             }
                         }
@@ -191,6 +340,7 @@ struct MainContentView: View {
                 if !vm.branchedConversations.isEmpty {
                     Section("分支对话") {
                         ForEach(vm.branchedConversations) { branch in
+                            let itemSel = SidebarSelection.branch(branch.id)
                             HStack(spacing: 10) {
                                 Image(systemName: "arrow.triangle.branch")
                                     .foregroundStyle(.tint)
@@ -199,13 +349,15 @@ struct MainContentView: View {
                                 Text(branch.title)
                                     .font(.body)
                                     .lineLimit(1)
+                                Spacer(minLength: 4)
+                                sidebarActivityIndicator(for: itemSel)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .tag(SidebarSelection.branch(branch.id))
+                            .tag(itemSel)
                             .contextMenu {
                                 Button("删除分支对话", role: .destructive) {
-                                    Task { await vm.deleteBranchedConversation(branch) }
+                                    ui.pendingDelete = .branch(branch)
                                 }
                             }
                         }
@@ -222,7 +374,7 @@ struct MainContentView: View {
 
                 Section("专家 Agent（单聊）") {
                     if vm.specialistAgents.isEmpty {
-                        Text("点击 + 创建专家或导入测试 Agent 套件")
+                        Text("点击 + 创建专家或导入测试套件")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -240,23 +392,23 @@ struct MainContentView: View {
                         Button {
                             vm.openCreateAgent()
                         } label: {
-                            Label("新建自定义 Agent", systemImage: "plus.circle")
+                            Label("新建自定义 Agent (⌘N)", systemImage: "plus.circle")
                         }
                         Button {
                             vm.openQASuiteManager()
                         } label: {
-                            Label("测试总控与治理中心（隔离/证据/熔断）…", systemImage: "shield.lefthalf.filled")
+                            Label("导入测试专家套件…", systemImage: "shield.lefthalf.filled")
                         }
                         Button {
                             Task { await vm.createMacOperatorPreset() }
                         } label: {
-                            Label("一键创建 Mac 操作助手（Harness）", systemImage: "laptopcomputer")
+                            Label("一键创建 Mac 操作助手", systemImage: "laptopcomputer")
                         }
                     } label: {
                         Label("新建 Agent", systemImage: "plus")
                     }
                     .accessibilityLabel("新建 Agent 或导入测试套件")
-                    .help("新建 Agent、管理测试 Agent 套件或创建 Mac 操作助手")
+                    .help("新建 Agent、导入测试套件或创建 Mac 操作助手")
 
                     Button {
                         vm.openCreateGroup()
@@ -264,11 +416,13 @@ struct MainContentView: View {
                         Label("新建群聊", systemImage: "person.3.sequence.fill")
                     }
                     .accessibilityLabel("新建群聊")
-                    .help("创建多 Agent 群聊")
+                    .help("创建多 Agent 群聊 (⌘⇧N)")
                     .disabled(vm.agents.isEmpty)
                 }
             }
 
+            Divider()
+            sidebarDailyTokenFooter
             Divider()
             HStack(spacing: 6) {
                 Circle()
@@ -276,10 +430,17 @@ struct MainContentView: View {
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
                 Text(statusSummary)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
+                if case .failed = sidecar.state {
+                    Button("重试") {
+                        sidecar.start()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                }
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("后端连接状态：\(statusSummary)")
@@ -289,83 +450,168 @@ struct MainContentView: View {
     }
 
     @ViewBuilder
-    private var detailView: some View {
-        if let conv = vm.currentConversation {
-            ChatView(vm: vm, conversation: conv)
-        } else {
-            VStack(spacing: 16) {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.system(size: 48))
-                    .foregroundStyle(.tint)
-                Text("欢迎使用 A2A Agents 智囊团")
-                    .font(.title2.bold())
-                Text("在左侧创建专家 Agent 或组建多 Agent 群聊，即可开始标准 A2A 协议流式协作。")
-                    .foregroundStyle(.secondary)
-                VStack(spacing: 10) {
-                    HStack(spacing: 10) {
-                        Button {
-                            vm.openQASuiteManager()
-                        } label: {
-                            Label("测试总控与专家套件", systemImage: "point.3.connected.trianglepath.dotted")
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button {
-                            Task { await vm.createMacOperatorPreset() }
-                        } label: {
-                            Label("Mac 操作助手", systemImage: "laptopcomputer")
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            vm.openCreateAgent()
-                        } label: {
-                            Label("新建 Agent", systemImage: "plus.circle.fill")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    HStack(spacing: 10) {
-                        if !vm.agents.isEmpty {
-                            Button {
-                                vm.openCreateGroup()
-                            } label: {
-                                Label("创建群聊", systemImage: "person.3.fill")
-                            }
-                        }
-
-                        Button {
-                            vm.openQASuiteManager()
-                        } label: {
-                            Label("治理中心", systemImage: "shield.lefthalf.filled")
-                        }
-                        .help("QA 专家套件、环境隔离、证据链门禁、Scope 白名单与 5xx 熔断")
-
-                        Button {
-                            vm.openHarnessInspector()
-                        } label: {
-                            Label("本机权限检测", systemImage: "checkmark.shield")
-                        }
-
-                        Button {
-                            vm.showSettings = true
-                        } label: {
-                            Label("配置模型", systemImage: "gearshape")
-                        }
-                    }
-                }
-                .padding(.horizontal, 20)
+    private func sidebarActivityIndicator(for item: SidebarSelection) -> some View {
+        switch vm.sidebarActivity(for: item) {
+        case .awaitingApproval:
+            HStack(spacing: 3) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 9))
+                Text("待批")
+                    .font(.caption2.bold())
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.orange.opacity(0.16), in: Capsule())
+            .foregroundStyle(.orange)
+            .accessibilityLabel("有待批准的工具操作")
+
+        case .streaming:
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityLabel("后台生成中")
+
+        case .idle:
+            if vm.hasUnsavedDraft(for: item) {
+                Text("草稿")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(AppTheme.subtleFill, in: Capsule())
+            }
         }
     }
 
     @ViewBuilder
+    private var detailView: some View {
+        if let conv = vm.currentConversation {
+            ChatView(vm: vm, conversation: conv)
+        } else if vm.isLoadingConversation {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在加载会话…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            welcomeEmptyView
+        }
+    }
+
+    private var welcomeEmptyView: some View {
+        VStack(spacing: 22) {
+            if vm.needsAPIKeySetup {
+                HStack(spacing: 12) {
+                    Image(systemName: "key.fill")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("尚未配置默认模型 API Key")
+                            .font(.callout.weight(.semibold))
+                        Text("当前默认供应商为 \(LLMProviderPreset.find(vm.llmProvider)?.displayName ?? vm.llmProvider)，发送消息前请先填写 API Key，或切换为离线 Mock 体验。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button("先用 Mock 体验") {
+                        Task { await vm.switchToMockProvider() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("配置 API Key") {
+                        vm.openSettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(14)
+                .frame(maxWidth: 640)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppTheme.Radius.lg)
+                        .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+                )
+            }
+
+            VStack(spacing: 12) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+
+                Text("A2A Agents 智囊团")
+                    .font(.title2.bold())
+
+                Text("在左侧选择专家或群聊，或通过下方快捷入口快速搭建多 Agent 协作环境。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+            }
+
+            // Strictly <= 3 visible decisions (no duplicated toolbar buttons)
+            HStack(spacing: 12) {
+                Button {
+                    vm.openQASuiteManager()
+                } label: {
+                    Label("测试总控与专家套件", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button {
+                    vm.openCreateAgent()
+                } label: {
+                    Label("新建自定义 Agent", systemImage: "plus.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+
+                if !vm.agents.isEmpty {
+                    Button {
+                        vm.openCreateGroup()
+                    } label: {
+                        Label("组建多 Agent 群聊", systemImage: "person.3.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                } else {
+                    Button {
+                        Task { await vm.createMacOperatorPreset() }
+                    } label: {
+                        Label("创建 Mac 操作助手", systemImage: "laptopcomputer")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(vm.isCreatingMacOperator)
+                }
+            }
+
+            Text("快捷键：⌘K 全局搜索 · ⌘N 新建 Agent · ⌘, 模型设置")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
     private func sidebarAgentRow(_ agent: AgentModel) -> some View {
+        let tint = AppTheme.agentTint(for: agent.id, isOrchestrator: agent.isOrchestrator)
+        let itemSel = SidebarSelection.agent(agent.id)
+
         HStack(spacing: 10) {
             Image(systemName: agent.avatar.isEmpty ? "brain.head.profile" : agent.avatar)
-                .foregroundStyle(agent.isOrchestrator ? .purple : .accentColor)
+                .foregroundStyle(tint)
                 .frame(width: 22)
+                .accessibilityHidden(true)
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(agent.name)
@@ -376,54 +622,91 @@ struct MainContentView: View {
                             .font(.caption2.bold())
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.16))
-                            .foregroundStyle(.purple)
-                            .clipShape(Capsule())
+                            .background(tint.opacity(0.16), in: Capsule())
+                            .foregroundStyle(tint)
                     } else if agent.isHarnessEnabled {
                         Image(systemName: agent.hasA2AToolsEnabled ? "antenna.radiowaves.left.and.right" : "laptopcomputer")
                             .font(.caption2)
                             .foregroundStyle(.green)
-                            .help(agent.hasA2AToolsEnabled ? "已启用 A2A + Harness 能力" : "已启用本机操作 Harness")
+                            .help(agent.hasA2AToolsEnabled ? "已启用 A2A + 本机工具能力" : "已启用本机操作工具")
                     }
                 }
                 if !agent.skills.isEmpty {
-                    Text(agent.skills.map(\.id).joined(separator: " · "))
-                        .font(.system(.caption2, design: .monospaced))
+                    Text(agent.skills.map { $0.name.isEmpty ? $0.id : $0.name }.joined(separator: " · "))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else if let badge = agent.modelBadgeText {
                     Text(badge)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else if !agent.description.isEmpty {
                     Text(agent.description)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
+
+            Spacer(minLength: 4)
+            sidebarActivityIndicator(for: itemSel)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .tag(SidebarSelection.agent(agent.id))
+        .tag(itemSel)
         .contextMenu {
             Button("编辑 Agent") { vm.openEditAgent(agent) }
             Button("查看 Agent Card") { vm.inspectingCardAgent = agent }
             Divider()
             Button("删除", role: .destructive) {
-                Task { await vm.deleteAgent(agent) }
+                ui.pendingDelete = .agent(agent)
             }
         }
     }
 
-    private func groupModeLabel(_ mode: String) -> String {
-        switch mode {
-        case "mention": return "@点名"
-        case "moderator": return "主持人"
-        case "round_robin": return "轮流辩论"
-        default: return "广播"
+    private var sidebarDailyTokenFooter: some View {
+        let today = vm.effectiveTodayTokenUsage
+        return Button {
+            vm.openTokenUsageDashboard()
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Image(systemName: "chart.bar.xaxis")
+                        .font(.caption2)
+                        .foregroundStyle(.tint)
+                    Text("今日 Token")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                    if today.isLive {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                    }
+                    Spacer()
+                    Text(TokenNumberFormatter.exact(today.totalTokens))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+                HStack(spacing: 8) {
+                    Text("入 \(TokenNumberFormatter.compact(today.inputTokens))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.blue)
+                    Text("出 \(TokenNumberFormatter.compact(today.outputTokens))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.purple)
+                    Spacer()
+                    Text("查看详情")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help("今日累计消耗：总 \(TokenNumberFormatter.exact(today.totalTokens))（输入 \(TokenNumberFormatter.exact(today.inputTokens)) / 输出 \(TokenNumberFormatter.exact(today.outputTokens))）\n点击打开完整 Token 用量统计面板")
     }
 
     private var statusDotColor: Color {
@@ -438,11 +721,11 @@ struct MainContentView: View {
     private var statusSummary: String {
         switch sidecar.state {
         case .running(let port, _):
-            return wsClient.isConnected ? "Go 后端 :\(port) · WS 已连" : "Go 后端 :\(port)"
+            return wsClient.isConnected ? "后端 :\(port) · 实时已连接" : "后端 :\(port) · 重连中"
         case .starting:
-            return "正在启动 Go 后端…"
+            return "正在启动本地服务…"
         case .stopped:
-            return "后端未启动"
+            return "本地服务未启动"
         case .failed(let msg):
             return msg
         }

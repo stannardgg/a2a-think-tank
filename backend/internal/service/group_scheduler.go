@@ -14,8 +14,11 @@ import (
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/repository"
 	"github.com/a2aproject/a2a-go/a2a"
-	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
+
+// moderatorRouteTimeout bounds synchronous LLM routing inside the message-send request path.
+const moderatorRouteTimeout = 4 * time.Second
 
 // GroupPolicy controls safety bounds for multi-round group conversations.
 type GroupPolicy struct {
@@ -68,7 +71,7 @@ func normalizeConversationWorkingDir(raw string) (string, error) {
 	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
-			return "", fmt.Errorf("无法解析用户主目录: %w", err)
+			return "", domain.NewInternalError(fmt.Errorf("无法解析用户主目录: %w", err))
 		}
 		if trimmed == "~" {
 			trimmed = home
@@ -80,19 +83,19 @@ func normalizeConversationWorkingDir(raw string) (string, error) {
 	if !filepath.IsAbs(cleaned) {
 		abs, err := filepath.Abs(cleaned)
 		if err != nil {
-			return "", fmt.Errorf("无效的工作目录路径: %w", err)
+			return "", domain.NewValidationError("无效的工作目录路径: %v", err)
 		}
 		cleaned = abs
 	}
 	info, err := os.Stat(cleaned)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", fmt.Errorf("本地操作空间目录不存在: %s", cleaned)
+			return "", domain.NewValidationError("本地操作空间目录不存在: %s", cleaned)
 		}
-		return "", fmt.Errorf("无法访问目录 %s: %w", cleaned, err)
+		return "", domain.NewValidationError("无法访问目录 %s: %v", cleaned, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("所选路径不是文件夹: %s", cleaned)
+		return "", domain.NewValidationError("所选路径不是文件夹: %s", cleaned)
 	}
 	return cleaned, nil
 }
@@ -101,10 +104,10 @@ func normalizeConversationWorkingDir(raw string) (string, error) {
 func (s *ChatService) CreateGroupConversation(ctx context.Context, in CreateGroupInput) (*domain.Conversation, error) {
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
-		return nil, fmt.Errorf("group title is required")
+		return nil, domain.NewValidationError("group title is required")
 	}
 	if len(in.MemberIDs) == 0 {
-		return nil, fmt.Errorf("at least one agent member is required")
+		return nil, domain.NewValidationError("at least one agent member is required")
 	}
 
 	mode := in.GroupMode
@@ -113,9 +116,13 @@ func (s *ChatService) CreateGroupConversation(ctx context.Context, in CreateGrou
 	}
 
 	uniqueIDs := dedupeStrings(in.MemberIDs)
+	agentsByID, err := s.agentSvc.GetByIDs(ctx, uniqueIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, aid := range uniqueIDs {
-		if _, err := s.agentSvc.GetByID(ctx, aid); err != nil {
-			return nil, fmt.Errorf("invalid member agent %s: %w", aid, err)
+		if _, ok := agentsByID[aid]; !ok {
+			return nil, domain.NewValidationError("invalid member agent %s", aid)
 		}
 	}
 
@@ -134,7 +141,7 @@ func (s *ChatService) CreateGroupConversation(ctx context.Context, in CreateGrou
 	}
 
 	conv := &domain.Conversation{
-		ID:               "conv_" + uuid.NewString()[:8],
+		ID:               domain.NewID("conv_"),
 		Type:             domain.ConversationTypeGroup,
 		Title:            title,
 		WorkingDir:       workDir,
@@ -142,25 +149,35 @@ func (s *ChatService) CreateGroupConversation(ctx context.Context, in CreateGrou
 		ModeratorAgentID: in.ModeratorAgentID,
 		GroupPolicy:      string(policyBytes),
 	}
-	if err := s.convRepo.Create(ctx, conv); err != nil {
-		return nil, err
-	}
 
 	members := make([]domain.ConversationMember, 0, len(uniqueIDs))
 	now := time.Now()
 	for idx, aid := range uniqueIDs {
-		m := domain.ConversationMember{
-			ID:             "mem_" + uuid.NewString()[:8],
+		members = append(members, domain.ConversationMember{
+			ID:             domain.NewID("mem_"),
 			ConversationID: conv.ID,
 			AgentID:        aid,
 			A2AContextID:   a2a.NewContextID(),
 			SortOrder:      idx,
 			JoinedAt:       now,
+		})
+	}
+
+	// Conversation + member roster are persisted atomically so a failed insert never leaves a
+	// group conversation without its members.
+	if err := s.convRepo.Transaction(ctx, func(tx *gorm.DB) error {
+		txConv := s.convRepo.WithTx(tx)
+		if err := txConv.Create(ctx, conv); err != nil {
+			return err
 		}
-		if err := s.convRepo.AddMember(ctx, &m); err != nil {
-			return nil, err
+		for i := range members {
+			if err := txConv.AddMember(ctx, &members[i]); err != nil {
+				return err
+			}
 		}
-		members = append(members, m)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	conv.Members = members
 	return conv, nil
@@ -205,10 +222,6 @@ func (s *ChatService) UpdateConversation(ctx context.Context, id string, in Upda
 		b, _ := json.Marshal(p)
 		conv.GroupPolicy = string(b)
 	}
-	if err := s.convRepo.Update(ctx, conv); err != nil {
-		return nil, err
-	}
-
 	if in.MemberIDs != nil {
 		desired := dedupeStrings(in.MemberIDs)
 		existingMap := make(map[string]domain.ConversationMember, len(conv.Members))
@@ -216,36 +229,68 @@ func (s *ChatService) UpdateConversation(ctx context.Context, id string, in Upda
 			existingMap[m.AgentID] = m
 		}
 		desiredSet := make(map[string]bool, len(desired))
+		var added []string
 		for _, aid := range desired {
 			desiredSet[aid] = true
-		}
-
-		for aid := range existingMap {
-			if !desiredSet[aid] {
-				_ = s.convRepo.RemoveMember(ctx, conv.ID, aid)
+			if _, ok := existingMap[aid]; !ok {
+				added = append(added, aid)
 			}
 		}
+		// Validate newly added agents up front (single batch query) before opening the transaction.
+		if len(added) > 0 {
+			agentsByID, err := s.agentSvc.GetByIDs(ctx, added)
+			if err != nil {
+				return nil, err
+			}
+			for _, aid := range added {
+				if _, ok := agentsByID[aid]; !ok {
+					return nil, domain.NewValidationError("invalid member agent %s", aid)
+				}
+			}
+		}
+
 		now := time.Now()
-		for idx, aid := range desired {
-			if _, ok := existingMap[aid]; !ok {
-				if _, err := s.agentSvc.GetByID(ctx, aid); err != nil {
-					return nil, fmt.Errorf("invalid member agent %s: %w", aid, err)
+		if err := s.convRepo.Transaction(ctx, func(tx *gorm.DB) error {
+			txConv := s.convRepo.WithTx(tx)
+			if err := txConv.Update(ctx, conv); err != nil {
+				return err
+			}
+			for aid := range existingMap {
+				if !desiredSet[aid] {
+					if err := txConv.RemoveMember(ctx, conv.ID, aid); err != nil {
+						return err
+					}
+				}
+			}
+			for idx, aid := range desired {
+				if _, ok := existingMap[aid]; ok {
+					continue
 				}
 				m := &domain.ConversationMember{
-					ID:             "mem_" + uuid.NewString()[:8],
+					ID:             domain.NewID("mem_"),
 					ConversationID: conv.ID,
 					AgentID:        aid,
 					A2AContextID:   a2a.NewContextID(),
 					SortOrder:      idx,
 					JoinedAt:       now,
 				}
-				if err := s.convRepo.AddMember(ctx, m); err != nil {
-					return nil, err
+				if err := txConv.AddMember(ctx, m); err != nil {
+					return err
 				}
 			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
+		if s.cache != nil {
+			s.cache.InvalidateConversation(conv.ID)
+		}
+		return s.convRepo.GetByID(ctx, id)
 	}
 
+	if err := s.convRepo.Update(ctx, conv); err != nil {
+		return nil, err
+	}
 	return s.convRepo.GetByID(ctx, id)
 }
 
@@ -261,19 +306,24 @@ func (s *ChatService) resolveGroupTargets(
 	text string,
 	mentionAgentIDs []string,
 ) ([]memberTarget, error) {
+	memberAgentIDs := make([]string, 0, len(conv.Members))
+	for _, m := range conv.Members {
+		memberAgentIDs = append(memberAgentIDs, m.AgentID)
+	}
+	agentsByID, err := s.agentSvc.GetByIDs(ctx, memberAgentIDs)
+	if err != nil {
+		return nil, err
+	}
 	allTargets := make([]memberTarget, 0, len(conv.Members))
 	for _, m := range conv.Members {
-		agent, err := s.agentSvc.GetByID(ctx, m.AgentID)
-		if err != nil {
-			continue
-		}
-		if agent.Status == domain.AgentStatusDisabled {
+		agent := agentsByID[m.AgentID]
+		if agent == nil || agent.Status == domain.AgentStatusDisabled {
 			continue
 		}
 		allTargets = append(allTargets, memberTarget{member: m, agent: agent})
 	}
 	if len(allTargets) == 0 {
-		return nil, fmt.Errorf("群聊中没有可用的活跃 Agent 成员")
+		return nil, domain.NewValidationError("群聊中没有可用的活跃 Agent 成员")
 	}
 
 	switch conv.GroupMode {
@@ -289,7 +339,7 @@ func (s *ChatService) resolveGroupTargets(
 			}
 		}
 		if len(matched) == 0 {
-			return nil, fmt.Errorf("当前群聊为「@点名模式」，请在消息中使用 @成员名 指定需要回复的 Agent")
+			return nil, domain.NewValidationError("当前群聊为「@点名模式」，请在消息中使用 @成员名 指定需要回复的 Agent")
 		}
 		return matched, nil
 
@@ -351,7 +401,21 @@ func (s *ChatService) selectModeratorTargets(ctx context.Context, conv *domain.C
 		sys := fmt.Sprintf(`你是智囊团总控主持人。根据用户问题和专家名单（含各自声明的 A2A Skills），挑选最相关的 1 到 %d 位专家回答。
 只输出 JSON 字符串数组（专家 id 列表），例如 ["agent_xxx"]，不要输出任何其他文字。`, maxPick)
 		prompt := fmt.Sprintf("专家名单：\n%s\n用户问题：%s", roster.String(), userText)
-		if raw, err := s.memorySvc.llm.CompleteOnce(ctx, sys, prompt); err == nil && raw != "" {
+		routeConvID := ""
+		if conv != nil {
+			routeConvID = conv.ID
+		}
+		// Routing runs inline in the message-send request; bound it with a short timeout so a
+		// slow upstream LLM degrades to the deterministic relevance fallback instead of hanging HTTP.
+		baseRouteCtx := domain.WithTokenUsageAttribution(ctx, domain.TokenUsageAttribution{
+			ConversationID: routeConvID,
+			AgentID:        moderatorID,
+			Source:         "moderator_route",
+		})
+		routeCtx, cancelRoute := context.WithTimeout(baseRouteCtx, moderatorRouteTimeout)
+		raw, routeErr := s.memorySvc.llm.CompleteOnce(routeCtx, sys, prompt)
+		cancelRoute()
+		if routeErr == nil && raw != "" {
 			if chosen := parseIDArray(raw, candidates); len(chosen) > 0 {
 				if len(chosen) > maxPick {
 					chosen = chosen[:maxPick]
@@ -446,10 +510,18 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 	if windowSize <= 0 {
 		windowSize = 24
 	}
-	msgs, err := s.msgRepo.ListByConversation(ctx, conversationID, 200, 0)
-	if err != nil || len(msgs) == 0 {
+	fetchLimit := windowSize + 12
+	if fetchLimit > domain.MaxPageLimit {
+		fetchLimit = domain.MaxPageLimit
+	}
+	page, err := s.ListMessagesPage(ctx, conversationID, MessagePageQuery{
+		Limit:  fetchLimit,
+		Latest: true,
+	})
+	if err != nil || page == nil || len(page.Items) == 0 {
 		return ""
 	}
+	msgs := page.Items
 
 	filtered := make([]domain.Message, 0, len(msgs))
 	for _, m := range msgs {
@@ -465,7 +537,20 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 		filtered = filtered[len(filtered)-windowSize:]
 	}
 
+	senderIDs := make([]string, 0, len(filtered))
+	for _, m := range filtered {
+		if m.SenderType == domain.SenderTypeAgent && m.SenderAgentID != nil {
+			senderIDs = append(senderIDs, *m.SenderAgentID)
+		}
+	}
 	agentNameCache := map[string]string{}
+	if len(senderIDs) > 0 {
+		if agentsByID, err := s.agentSvc.GetByIDs(ctx, senderIDs); err == nil {
+			for id, a := range agentsByID {
+				agentNameCache[id] = a.Name
+			}
+		}
+	}
 	var b strings.Builder
 	b.WriteString("[群聊共享历史上下文]\n以下是本群最近的讨论记录，请结合其他专家的观点发表你的看法：\n")
 	for _, m := range filtered {
@@ -474,9 +559,6 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 			aid := *m.SenderAgentID
 			if name, ok := agentNameCache[aid]; ok {
 				speaker = name
-			} else if a, err := s.agentSvc.GetByID(ctx, aid); err == nil {
-				speaker = a.Name
-				agentNameCache[aid] = a.Name
 			} else {
 				speaker = aid
 			}
@@ -491,16 +573,35 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 
 // dispatchGroupConcurrent fans out the user turn to all selected group agents concurrently.
 func (s *ChatService) dispatchGroupConcurrent(
+	dispatchCtx context.Context,
 	conv *domain.Conversation,
 	userMsgID string,
 	userText string,
 	attachments []domain.Attachment,
-	transportParts []domain.Part,
 	sharedHistory string,
 	targets []memberTarget,
 	refs []AgentRunRef,
 	runs []*domain.TaskRun,
 ) {
+	if dispatchCtx == nil {
+		dispatchCtx = context.Background()
+	}
+	// Materialize inline attachment payloads once in the background dispatch stage.
+	transportParts, buildErr := s.buildTransportParts(dispatchCtx, userText, attachments)
+	if buildErr != nil {
+		for i := range targets {
+			s.finishWithError(conv.ID, targets[i].agent.ID, refs[i].Message, runs[i], buildErr)
+		}
+		s.publish(conv.ID, domain.StreamEnvelope{
+			Event:          "round.done",
+			ConversationID: conv.ID,
+			Data: map[string]any{
+				"responded_count": 0,
+				"canceled":        false,
+			},
+		})
+		return
+	}
 	var wg sync.WaitGroup
 	for i, target := range targets {
 		wg.Add(1)
@@ -508,6 +609,11 @@ func (s *ChatService) dispatchGroupConcurrent(
 			defer wg.Done()
 			ref := refs[idx]
 			run := runs[idx]
+
+			if dispatchCtx.Err() != nil {
+				s.cancelPendingPlaceholder(conv.ID, t.agent.ID, ref.Message, run)
+				return
+			}
 
 			if len(attachments) > 0 && s.fileSvc != nil {
 				if err := s.fileSvc.ValidateAgentInputModes(t.agent, attachments); err != nil {
@@ -518,6 +624,7 @@ func (s *ChatService) dispatchGroupConcurrent(
 
 			metadata := s.composeAgentMetadata(t.agent.ID, conv.ID, conv.WorkingDir, userText, sharedHistory)
 			s.runAgentStream(
+				dispatchCtx,
 				conv.ID,
 				t.agent,
 				t.member.A2AContextID,
@@ -537,8 +644,8 @@ func (s *ChatService) dispatchGroupConcurrent(
 
 	// In moderator mode with an explicit designated moderator (e.g. 测试总控 Agent),
 	// run a final synthesis turn after all routed specialists finish so the orchestrator
-	// consolidates findings and renders a quality gate decision.
-	if conv.GroupMode == domain.GroupModeModerator && conv.ModeratorAgentID != nil && strings.TrimSpace(*conv.ModeratorAgentID) != "" {
+	// consolidates findings and renders a quality gate decision — unless the user canceled.
+	if dispatchCtx.Err() == nil && conv.GroupMode == domain.GroupModeModerator && conv.ModeratorAgentID != nil && strings.TrimSpace(*conv.ModeratorAgentID) != "" {
 		modID := strings.TrimSpace(*conv.ModeratorAgentID)
 		alreadySpoke := false
 		for _, t := range targets {
@@ -556,33 +663,36 @@ func (s *ChatService) dispatchGroupConcurrent(
 						break
 					}
 				}
-				if modMsg, modRun, err := s.createAgentPlaceholder(context.Background(), conv.ID, modAgent, modContextID, time.Millisecond); err == nil {
-					policy := parseGroupPolicy(conv.GroupPolicy)
-					freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
-					synthesisNote := "[群聊总控汇总阶段]\n以上受派专家已完成本轮分析，请你作为总控主持人直接基于上述群聊记录汇总核心结论、对发现项做严重度分级并给出最终决策与下一步建议（无需重复派发子任务）。"
-					if freshHistory != "" {
-						freshHistory = freshHistory + "\n\n" + synthesisNote
-					} else {
-						freshHistory = synthesisNote
-					}
-					meta := s.composeAgentMetadata(modAgent.ID, conv.ID, conv.WorkingDir, userText, freshHistory)
-					if meta == nil {
-						meta = map[string]any{}
-					}
-					meta["disable_harness"] = true
+				if dispatchCtx.Err() == nil {
+					if modMsg, modRun, err := s.createAgentPlaceholder(context.Background(), conv.ID, modAgent, modContextID, time.Millisecond); err == nil {
+						policy := parseGroupPolicy(conv.GroupPolicy)
+						freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
+						synthesisNote := "[群聊总控汇总阶段]\n以上受派专家已完成本轮分析，请你作为总控主持人直接基于上述群聊记录汇总核心结论、对发现项做严重度分级并给出最终决策与下一步建议（无需重复派发子任务）。"
+						if freshHistory != "" {
+							freshHistory = freshHistory + "\n\n" + synthesisNote
+						} else {
+							freshHistory = synthesisNote
+						}
+						meta := s.composeAgentMetadata(modAgent.ID, conv.ID, conv.WorkingDir, userText, freshHistory)
+						if meta == nil {
+							meta = map[string]any{}
+						}
+						meta["disable_harness"] = true
 
-					s.runAgentStream(
-						conv.ID,
-						modAgent,
-						modContextID,
-						userMsgID,
-						userText,
-						modMsg,
-						modRun,
-						[]domain.Part{{Kind: "text", Text: userText}},
-						meta,
-					)
-					respondedCount++
+						s.runAgentStream(
+							dispatchCtx,
+							conv.ID,
+							modAgent,
+							modContextID,
+							userMsgID,
+							userText,
+							modMsg,
+							modRun,
+							[]domain.Part{{Kind: "text", Text: userText}},
+							meta,
+						)
+						respondedCount++
+					}
 				}
 			}
 		}
@@ -593,6 +703,7 @@ func (s *ChatService) dispatchGroupConcurrent(
 		ConversationID: conv.ID,
 		Data: map[string]any{
 			"responded_count": respondedCount,
+			"canceled":        dispatchCtx.Err() != nil,
 		},
 	})
 }
@@ -600,20 +711,56 @@ func (s *ChatService) dispatchGroupConcurrent(
 // dispatchGroupRoundRobin runs experts sequentially across up to max_rounds (clamped <= 5),
 // refreshing shared history after every expert so subsequent speakers react to earlier ones.
 func (s *ChatService) dispatchGroupRoundRobin(
+	dispatchCtx context.Context,
 	conv *domain.Conversation,
 	userMsgID string,
 	userText string,
 	attachments []domain.Attachment,
-	transportParts []domain.Part,
 	targets []memberTarget,
 	refs []AgentRunRef,
 	runs []*domain.TaskRun,
 ) {
+	if dispatchCtx == nil {
+		dispatchCtx = context.Background()
+	}
 	policy := parseGroupPolicy(conv.GroupPolicy)
 	responded := 0
+	transportParts, buildErr := s.buildTransportParts(dispatchCtx, userText, attachments)
+	if buildErr != nil {
+		for i := range targets {
+			s.cancelPendingPlaceholder(conv.ID, targets[i].agent.ID, refs[i].Message, runs[i])
+		}
+		s.publish(conv.ID, domain.StreamEnvelope{
+			Event:          "round.done",
+			ConversationID: conv.ID,
+			Data: map[string]any{
+				"responded_count": 0,
+				"canceled":        false,
+			},
+		})
+		return
+	}
 
+roundLoop:
 	for round := 0; round < policy.MaxRounds; round++ {
+		if dispatchCtx.Err() != nil {
+			if round == 0 {
+				for rem := 0; rem < len(targets); rem++ {
+					s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, refs[rem].Message, runs[rem])
+				}
+			}
+			break roundLoop
+		}
 		for idx, t := range targets {
+			if dispatchCtx.Err() != nil {
+				if round == 0 {
+					for rem := idx; rem < len(targets); rem++ {
+						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, refs[rem].Message, runs[rem])
+					}
+				}
+				break roundLoop
+			}
+
 			var agentMsg *domain.Message
 			var run *domain.TaskRun
 			if round == 0 {
@@ -639,6 +786,7 @@ func (s *ChatService) dispatchGroupRoundRobin(
 			metadata := s.composeAgentMetadata(t.agent.ID, conv.ID, conv.WorkingDir, userText, freshHistory)
 
 			s.runAgentStream(
+				dispatchCtx,
 				conv.ID,
 				t.agent,
 				t.member.A2AContextID,
@@ -650,6 +798,15 @@ func (s *ChatService) dispatchGroupRoundRobin(
 				metadata,
 			)
 			responded++
+
+			if dispatchCtx.Err() != nil {
+				if round == 0 {
+					for rem := idx + 1; rem < len(targets); rem++ {
+						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, refs[rem].Message, runs[rem])
+					}
+				}
+				break roundLoop
+			}
 		}
 	}
 
@@ -659,6 +816,7 @@ func (s *ChatService) dispatchGroupRoundRobin(
 		Data: map[string]any{
 			"responded_count": responded,
 			"rounds":          policy.MaxRounds,
+			"canceled":        dispatchCtx.Err() != nil,
 		},
 	})
 }
@@ -700,29 +858,36 @@ func dedupeStrings(in []string) []string {
 	return out
 }
 
-func (s *ChatService) createAgentPlaceholder(ctx context.Context, conversationID string, agent *domain.Agent, contextID string, offset time.Duration) (*domain.Message, *domain.TaskRun, error) {
+// buildAgentPlaceholder constructs an in-memory agent placeholder message and its task run
+// (without persisting them) so callers can persist both inside a transaction.
+func buildAgentPlaceholder(conversationID string, agent *domain.Agent, contextID string, offset time.Duration) (*domain.Message, *domain.TaskRun) {
 	emptyPartsJSON, _ := json.Marshal([]domain.Part{{Kind: "text", Text: ""}})
 	agentIDCopy := agent.ID
+	now := time.Now()
 	agentMsg := &domain.Message{
-		ID:             "msg_" + uuid.NewString()[:8],
+		ID:             domain.NewID("msg_"),
 		ConversationID: conversationID,
 		SenderType:     domain.SenderTypeAgent,
 		SenderAgentID:  &agentIDCopy,
 		PartsJSON:      string(emptyPartsJSON),
 		Status:         domain.MessageStatusStreaming,
-		CreatedAt:      time.Now().Add(offset),
+		CreatedAt:      now.Add(offset),
 	}
-	if err := s.msgRepo.Create(ctx, agentMsg); err != nil {
-		return nil, nil, err
-	}
-
 	run := &domain.TaskRun{
-		ID:           "run_" + uuid.NewString()[:8],
+		ID:           domain.NewID("run_"),
 		MessageID:    agentMsg.ID,
 		AgentID:      agent.ID,
 		A2AContextID: contextID,
 		Status:       "submitted",
-		StartedAt:    time.Now(),
+		StartedAt:    now,
+	}
+	return agentMsg, run
+}
+
+func (s *ChatService) createAgentPlaceholder(ctx context.Context, conversationID string, agent *domain.Agent, contextID string, offset time.Duration) (*domain.Message, *domain.TaskRun, error) {
+	agentMsg, run := buildAgentPlaceholder(conversationID, agent, contextID, offset)
+	if err := s.msgRepo.Create(ctx, agentMsg); err != nil {
+		return nil, nil, err
 	}
 	if err := s.runRepo.Create(ctx, run); err != nil {
 		return nil, nil, err

@@ -199,19 +199,74 @@ func EvaluateSafetyWithContext(spec *ToolSpec, argsJSON string, policy domain.Ha
 	}
 }
 
+// resolvePathReal resolves symlinks on p. For non-existent paths it resolves the longest
+// existing ancestor and re-appends the remaining components, so symlinked parents cannot hide targets.
+func resolvePathReal(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(append([]string{resolved}, tail...)...)
+		}
+	}
+}
+
 func isSensitivePath(p string) bool {
 	expanded := expandHomePath(p, "")
 	clean := strings.ToLower(filepath.ToSlash(filepath.Clean(expanded)))
+	resolved := strings.ToLower(filepath.ToSlash(resolvePathReal(expanded)))
 	for _, marker := range sensitivePathMarkers {
-		if strings.Contains(clean, marker) {
+		if strings.Contains(clean, marker) || strings.Contains(resolved, marker) {
 			return true
 		}
 	}
 	return false
 }
 
+// extractShellPathCandidates pulls path-like tokens (including those referencing qa_sandboxes) out of a shell command.
+func extractShellPathCandidates(cmd string) []string {
+	fields := strings.FieldsFunc(cmd, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '<', '>', '`':
+			return true
+		}
+		return false
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		tok := strings.Trim(f, `"'`)
+		if tok == "" {
+			continue
+		}
+		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "/") && !strings.HasPrefix(tok, "~") && !strings.HasPrefix(tok, ".") {
+			if idx := strings.IndexByte(tok, '='); idx >= 0 {
+				tok = strings.Trim(tok[idx+1:], `"'`)
+			}
+		}
+		if tok == "" {
+			continue
+		}
+		if strings.Contains(tok, "qa_sandboxes") ||
+			strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, "~") ||
+			strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") || strings.Contains(tok, "/../") {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
 func checkSandboxIsolationViolation(toolName string, args map[string]any, sandboxDir string) string {
-	cleanSandbox := filepath.Clean(expandHomePath(sandboxDir, ""))
+	cleanSandbox := resolvePathReal(expandHomePath(sandboxDir, ""))
 	slashSandbox := filepath.ToSlash(cleanSandbox)
 	idx := strings.Index(slashSandbox, "/qa_sandboxes/")
 	if idx < 0 {
@@ -223,7 +278,7 @@ func checkSandboxIsolationViolation(toolName string, args map[string]any, sandbo
 		if strings.TrimSpace(raw) == "" {
 			return ""
 		}
-		resolved := filepath.Clean(expandHomePath(raw, cleanSandbox))
+		resolved := resolvePathReal(filepath.Clean(expandHomePath(raw, cleanSandbox)))
 		if isPathWithin(resolved, sandboxesRoot) && !isPathWithin(resolved, cleanSandbox) {
 			return "环境隔离护栏拦截：禁止跨专家沙箱访问或写入其他测试沙箱目录（" + label + "=" + resolved + "，当前专属沙箱=" + cleanSandbox + "）"
 		}
@@ -231,13 +286,25 @@ func checkSandboxIsolationViolation(toolName string, args map[string]any, sandbo
 	}
 
 	switch toolName {
-	case "write_file", "edit_file":
+	case "read_file", "write_file", "edit_file", "list_directory", "search_files":
 		if p, _ := args["path"].(string); p != "" {
 			return checkPath(p, "path")
 		}
+		if p, _ := args["directory"].(string); p != "" {
+			return checkPath(p, "directory")
+		}
 	case "run_shell":
 		if wd, _ := args["working_dir"].(string); wd != "" {
-			return checkPath(wd, "working_dir")
+			if reason := checkPath(wd, "working_dir"); reason != "" {
+				return reason
+			}
+		}
+		if cmdStr, _ := args["command"].(string); cmdStr != "" {
+			for _, tok := range extractShellPathCandidates(cmdStr) {
+				if reason := checkPath(tok, "command"); reason != "" {
+					return reason
+				}
+			}
 		}
 	}
 	return ""

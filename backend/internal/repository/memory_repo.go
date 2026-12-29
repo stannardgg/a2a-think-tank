@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -13,9 +14,34 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	// recallFTSLimit caps the BM25-ranked FTS5 candidates considered during recall.
+	recallFTSLimit = 60
+	// recallTopImportanceLimit caps the importance/recency candidates always considered.
+	recallTopImportanceLimit = 60
+	// recallCandidateLimit is the hard bound on candidates re-ranked in memory.
+	recallCandidateLimit = 120
+	// memoryTouchInterval is how often batched last_accessed_at updates are flushed.
+	memoryTouchInterval = 2 * time.Second
+	// memoryTouchPendingLimit flushes early once this many distinct IDs are queued.
+	memoryTouchPendingLimit = 64
+)
+
 // MemoryRepo persists long-term memories with SQLite FTS5 + hybrid cosine retrieval.
 type MemoryRepo struct {
 	db *gorm.DB
+
+	ngramMu    sync.RWMutex
+	ngramCache map[string]ngramCacheEntry
+
+	touchOnce    sync.Once
+	touchMu      sync.Mutex
+	touchPending map[string]time.Time
+}
+
+type ngramCacheEntry struct {
+	contentHash string
+	vec         map[string]float64
 }
 
 func NewMemoryRepo(db *gorm.DB) *MemoryRepo {
@@ -23,14 +49,18 @@ func NewMemoryRepo(db *gorm.DB) *MemoryRepo {
 }
 
 func (r *MemoryRepo) Create(ctx context.Context, mem *domain.Memory) error {
-	if err := r.db.WithContext(ctx).Create(mem).Error; err != nil {
-		return err
-	}
-	_ = r.db.WithContext(ctx).Exec(
-		"INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)",
-		mem.ID, mem.Content,
-	).Error
-	return nil
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(mem).Error; err != nil {
+			return err
+		}
+		if FTSAvailable() {
+			_ = tx.Exec(
+				"INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)",
+				mem.ID, mem.Content,
+			).Error
+		}
+		return nil
+	})
 }
 
 func (r *MemoryRepo) GetByID(ctx context.Context, id string) (*domain.Memory, error) {
@@ -43,15 +73,19 @@ func (r *MemoryRepo) GetByID(ctx context.Context, id string) (*domain.Memory, er
 }
 
 func (r *MemoryRepo) Update(ctx context.Context, mem *domain.Memory) error {
-	if err := r.db.WithContext(ctx).Save(mem).Error; err != nil {
-		return err
-	}
-	_ = r.db.WithContext(ctx).Exec("DELETE FROM memories_fts WHERE memory_id = ?", mem.ID).Error
-	_ = r.db.WithContext(ctx).Exec(
-		"INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)",
-		mem.ID, mem.Content,
-	).Error
-	return nil
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(mem).Error; err != nil {
+			return err
+		}
+		if FTSAvailable() {
+			_ = tx.Exec("DELETE FROM memories_fts WHERE memory_id = ?", mem.ID).Error
+			_ = tx.Exec(
+				"INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)",
+				mem.ID, mem.Content,
+			).Error
+		}
+		return nil
+	})
 }
 
 func (r *MemoryRepo) Delete(ctx context.Context, id string) error {
@@ -62,7 +96,9 @@ func (r *MemoryRepo) Delete(ctx context.Context, id string) error {
 	if res.RowsAffected == 0 {
 		return ErrNotFound
 	}
-	_ = r.db.WithContext(ctx).Exec("DELETE FROM memories_fts WHERE memory_id = ?", id).Error
+	if FTSAvailable() {
+		_ = r.db.WithContext(ctx).Exec("DELETE FROM memories_fts WHERE memory_id = ?", id).Error
+	}
 	return nil
 }
 
@@ -91,40 +127,91 @@ func (r *MemoryRepo) List(ctx context.Context, scope *domain.MemoryScope, agentI
 	return items, err
 }
 
+// ListForDedupe loads visible memories for the given agent/conversation in bounded pages,
+// newest first, so extraction deduplication never scans the whole memories table.
+func (r *MemoryRepo) ListForDedupe(ctx context.Context, agentID, conversationID string, limit int) ([]domain.Memory, error) {
+	if limit <= 0 {
+		limit = 300
+	}
+	var items []domain.Memory
+	err := r.db.WithContext(ctx).
+		Where(
+			"scope = ? OR (scope = ? AND agent_id = ?) OR (scope = ? AND conversation_id = ?)",
+			domain.MemoryScopeGlobal,
+			domain.MemoryScopeAgent, agentID,
+			domain.MemoryScopeGroup, conversationID,
+		).
+		Order("updated_at DESC").
+		Limit(limit).
+		Find(&items).Error
+	return items, err
+}
+
 // Recall retrieves the top-K relevant long-term memories across global, agent, and group scopes
-// using hybrid scoring (FTS5 match + character n-gram cosine similarity + importance + recency).
+// using hybrid scoring (FTS5/BM25 prefiltered candidates + character n-gram cosine similarity +
+// importance + recency). Candidate selection is bounded (no full-table load), and last_accessed_at
+// updates are batched asynchronously so recall never contends for the single SQLite writer.
 func (r *MemoryRepo) Recall(ctx context.Context, agentID, conversationID, query string, topK int) ([]domain.Memory, error) {
 	if topK <= 0 {
 		topK = 5
 	}
 
-	var candidates []domain.Memory
-	q := r.db.WithContext(ctx).Where(
-		"scope = ? OR (scope = ? AND agent_id = ?) OR (scope = ? AND conversation_id = ?)",
+	scopeWhere := "scope = ? OR (scope = ? AND agent_id = ?) OR (scope = ? AND conversation_id = ?)"
+	scopeArgs := []any{
 		domain.MemoryScopeGlobal,
 		domain.MemoryScopeAgent, agentID,
 		domain.MemoryScopeGroup, conversationID,
-	)
-	if err := q.Find(&candidates).Error; err != nil {
-		return nil, err
-	}
-	if len(candidates) == 0 {
-		return nil, nil
 	}
 
-	// Collect FTS5 hit IDs (best-effort; works for both CJK/ASCII terms).
+	candidates := make([]domain.Memory, 0, recallCandidateLimit)
+	seen := make(map[string]struct{}, recallCandidateLimit)
+	appendCandidates := func(items []domain.Memory) {
+		for _, m := range items {
+			if _, ok := seen[m.ID]; ok || len(candidates) >= recallCandidateLimit {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			candidates = append(candidates, m)
+		}
+	}
+
 	ftsHits := map[string]bool{}
 	ftsQuery := sanitizeFTSQuery(query)
-	if ftsQuery != "" {
+	if ftsQuery != "" && FTSAvailable() {
 		var ids []string
 		if err := r.db.WithContext(ctx).Raw(
-			"SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? LIMIT 20",
-			ftsQuery,
-		).Scan(&ids).Error; err == nil {
+			"SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? ORDER BY bm25(memories_fts) LIMIT ?",
+			ftsQuery, recallFTSLimit,
+		).Scan(&ids).Error; err == nil && len(ids) > 0 {
 			for _, id := range ids {
 				ftsHits[id] = true
 			}
+			var matched []domain.Memory
+			args := append([]any{}, scopeArgs...)
+			args = append(args, ids)
+			if err := r.db.WithContext(ctx).
+				Where("("+scopeWhere+") AND id IN ?", args...).
+				Limit(recallFTSLimit).
+				Find(&matched).Error; err == nil {
+				appendCandidates(matched)
+			}
 		}
+	}
+
+	// Always include the most important / recently updated memories so low-lexical-overlap
+	// but high-importance facts are never starved by the FTS prefilter.
+	var topImp []domain.Memory
+	if err := r.db.WithContext(ctx).
+		Where("("+scopeWhere+")", scopeArgs...).
+		Order("importance DESC, updated_at DESC").
+		Limit(recallTopImportanceLimit).
+		Find(&topImp).Error; err != nil {
+		return nil, err
+	}
+	appendCandidates(topImp)
+
+	if len(candidates) == 0 {
+		return nil, nil
 	}
 
 	queryVec := buildNgramVector(query)
@@ -135,8 +222,9 @@ func (r *MemoryRepo) Recall(ctx context.Context, agentID, conversationID, query 
 		score float64
 	}
 	scoredList := make([]scored, 0, len(candidates))
-	for _, m := range candidates {
-		sim := CosineSimilarity(queryVec, buildNgramVector(m.Content))
+	for i := range candidates {
+		m := candidates[i]
+		sim := CosineSimilarity(queryVec, r.cachedNgramVector(m.ID, m.Content))
 		ftsBoost := 0.0
 		if ftsHits[m.ID] {
 			ftsBoost = 0.25
@@ -166,15 +254,112 @@ func (r *MemoryRepo) Recall(ctx context.Context, agentID, conversationID, query 
 	result := make([]domain.Memory, 0, len(scoredList))
 	idsToTouch := make([]string, 0, len(scoredList))
 	for _, s := range scoredList {
-		result = append(result, s.mem)
+		mem := s.mem
+		mem.LastAccessedAt = now
+		result = append(result, mem)
 		idsToTouch = append(idsToTouch, s.mem.ID)
 	}
 	if len(idsToTouch) > 0 {
-		_ = r.db.WithContext(ctx).Model(&domain.Memory{}).
-			Where("id IN ?", idsToTouch).
-			Update("last_accessed_at", now).Error
+		r.touchAsync(idsToTouch, now)
 	}
 	return result, nil
+}
+
+func (r *MemoryRepo) cachedNgramVector(id, content string) map[string]float64 {
+	r.ngramMu.RLock()
+	if r.ngramCache != nil {
+		if entry, ok := r.ngramCache[id]; ok && entry.contentHash == content {
+			r.ngramMu.RUnlock()
+			return entry.vec
+		}
+	}
+	r.ngramMu.RUnlock()
+
+	vec := buildNgramVector(content)
+
+	r.ngramMu.Lock()
+	if r.ngramCache == nil || len(r.ngramCache) > 2000 {
+		r.ngramCache = make(map[string]ngramCacheEntry)
+	}
+	r.ngramCache[id] = ngramCacheEntry{contentHash: content, vec: vec}
+	r.ngramMu.Unlock()
+	return vec
+}
+
+// touchAsync queues memory IDs for a batched last_accessed_at update. The flush runs on a
+// background goroutine (debounced), never on the recall critical path.
+func (r *MemoryRepo) touchAsync(ids []string, at time.Time) {
+	r.touchOnce.Do(func() {
+		go r.touchLoop()
+	})
+	r.touchMu.Lock()
+	if r.touchPending == nil {
+		r.touchPending = make(map[string]time.Time, len(ids))
+	}
+	for _, id := range ids {
+		r.touchPending[id] = at
+	}
+	pending := len(r.touchPending)
+	r.touchMu.Unlock()
+	if pending >= memoryTouchPendingLimit {
+		_ = r.FlushAccessTouches(context.Background())
+	}
+}
+
+func (r *MemoryRepo) touchLoop() {
+	ticker := time.NewTicker(memoryTouchInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		_ = r.FlushAccessTouches(context.Background())
+	}
+}
+
+// FlushAccessTouches writes all queued last_accessed_at updates in a single UPDATE statement.
+func (r *MemoryRepo) FlushAccessTouches(ctx context.Context) error {
+	r.touchMu.Lock()
+	if len(r.touchPending) == 0 {
+		r.touchMu.Unlock()
+		return nil
+	}
+	pending := r.touchPending
+	r.touchPending = make(map[string]time.Time)
+	r.touchMu.Unlock()
+
+	ids := make([]string, 0, len(pending))
+	var latest time.Time
+	for id, at := range pending {
+		ids = append(ids, id)
+		if at.After(latest) {
+			latest = at
+		}
+	}
+	if latest.IsZero() {
+		latest = time.Now()
+	}
+	// Bound the IN list so a huge batch never exceeds SQLite's variable limit.
+	const chunk = 400
+	for start := 0; start < len(ids); start += chunk {
+		end := start + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := r.db.WithContext(ctx).
+			Model(&domain.Memory{}).
+			Where("id IN ?", ids[start:end]).
+			UpdateColumn("last_accessed_at", latest).Error; err != nil {
+			// Re-queue failed IDs for a later retry without blocking callers.
+			r.touchMu.Lock()
+			if r.touchPending == nil {
+				r.touchPending = make(map[string]time.Time)
+			}
+			for _, id := range ids[start:end] {
+				r.touchPending[id] = latest
+			}
+			r.touchMu.Unlock()
+			return err
+		}
+	}
+	return nil
 }
 
 // CosineSimilarity computes cosine similarity between two n-gram frequency maps.

@@ -2,16 +2,20 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/repository"
+	"github.com/a2a-think-tank/backend/internal/security"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	einoModel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -33,11 +37,101 @@ var ProviderPresets = map[string]struct {
 // EinoProvider implements domain.LLMProvider using CloudWeGo Eino's OpenAI-compatible ChatModel
 // as well as Google's native Gemini REST API.
 type EinoProvider struct {
-	settings *repository.SettingRepo
+	settings      *repository.SettingRepo
+	usageRecorder domain.TokenUsageRecorder
+	secrets       *security.SecretBox
+
+	modelMu    sync.Mutex
+	modelCache map[string]einoModel.ToolCallingChatModel
 }
 
 func NewEinoProvider(settings *repository.SettingRepo) *EinoProvider {
-	return &EinoProvider{settings: settings}
+	return &EinoProvider{
+		settings:   settings,
+		modelCache: make(map[string]einoModel.ToolCallingChatModel),
+	}
+}
+
+// cachedOpenAICompatibleModel returns a cached Eino OpenAI-compatible ChatModel for the given
+// endpoint/key/model/timeout instead of rebuilding an HTTP client on every LLM request.
+func (p *EinoProvider) cachedOpenAICompatibleModel(ctx context.Context, baseURL, apiKey, model string, timeout time.Duration) (einoModel.ToolCallingChatModel, error) {
+	normalized := normalizeOpenAIBaseURL(baseURL)
+	keySum := sha256.Sum256([]byte(apiKey))
+	key := normalized + "|" + model + "|" + timeout.String() + "|" + hex.EncodeToString(keySum[:8])
+
+	p.modelMu.Lock()
+	if cached, ok := p.modelCache[key]; ok {
+		p.modelMu.Unlock()
+		return cached, nil
+	}
+	p.modelMu.Unlock()
+
+	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
+		BaseURL: normalized,
+		APIKey:  apiKey,
+		Model:   model,
+		Timeout: timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	p.modelMu.Lock()
+	if p.modelCache == nil {
+		p.modelCache = make(map[string]einoModel.ToolCallingChatModel)
+	}
+	// Bound cache size: model configs are few, but guard against unbounded growth if keys rotate.
+	if len(p.modelCache) > 64 {
+		p.modelCache = make(map[string]einoModel.ToolCallingChatModel)
+	}
+	p.modelCache[key] = chatModel
+	p.modelMu.Unlock()
+	return chatModel, nil
+}
+
+// SetSecretBox attaches the local SecretBox used to decrypt encrypted global settings (e.g. llm_api_key).
+func (p *EinoProvider) SetSecretBox(box *security.SecretBox) {
+	p.secrets = box
+}
+
+// decryptSetting decrypts an encrypted setting value; legacy plaintext values pass through unchanged.
+func (p *EinoProvider) decryptSetting(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if p.secrets == nil {
+		return trimmed
+	}
+	plain, err := p.secrets.DecryptSecret(trimmed)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(plain)
+}
+
+// SetUsageRecorder attaches a TokenUsageRecorder to track every LLM invocation in real time.
+func (p *EinoProvider) SetUsageRecorder(recorder domain.TokenUsageRecorder) {
+	p.usageRecorder = recorder
+}
+
+// UsageRecorder returns the configured TokenUsageRecorder, if any.
+func (p *EinoProvider) UsageRecorder() domain.TokenUsageRecorder {
+	return p.usageRecorder
+}
+
+func (p *EinoProvider) recordUsage(ctx context.Context, attr domain.TokenUsageAttribution, provider, model string, usage domain.TokenUsage) {
+	if p == nil || p.usageRecorder == nil {
+		return
+	}
+	p.usageRecorder.RecordUsage(ctx, attr, provider, model, usage)
+}
+
+func (p *EinoProvider) publishLiveUsage(attr domain.TokenUsageAttribution, provider, model string, usage domain.TokenUsage) {
+	if p == nil || p.usageRecorder == nil {
+		return
+	}
+	p.usageRecorder.PublishLiveUsage(attr, attr.CallID, provider, model, usage)
 }
 
 func (p *EinoProvider) resolveConfig(ctx context.Context, override domain.LLMConfig) (provider, baseURL, apiKey, model string) {
@@ -50,7 +144,7 @@ func (p *EinoProvider) resolveConfig(ctx context.Context, override domain.LLMCon
 
 	globalProvider := firstNonEmpty(saved["llm_provider"], os.Getenv("THINKTANK_LLM_PROVIDER"), "deepseek")
 	globalBaseURL := firstNonEmpty(saved["llm_base_url"], os.Getenv("THINKTANK_LLM_BASE_URL"))
-	globalAPIKey := firstNonEmpty(saved["llm_api_key"], os.Getenv("THINKTANK_LLM_API_KEY"))
+	globalAPIKey := firstNonEmpty(p.decryptSetting(saved["llm_api_key"]), os.Getenv("THINKTANK_LLM_API_KEY"))
 	globalModel := firstNonEmpty(saved["llm_model"], os.Getenv("THINKTANK_LLM_MODEL"))
 
 	ovrProvider := strings.TrimSpace(override.Provider)
@@ -148,12 +242,7 @@ func (p *EinoProvider) NewToolCallingModel(ctx context.Context, cfg domain.LLMCo
 		return cm, provider, nil
 	}
 
-	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL: normalizeOpenAIBaseURL(baseURL),
-		APIKey:  apiKey,
-		Model:   model,
-		Timeout: 120 * time.Second,
-	})
+	chatModel, err := p.cachedOpenAICompatibleModel(ctx, baseURL, apiKey, model, 120*time.Second)
 	if err != nil {
 		return nil, provider, fmt.Errorf("init eino chat model: %w", err)
 	}
@@ -176,8 +265,17 @@ func BuildEinoMessages(systemPrompt string, messages []domain.LLMMessage) []*sch
 func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, systemPrompt string, messages []domain.LLMMessage) (<-chan domain.LLMChunk, error) {
 	provider, baseURL, apiKey, model := p.resolveConfig(ctx, cfg)
 
+	attr, _ := domain.TokenUsageAttributionFromContext(ctx)
+	if strings.TrimSpace(attr.Source) == "" {
+		attr.Source = "chat"
+	}
+	if strings.TrimSpace(attr.CallID) == "" {
+		attr.CallID = domain.NewID("llm_")
+	}
+	estInput := EstimateMessagesInputTokens(systemPrompt, messages)
+
 	if strings.EqualFold(provider, "mock") {
-		return p.streamMock(ctx, systemPrompt, messages), nil
+		return p.streamMock(ctx, systemPrompt, messages, attr, estInput), nil
 	}
 
 	if apiKey == "" {
@@ -191,45 +289,138 @@ func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, sys
 	}
 
 	if shouldUseNativeGemini(provider, baseURL) {
-		return p.streamChatGeminiNative(ctx, baseURL, apiKey, model, systemPrompt, messages)
+		return p.streamChatGeminiNative(ctx, provider, baseURL, apiKey, model, systemPrompt, messages, attr, estInput)
 	}
 
-	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL: normalizeOpenAIBaseURL(baseURL),
-		APIKey:  apiKey,
-		Model:   model,
-		Timeout: 120 * time.Second,
-	})
+	chatModel, err := p.cachedOpenAICompatibleModel(ctx, baseURL, apiKey, model, 120*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("init eino chat model: %w", err)
 	}
 
 	einoMsgs := buildEinoMessages(systemPrompt, messages)
-	reader, err := chatModel.Stream(ctx, einoMsgs)
+
+	// Retry transient upstream failures with exponential backoff before streaming begins.
+	attempts := 0
+	var reader *schema.StreamReader[*schema.Message]
+	err = retryTransient(ctx, func() error {
+		attempts++
+		r, openErr := chatModel.Stream(ctx, einoMsgs)
+		if openErr != nil {
+			return openErr
+		}
+		reader = r
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("eino stream chat: %w", err)
+	}
+
+	if estInput > 0 {
+		p.publishLiveUsage(attr, provider, model, NormalizeTokenUsage(estInput, 0, estInput, true))
 	}
 
 	out := make(chan domain.LLMChunk, 32)
 	go func() {
 		defer close(out)
-		defer reader.Close()
+		defer func() {
+			if reader != nil {
+				reader.Close()
+			}
+		}()
+		var fullText strings.Builder
+		var lastUsage *domain.TokenUsage
+		lastLivePush := time.Now()
+		recorded := false
+		maxAttempts := 1 + llmMaxTransientRetries
+		if attempts > maxAttempts {
+			maxAttempts = attempts
+		}
+
+		commitUsage := func() *domain.TokenUsage {
+			if recorded {
+				return lastUsage
+			}
+			recorded = true
+			var final domain.TokenUsage
+			if lastUsage != nil && lastUsage.TotalTokens > 0 {
+				final = *lastUsage
+			} else {
+				estOut := EstimateTextTokens(fullText.String())
+				if estInput == 0 && estOut == 0 {
+					return nil
+				}
+				final = NormalizeTokenUsage(estInput, estOut, 0, true)
+			}
+			p.recordUsage(ctx, attr, provider, model, final)
+			return &final
+		}
+
 		for {
 			msg, err := reader.Recv()
 			if errors.Is(err, io.EOF) {
-				out <- domain.LLMChunk{Done: true}
+				finalUsage := commitUsage()
+				sendLLMChunk(ctx, out, domain.LLMChunk{Done: true, Usage: finalUsage})
 				return
 			}
 			if err != nil {
-				out <- domain.LLMChunk{Err: err}
+				// Retry transient stream failures only before any output has been emitted to the
+				// consumer (retrying mid-stream would duplicate already-streamed deltas).
+				if fullText.Len() == 0 && lastUsage == nil && attempts < maxAttempts &&
+					ctx.Err() == nil && isTransientLLMError(err) {
+					reader.Close()
+					reopened := false
+					reopenErr := err
+					for attempts < maxAttempts {
+						attempts++
+						if !sleepWithContext(ctx, llmRetryDelay(attempts)) {
+							reopenErr = ctx.Err()
+							break
+						}
+						nr, openErr := chatModel.Stream(ctx, einoMsgs)
+						if openErr == nil {
+							reader = nr
+							reopened = true
+							break
+						}
+						reopenErr = openErr
+						if !isTransientLLMError(openErr) {
+							break
+						}
+					}
+					if reopened {
+						continue
+					}
+					err = reopenErr
+				}
+				if fullText.Len() > 0 || lastUsage != nil {
+					commitUsage()
+				}
+				sendLLMChunk(ctx, out, domain.LLMChunk{Err: err})
 				return
 			}
-			if msg != nil && msg.Content != "" {
-				select {
-				case out <- domain.LLMChunk{Delta: msg.Content}:
-				case <-ctx.Done():
-					out <- domain.LLMChunk{Err: ctx.Err()}
-					return
+			if msg != nil {
+				if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+					if u := TokenUsageFromEino(msg.ResponseMeta.Usage); u != nil {
+						lastUsage = u
+					}
+				}
+				if msg.Content != "" {
+					fullText.WriteString(msg.Content)
+					select {
+					case out <- domain.LLMChunk{Delta: msg.Content}:
+					case <-ctx.Done():
+						commitUsage()
+						sendLLMChunk(ctx, out, domain.LLMChunk{Err: ctx.Err()})
+						return
+					}
+				}
+				if time.Since(lastLivePush) >= 220*time.Millisecond {
+					lastLivePush = time.Now()
+					if lastUsage != nil {
+						p.publishLiveUsage(attr, provider, model, *lastUsage)
+					} else if estOut := EstimateTextTokens(fullText.String()); estInput > 0 || estOut > 0 {
+						p.publishLiveUsage(attr, provider, model, NormalizeTokenUsage(estInput, estOut, 0, true))
+					}
 				}
 			}
 		}
@@ -248,16 +439,30 @@ func (p *EinoProvider) CompleteOnce(ctx context.Context, systemPrompt, userPromp
 		return "", errors.New("llm not configured")
 	}
 
-	if shouldUseNativeGemini(provider, baseURL) {
-		return p.completeOnceGeminiNative(ctx, baseURL, apiKey, model, systemPrompt, userPrompt)
+	attr, _ := domain.TokenUsageAttributionFromContext(ctx)
+	if strings.TrimSpace(attr.Source) == "" {
+		attr.Source = "internal"
+	}
+	if strings.TrimSpace(attr.CallID) == "" {
+		attr.CallID = domain.NewID("llm_")
 	}
 
-	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL: normalizeOpenAIBaseURL(baseURL),
-		APIKey:  apiKey,
-		Model:   model,
-		Timeout: 60 * time.Second,
-	})
+	if shouldUseNativeGemini(provider, baseURL) {
+		text, usage, err := p.completeOnceGeminiNative(ctx, baseURL, apiKey, model, systemPrompt, userPrompt)
+		if err != nil {
+			return "", err
+		}
+		if usage == nil {
+			estIn := EstimateTextTokens(systemPrompt) + EstimateTextTokens(userPrompt) + 8
+			estOut := EstimateTextTokens(text)
+			u := NormalizeTokenUsage(estIn, estOut, 0, true)
+			usage = &u
+		}
+		p.recordUsage(ctx, attr, provider, model, *usage)
+		return text, nil
+	}
+
+	chatModel, err := p.cachedOpenAICompatibleModel(ctx, baseURL, apiKey, model, 60*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -266,11 +471,30 @@ func (p *EinoProvider) CompleteOnce(ctx context.Context, systemPrompt, userPromp
 		schema.SystemMessage(systemPrompt),
 		schema.UserMessage(userPrompt),
 	}
-	resp, err := chatModel.Generate(ctx, msgs)
-	if err != nil {
+	var resp *schema.Message
+	if err := retryTransient(ctx, func() error {
+		r, genErr := chatModel.Generate(ctx, msgs)
+		if genErr != nil {
+			return genErr
+		}
+		resp = r
+		return nil
+	}); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(resp.Content), nil
+	text := strings.TrimSpace(resp.Content)
+	var usage *domain.TokenUsage
+	if resp.ResponseMeta != nil && resp.ResponseMeta.Usage != nil {
+		usage = TokenUsageFromEino(resp.ResponseMeta.Usage)
+	}
+	if usage == nil {
+		estIn := EstimateEinoMessagesInputTokens(msgs)
+		estOut := EstimateTextTokens(text)
+		u := NormalizeTokenUsage(estIn, estOut, 0, true)
+		usage = &u
+	}
+	p.recordUsage(ctx, attr, provider, model, *usage)
+	return text, nil
 }
 
 func buildEinoMessages(systemPrompt string, messages []domain.LLMMessage) []*schema.Message {
@@ -364,9 +588,9 @@ func formatFilePartAsText(fp *domain.FilePart) string {
 	mimeLower := strings.ToLower(fp.MimeType)
 	if fp.Bytes != "" && (strings.HasPrefix(mimeLower, "text/") || mimeLower == "application/json" || mimeLower == "application/markdown") {
 		if raw, err := base64.StdEncoding.DecodeString(fp.Bytes); err == nil {
-			content := string(raw)
-			if len(content) > 12000 {
-				content = content[:12000] + "\n...[已截断]"
+			content := truncateUTF8Runes(string(raw), 12000)
+			if len([]rune(string(raw))) > 12000 {
+				content += "\n...[已截断]"
 			}
 			return fmt.Sprintf("[附件 %s (%s)]\n%s", fp.Name, fp.MimeType, content)
 		}
@@ -374,7 +598,13 @@ func formatFilePartAsText(fp *domain.FilePart) string {
 	return fmt.Sprintf("[附件: %s (%s)]", fp.Name, fp.MimeType)
 }
 
-func (p *EinoProvider) streamMock(ctx context.Context, systemPrompt string, messages []domain.LLMMessage) <-chan domain.LLMChunk {
+func (p *EinoProvider) streamMock(
+	ctx context.Context,
+	systemPrompt string,
+	messages []domain.LLMMessage,
+	attr domain.TokenUsageAttribution,
+	estInput int64,
+) <-chan domain.LLMChunk {
 	out := make(chan domain.LLMChunk, 16)
 	go func() {
 		defer close(out)
@@ -405,24 +635,60 @@ func (p *EinoProvider) streamMock(ctx context.Context, systemPrompt string, mess
 			b.WriteString("（已同步群聊共享上下文）")
 		}
 
+		if estInput > 0 {
+			p.publishLiveUsage(attr, "mock", "mock", NormalizeTokenUsage(estInput, 0, estInput, true))
+		}
+
 		const mockChunkRunes = 2
 		runes := []rune(b.String())
+		var streamed strings.Builder
 		for i := 0; i < len(runes); i += mockChunkRunes {
 			end := i + mockChunkRunes
 			if end > len(runes) {
 				end = len(runes)
 			}
+			seg := string(runes[i:end])
 			select {
 			case <-ctx.Done():
-				out <- domain.LLMChunk{Err: ctx.Err()}
+				if streamed.Len() > 0 {
+					u := NormalizeTokenUsage(estInput, EstimateTextTokens(streamed.String()), 0, true)
+					p.recordUsage(ctx, attr, "mock", "mock", u)
+				}
+				sendLLMChunk(ctx, out, domain.LLMChunk{Err: ctx.Err()})
 				return
-			case out <- domain.LLMChunk{Delta: string(runes[i:end])}:
+			case out <- domain.LLMChunk{Delta: seg}:
+				streamed.WriteString(seg)
 				time.Sleep(5 * time.Millisecond)
 			}
 		}
-		out <- domain.LLMChunk{Done: true}
+		finalUsage := NormalizeTokenUsage(estInput, EstimateTextTokens(b.String()), 0, true)
+		p.recordUsage(ctx, attr, "mock", "mock", finalUsage)
+		sendLLMChunk(ctx, out, domain.LLMChunk{Done: true, Usage: &finalUsage})
 	}()
 	return out
+}
+
+// sendLLMChunk delivers a terminal/error chunk without ever blocking forever if the consumer
+// has already stopped reading and canceled ctx.
+func sendLLMChunk(ctx context.Context, out chan<- domain.LLMChunk, chunk domain.LLMChunk) bool {
+	select {
+	case out <- chunk:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// truncateUTF8Runes truncates s to at most maxRunes runes on a valid UTF-8 boundary.
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }
 
 func extractText(parts []domain.Part) string {

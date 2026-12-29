@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,13 +9,130 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/schema"
 )
 
-const maxToolOutputBytes = 24 * 1024
+const (
+	maxToolOutputBytes     = 24 * 1024
+	shellCaptureLimitBytes = 64 * 1024
+)
+
+// cappedBuffer retains at most limit bytes (head + tail) while discarding the middle of
+// high-volume command output, preventing unbounded memory growth.
+type cappedBuffer struct {
+	mu        sync.Mutex
+	head      []byte
+	tail      []byte
+	total     int
+	headLimit int
+	tailLimit int
+}
+
+func newCappedBuffer(limit int) *cappedBuffer {
+	if limit <= 0 {
+		limit = shellCaptureLimitBytes
+	}
+	headLimit := limit * 2 / 3
+	return &cappedBuffer{headLimit: headLimit, tailLimit: limit - headLimit}
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	b.total += n
+	if len(b.head) < b.headLimit {
+		space := b.headLimit - len(b.head)
+		take := n
+		if take > space {
+			take = space
+		}
+		b.head = append(b.head, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) > 0 {
+		b.tail = append(b.tail, p...)
+		if len(b.tail) > b.tailLimit {
+			b.tail = b.tail[len(b.tail)-b.tailLimit:]
+		}
+	}
+	return n, nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	head := trimInvalidUTF8Tail(string(b.head))
+	tail := trimInvalidUTF8Head(string(b.tail))
+	if b.total <= len(head)+len(tail) {
+		return head + tail
+	}
+	omitted := b.total - len(head) - len(tail)
+	return fmt.Sprintf("%s\n\n... [输出过长，已省略 %d 字节] ...\n\n%s", head, omitted, tail)
+}
+
+func trimInvalidUTF8Tail(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if r != utf8.RuneError || size > 1 {
+			return s
+		}
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func trimInvalidUTF8Head(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r != utf8.RuneError || size > 1 {
+			return s
+		}
+		s = s[1:]
+	}
+	return s
+}
+
+func isSensitiveEnvName(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if strings.HasPrefix(upper, "THINKTANK_") {
+		return true
+	}
+	for _, marker := range []string{"SECRET", "TOKEN", "API_KEY", "APIKEY", "PASSWORD", "PASSWD", "PRIVATE_KEY", "CREDENTIAL", "ACCESS_KEY"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizedShellEnv returns the parent environment with credentials/tokens stripped, plus explicit extras.
+func sanitizedShellEnv(extra map[string]string) []string {
+	parent := os.Environ()
+	env := make([]string, 0, len(parent)+len(extra)+1)
+	for _, kv := range parent {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		if isSensitiveEnvName(kv[:idx]) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "TERM=xterm-256color")
+	for k, v := range extra {
+		if strings.TrimSpace(k) != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
 
 func shellTools() []*ToolSpec {
 	return []*ToolSpec{
@@ -90,17 +206,12 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 
 	cmd := exec.Command(shellBin, "-lc", command)
 	cmd.Dir = workDir
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
-	for k, v := range execCtx.EnvVars {
-		if strings.TrimSpace(k) != "" {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
-	}
+	cmd.Env = sanitizedShellEnv(execCtx.EnvVars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	buf := newCappedBuffer(shellCaptureLimitBytes)
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 
 	if err := cmd.Start(); err != nil {
 		return &ToolResult{Output: fmt.Sprintf("启动命令失败: %v", err), IsError: true}, nil
@@ -229,8 +340,38 @@ func truncateOutput(s string, maxBytes int) string {
 	}
 	headLen := maxBytes * 2 / 3
 	tailLen := maxBytes / 3
+	head := safeUTF8Head(s, headLen)
+	tail := safeUTF8Tail(s, tailLen)
 	return fmt.Sprintf("%s\n\n... [已省略 %d 字节] ...\n\n%s",
-		s[:headLen], len(s)-headLen-tailLen, s[len(s)-tailLen:])
+		head, len(s)-len(head)-len(tail), tail)
+}
+
+func safeUTF8Head(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if maxBytes >= len(s) {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+func safeUTF8Tail(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if maxBytes >= len(s) {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func truncateMiddle(s string, maxRunes int) string {

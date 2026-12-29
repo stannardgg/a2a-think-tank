@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"gorm.io/gorm"
@@ -37,4 +38,19 @@ func (r *ToolExecutionRepo) List(ctx context.Context, conversationID string, lim
 		return nil, err
 	}
 	return items, nil
+}
+
+// RecoverStaleProcessing marks tool executions stuck in running / awaiting_approval after a
+// crash or restart as canceled.
+func (r *ToolExecutionRepo) RecoverStaleProcessing(ctx context.Context) (int64, error) {
+	now := time.Now()
+	res := r.db.WithContext(ctx).
+		Model(&domain.ToolExecution{}).
+		Where("status IN ?", []string{"running", "awaiting_approval"}).
+		Updates(map[string]any{
+			"status":        "canceled",
+			"error_message": "进程重启，执行已中断",
+			"finished_at":   &now,
+		})
+	return res.RowsAffected, res.Error
 }

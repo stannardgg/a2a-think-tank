@@ -1,4 +1,4 @@
-package http
+package handler
 
 import (
 	"crypto/subtle"
@@ -20,7 +20,32 @@ const (
 	defaultMemoriesLimit   = 100
 	defaultExecutionsLimit = 50
 	defaultQARunsLimit     = 30
+	defaultUsageDays       = 30
+	maxUsageDays           = 365
 )
+
+// parseDaysParam strictly validates an optional ?days= query parameter in [1, 365].
+func parseDaysParam(c *gin.Context, defaultDays int) (int, bool) {
+	raw, exists := c.GetQuery("days")
+	if !exists {
+		return defaultDays, true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": fmt.Sprintf("invalid days: must be an integer between 1 and %d", maxUsageDays),
+		})
+		return 0, false
+	}
+	val, err := strconv.Atoi(trimmed)
+	if err != nil || val < 1 || val > maxUsageDays {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": fmt.Sprintf("invalid days: must be an integer between 1 and %d", maxUsageDays),
+		})
+		return 0, false
+	}
+	return val, true
+}
 
 // parseLimitParam strictly validates an optional ?limit= query parameter.
 // Valid values are integers in [1, domain.MaxPageLimit]. Invalid values respond with 400 Bad Request.
@@ -138,8 +163,12 @@ func authMiddleware(authToken string) gin.HandlerFunc {
 			provided = strings.TrimSpace(authHeader[7:])
 		} else if headerToken := strings.TrimSpace(c.GetHeader("X-ThinkTank-Token")); headerToken != "" {
 			provided = headerToken
-		} else if queryToken := strings.TrimSpace(c.Query("token")); queryToken != "" {
-			provided = queryToken
+		} else if c.Request.URL.Path == "/api/v1/ws" {
+			// Query-string tokens are only accepted for the WebSocket upgrade endpoint (browsers cannot
+			// set custom headers there) and are redacted from request logs.
+			if queryToken := strings.TrimSpace(c.Query("token")); queryToken != "" {
+				provided = queryToken
+			}
 		}
 
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {

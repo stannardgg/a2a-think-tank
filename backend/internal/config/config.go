@@ -9,10 +9,11 @@ import (
 
 // Config holds runtime configuration for the ThinkTank Go backend.
 type Config struct {
-	Host    string
-	Port    int
-	DataDir string
-	Debug   bool
+	Host        string
+	Port        int
+	DataDir     string
+	Debug       bool
+	UseKeychain bool
 }
 
 // Load parses command-line flags and environment variables into Config.
@@ -27,6 +28,7 @@ func Load() (*Config, error) {
 	flag.IntVar(&cfg.Port, "port", 0, "HTTP server bind port (0 selects a random free port)")
 	flag.StringVar(&cfg.DataDir, "data-dir", defaultDataDir, "Directory for SQLite database and attachments")
 	flag.BoolVar(&cfg.Debug, "debug", false, "Enable debug mode")
+	flag.BoolVar(&cfg.UseKeychain, "use-keychain", os.Getenv("THINKTANK_USE_KEYCHAIN") == "1", "Store the master encryption key in macOS Keychain (falls back to .secret.key)")
 	flag.Parse()
 
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
