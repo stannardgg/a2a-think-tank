@@ -1,0 +1,123 @@
+import Foundation
+
+@MainActor
+final class SidecarManager: ObservableObject {
+    enum State: Equatable {
+        case stopped
+        case starting
+        case running(port: Int, health: String)
+        case failed(String)
+    }
+
+    @Published private(set) var state: State = .stopped
+    @Published private(set) var port: Int?
+
+    private var process: Process?
+    private var outputPipe: Pipe?
+
+    func start() {
+        if process?.isRunning == true { return }
+        state = .starting
+
+        guard let binaryURL = resolveServerBinary() else {
+            state = .failed("未找到 thinktank-server 二进制，请先运行 scripts/build-app.sh 或编译 backend")
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = binaryURL
+        proc.arguments = ["--host", "127.0.0.1", "--port", "0"]
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        self.outputPipe = pipe
+        self.process = proc
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            for line in chunk.split(separator: "\n") {
+                if let parsedPort = Self.parseReadyPort(from: String(line)) {
+                    Task { @MainActor [weak self] in
+                        await self?.handleReady(port: parsedPort)
+                    }
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] terminated in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .running = self.state {
+                    self.state = .failed("后端进程意外退出 (code: \(terminated.terminationStatus))")
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            state = .failed("启动 Go 后端失败: \(error.localizedDescription)")
+        }
+    }
+
+    func stop() {
+        outputPipe?.fileHandleForReading.readabilityHandler = nil
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+        process = nil
+        outputPipe = nil
+        port = nil
+        state = .stopped
+    }
+
+    private func handleReady(port: Int) async {
+        guard self.port == nil else { return }
+        self.port = port
+        let client = APIClient(port: port)
+        do {
+            let health = try await client.fetchHealth()
+            self.state = .running(port: port, health: "\(health.service) \(health.version) (DB: \(health.database))")
+        } catch {
+            self.state = .failed("健康检查失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func resolveServerBinary() -> URL? {
+        // 1. Bundled inside ThinkTank.app/Contents/MacOS/thinktank-server
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/thinktank-server")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+
+        // 2. Sibling binary when running via SwiftPM
+        let sibling = Bundle.main.executableURL?
+            .deletingLastPathComponent()
+            .appendingPathComponent("thinktank-server")
+        if let sibling, FileManager.default.isExecutableFile(atPath: sibling.path) {
+            return sibling
+        }
+
+        // 3. Development fallback via env var
+        if let envPath = ProcessInfo.processInfo.environment["THINKTANK_SERVER_BIN"],
+           FileManager.default.isExecutableFile(atPath: envPath) {
+            return URL(fileURLWithPath: envPath)
+        }
+
+        return nil
+    }
+
+    nonisolated private static func parseReadyPort(from line: String) -> Int? {
+        guard line.contains("THINKTANK_READY") else { return nil }
+        for token in line.split(separator: " ") {
+            if token.hasPrefix("port="), let p = Int(token.dropFirst("port=".count)) {
+                return p
+            }
+        }
+        return nil
+    }
+}

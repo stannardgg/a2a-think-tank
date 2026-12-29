@@ -1,0 +1,404 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/llm"
+	"github.com/a2a-think-tank/backend/internal/repository"
+	"github.com/google/uuid"
+)
+
+// CreateMemoryInput defines parameters for manually creating a long-term memory.
+type CreateMemoryInput struct {
+	Scope          domain.MemoryScope    `json:"scope"`
+	AgentID        *string               `json:"agent_id,omitempty"`
+	ConversationID *string               `json:"conversation_id,omitempty"`
+	Category       domain.MemoryCategory `json:"category"`
+	Content        string                `json:"content"`
+	Importance     *float64              `json:"importance,omitempty"`
+}
+
+// UpdateMemoryInput defines editable fields for a long-term memory.
+type UpdateMemoryInput struct {
+	Content    *string                `json:"content,omitempty"`
+	Category   *domain.MemoryCategory `json:"category,omitempty"`
+	Importance *float64               `json:"importance,omitempty"`
+}
+
+// MemoryService manages both short-term rolling summaries and long-term memory extraction/recall.
+type MemoryService struct {
+	memRepo  *repository.MemoryRepo
+	convRepo *repository.ConversationRepo
+	msgRepo  *repository.MessageRepo
+	llm      *llm.EinoProvider
+
+	SummaryThreshold int // trigger rolling summary when uncompressed messages exceed this
+	KeepRecentWindow int // number of most recent messages left uncompressed
+}
+
+func NewMemoryService(
+	memRepo *repository.MemoryRepo,
+	convRepo *repository.ConversationRepo,
+	msgRepo *repository.MessageRepo,
+	llmProvider *llm.EinoProvider,
+) *MemoryService {
+	return &MemoryService{
+		memRepo:          memRepo,
+		convRepo:         convRepo,
+		msgRepo:          msgRepo,
+		llm:              llmProvider,
+		SummaryThreshold: 16,
+		KeepRecentWindow: 8,
+	}
+}
+
+func (s *MemoryService) Create(ctx context.Context, in CreateMemoryInput) (*domain.Memory, error) {
+	content := strings.TrimSpace(in.Content)
+	if content == "" {
+		return nil, fmt.Errorf("memory content is required")
+	}
+	scope := in.Scope
+	if scope == "" {
+		scope = domain.MemoryScopeGlobal
+	}
+	cat := in.Category
+	if cat == "" {
+		cat = domain.MemoryCategoryFact
+	}
+	importance := 0.7
+	if in.Importance != nil {
+		importance = clamp(*in.Importance, 0.0, 1.0)
+	}
+
+	now := time.Now()
+	mem := &domain.Memory{
+		ID:             "mem_" + uuid.NewString()[:8],
+		Scope:          scope,
+		AgentID:        in.AgentID,
+		ConversationID: in.ConversationID,
+		Category:       cat,
+		Content:        content,
+		Importance:     importance,
+		LastAccessedAt: now,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if err := s.memRepo.Create(ctx, mem); err != nil {
+		return nil, err
+	}
+	return mem, nil
+}
+
+func (s *MemoryService) List(ctx context.Context, scope *domain.MemoryScope, agentID *string, query string, limit int) ([]domain.Memory, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	return s.memRepo.List(ctx, scope, agentID, query, limit)
+}
+
+func (s *MemoryService) Update(ctx context.Context, id string, in UpdateMemoryInput) (*domain.Memory, error) {
+	mem, err := s.memRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if in.Content != nil && strings.TrimSpace(*in.Content) != "" {
+		mem.Content = strings.TrimSpace(*in.Content)
+	}
+	if in.Category != nil && *in.Category != "" {
+		mem.Category = *in.Category
+	}
+	if in.Importance != nil {
+		mem.Importance = clamp(*in.Importance, 0.0, 1.0)
+	}
+	mem.UpdatedAt = time.Now()
+	if err := s.memRepo.Update(ctx, mem); err != nil {
+		return nil, err
+	}
+	return mem, nil
+}
+
+func (s *MemoryService) Delete(ctx context.Context, id string) error {
+	return s.memRepo.Delete(ctx, id)
+}
+
+// BuildMemoryContext recalls relevant long-term memories and loads the conversation's short-term rolling summary.
+func (s *MemoryService) BuildMemoryContext(ctx context.Context, agentID, conversationID, query string) ([]domain.Memory, string) {
+	recalled, _ := s.memRepo.Recall(ctx, agentID, conversationID, query, 5)
+	conv, _ := s.convRepo.GetByID(ctx, conversationID)
+
+	var b strings.Builder
+	if len(recalled) > 0 {
+		b.WriteString("[长期记忆]\n以下是与当前问题相关的历史记忆，请在回答中自然参考：\n")
+		for _, m := range recalled {
+			b.WriteString(fmt.Sprintf("- (%s/%s) %s\n", m.Scope, m.Category, m.Content))
+		}
+	}
+	if conv != nil && strings.TrimSpace(conv.RollingSummary) != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("[早期对话摘要]\n")
+		b.WriteString(strings.TrimSpace(conv.RollingSummary))
+	}
+	return recalled, b.String()
+}
+
+// MaybeUpdateRollingSummary compresses older conversation turns into conversations.rolling_summary
+// once the uncompressed message count exceeds SummaryThreshold.
+func (s *MemoryService) MaybeUpdateRollingSummary(ctx context.Context, conversationID string) error {
+	conv, err := s.convRepo.GetByID(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	msgs, err := s.msgRepo.ListByConversation(ctx, conversationID, 500, 0)
+	if err != nil {
+		return err
+	}
+
+	startIdx := 0
+	if conv.SummaryUptoMsgID != nil && *conv.SummaryUptoMsgID != "" {
+		for i, m := range msgs {
+			if m.ID == *conv.SummaryUptoMsgID {
+				startIdx = i + 1
+				break
+			}
+		}
+	}
+
+	uncompressed := msgs[startIdx:]
+	if len(uncompressed) < s.SummaryThreshold {
+		return nil
+	}
+
+	cutCount := len(uncompressed) - s.KeepRecentWindow
+	if cutCount <= 0 {
+		return nil
+	}
+	toCompress := uncompressed[:cutCount]
+
+	var transcript strings.Builder
+	for _, m := range toCompress {
+		role := "用户"
+		if m.SenderType == domain.SenderTypeAgent {
+			role = "Agent"
+		}
+		text := extractPartsText(m.PartsJSON)
+		if text != "" {
+			transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateRunes(text, 300)))
+		}
+	}
+
+	prompt := fmt.Sprintf(
+		"已有早期摘要：\n%s\n\n新增需要压缩的对话记录：\n%s\n\n请将上述内容合并压缩为简洁、信息密度高的中文摘要（保留关键事实、决策、约束与未决问题，不超过 300 字）。",
+		conv.RollingSummary,
+		transcript.String(),
+	)
+
+	var newSummary string
+	if s.llm != nil {
+		if out, err := s.llm.CompleteOnce(ctx, "你是专业对话记忆压缩助手，只输出精炼摘要正文。", prompt); err == nil && out != "" {
+			newSummary = out
+		}
+	}
+	if newSummary == "" {
+		// Deterministic extractive fallback (used in mock mode or offline).
+		newSummary = buildExtractiveSummary(conv.RollingSummary, toCompress)
+	}
+
+	lastID := toCompress[len(toCompress)-1].ID
+	conv.RollingSummary = newSummary
+	conv.SummaryUptoMsgID = &lastID
+	return s.convRepo.Update(ctx, conv)
+}
+
+// ExtractAndStoreFromTurn extracts durable long-term facts/preferences from a completed turn
+// with deduplication and conflict updates.
+func (s *MemoryService) ExtractAndStoreFromTurn(ctx context.Context, agentID, conversationID, sourceMsgID, userText, agentReply string) {
+	extracted := s.extractCandidates(ctx, userText, agentReply)
+	if len(extracted) == 0 {
+		return
+	}
+
+	existing, _ := s.memRepo.List(ctx, nil, nil, "", 200)
+	now := time.Now()
+
+	for _, item := range extracted {
+		content := strings.TrimSpace(item.Content)
+		if content == "" {
+			continue
+		}
+
+		// Dedup / conflict update: merge if highly similar memory already exists in same scope.
+		var matched *domain.Memory
+		for i := range existing {
+			if existing[i].Scope == item.Scope && repository.TextSimilarity(existing[i].Content, content) >= 0.72 {
+				matched = &existing[i]
+				break
+			}
+		}
+
+		if matched != nil {
+			matched.Content = content
+			matched.Importance = maxFloat(matched.Importance, item.Importance)
+			matched.UpdatedAt = now
+			matched.LastAccessedAt = now
+			_ = s.memRepo.Update(ctx, matched)
+			continue
+		}
+
+		var aID *string
+		if item.Scope == domain.MemoryScopeAgent {
+			idCopy := agentID
+			aID = &idCopy
+		}
+		var cID *string
+		if item.Scope == domain.MemoryScopeGroup {
+			cCopy := conversationID
+			cID = &cCopy
+		}
+		srcCopy := sourceMsgID
+		mem := &domain.Memory{
+			ID:              "mem_" + uuid.NewString()[:8],
+			Scope:           item.Scope,
+			AgentID:         aID,
+			ConversationID:  cID,
+			Category:        item.Category,
+			Content:         content,
+			Importance:      clamp(item.Importance, 0.3, 1.0),
+			SourceMessageID: &srcCopy,
+			LastAccessedAt:  now,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if err := s.memRepo.Create(ctx, mem); err == nil {
+			existing = append(existing, *mem)
+		}
+	}
+}
+
+type extractedItem struct {
+	Scope      domain.MemoryScope    `json:"scope"`
+	Category   domain.MemoryCategory `json:"category"`
+	Content    string                `json:"content"`
+	Importance float64               `json:"importance"`
+}
+
+func (s *MemoryService) extractCandidates(ctx context.Context, userText, agentReply string) []extractedItem {
+	if s.llm != nil {
+		sys := `你是长期记忆提炼器。仅提取值得跨会话长期记住的用户偏好、身份背景、项目约束或重要决策。
+返回严格 JSON 数组，不要输出任何额外说明：
+[{"scope":"global 或 agent","category":"fact|preference|decision|experience","content":"简洁中文陈述","importance":0.8}]
+若没有值得长期记忆的内容，返回 []。`
+		user := fmt.Sprintf("用户说：%s\nAgent 回复：%s", truncateRunes(userText, 600), truncateRunes(agentReply, 600))
+		if raw, err := s.llm.CompleteOnce(ctx, sys, user); err == nil && raw != "" {
+			if items := parseExtractedJSON(raw); len(items) > 0 {
+				return items
+			}
+			// If LLM returned valid empty array [], honor it.
+			if strings.TrimSpace(raw) == "[]" {
+				return nil
+			}
+		}
+	}
+
+	// Lightweight heuristic fallback for mock/offline mode.
+	triggers := []string{"记住", "我喜欢", "我偏好", "我的项目", "默认用", "我是", "技术栈是", "prefer", "remember"}
+	lower := strings.ToLower(userText)
+	for _, kw := range triggers {
+		if strings.Contains(lower, kw) {
+			return []extractedItem{
+				{
+					Scope:      domain.MemoryScopeGlobal,
+					Category:   domain.MemoryCategoryPreference,
+					Content:    truncateRunes(strings.TrimSpace(userText), 160),
+					Importance: 0.85,
+				},
+			}
+		}
+	}
+	return nil
+}
+
+func parseExtractedJSON(raw string) []extractedItem {
+	start := strings.Index(raw, "[")
+	end := strings.LastIndex(raw, "]")
+	if start == -1 || end == -1 || end <= start {
+		return nil
+	}
+	var items []extractedItem
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &items); err != nil {
+		return nil
+	}
+	for i := range items {
+		if items[i].Scope == "" {
+			items[i].Scope = domain.MemoryScopeGlobal
+		}
+		if items[i].Category == "" {
+			items[i].Category = domain.MemoryCategoryFact
+		}
+		if items[i].Importance == 0 {
+			items[i].Importance = 0.7
+		}
+	}
+	return items
+}
+
+func buildExtractiveSummary(prev string, msgs []domain.Message) string {
+	var parts []string
+	if strings.TrimSpace(prev) != "" {
+		parts = append(parts, strings.TrimSpace(prev))
+	}
+	for _, m := range msgs {
+		if m.SenderType == domain.SenderTypeUser {
+			if t := extractPartsText(m.PartsJSON); t != "" {
+				parts = append(parts, "用户提及："+truncateRunes(t, 60))
+			}
+		}
+	}
+	combined := strings.Join(parts, "；")
+	return truncateRunes(combined, 350)
+}
+
+func extractPartsText(partsJSON string) string {
+	var parts []domain.Part
+	if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+		return ""
+	}
+	var out []string
+	for _, p := range parts {
+		if p.Text != "" {
+			out = append(out, p.Text)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+func clamp(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}

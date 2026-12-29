@@ -1,0 +1,680 @@
+import Foundation
+import UniformTypeIdentifiers
+
+private struct CreateAgentRequest: Encodable {
+    let type: String
+    let role: String
+    let name: String
+    let avatar: String
+    let description: String
+    let systemPrompt: String
+    let modelProvider: String
+    let modelBaseURL: String
+    let modelAPIKey: String
+    let modelName: String
+    let harnessConfig: HarnessConfigModel?
+    let skills: [AgentSkillModel]?
+    let endpointURL: String
+    let authHeader: String
+    let inputModes: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case type, role, name, avatar, description, skills
+        case systemPrompt = "system_prompt"
+        case modelProvider = "model_provider"
+        case modelBaseURL = "model_base_url"
+        case modelAPIKey = "model_api_key"
+        case modelName = "model_name"
+        case harnessConfig = "harness_config"
+        case endpointURL = "endpoint_url"
+        case authHeader = "auth_header"
+        case inputModes = "input_modes"
+    }
+}
+
+private struct UpdateAgentRequest: Encodable {
+    let name: String
+    let role: String
+    let avatar: String
+    let description: String
+    let systemPrompt: String
+    let modelProvider: String
+    let modelBaseURL: String
+    let modelAPIKey: String
+    let clearModelAPIKey: Bool
+    let modelName: String
+    let harnessConfig: HarnessConfigModel?
+    let skills: [AgentSkillModel]?
+    let authHeader: String
+    let inputModes: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case name, role, avatar, description, skills
+        case systemPrompt = "system_prompt"
+        case modelProvider = "model_provider"
+        case modelBaseURL = "model_base_url"
+        case modelAPIKey = "model_api_key"
+        case clearModelAPIKey = "clear_model_api_key"
+        case modelName = "model_name"
+        case harnessConfig = "harness_config"
+        case authHeader = "auth_header"
+        case inputModes = "input_modes"
+    }
+}
+
+private struct EnsureQASuiteRequest: Encodable {
+    let includeOptional: Bool
+    let createGroup: Bool
+    let presetKeys: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case includeOptional = "include_optional"
+        case createGroup = "create_group"
+        case presetKeys = "preset_keys"
+    }
+}
+
+private struct HarnessApprovalRequest: Encodable {
+    let decision: String
+    let reason: String
+}
+
+private struct HarnessModeUpdateRequest: Encodable {
+    let sessionAutoApprove: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case sessionAutoApprove = "session_auto_approve"
+    }
+}
+
+private struct DiscoverAgentRequest: Encodable {
+    let endpointURL: String
+    let authHeader: String
+
+    enum CodingKeys: String, CodingKey {
+        case endpointURL = "endpoint_url"
+        case authHeader = "auth_header"
+    }
+}
+
+private struct SendMessageRequest: Encodable {
+    let text: String
+    let attachmentIDs: [String]
+    let mentionAgentIDs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case attachmentIDs = "attachment_ids"
+        case mentionAgentIDs = "mention_agent_ids"
+    }
+}
+
+private struct CreateGroupRequest: Encodable {
+    let title: String
+    let groupMode: String
+    let moderatorAgentID: String?
+    let maxRounds: Int
+    let memberIDs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case groupMode = "group_mode"
+        case moderatorAgentID = "moderator_agent_id"
+        case maxRounds = "max_rounds"
+        case memberIDs = "member_ids"
+    }
+}
+
+private struct UpdateGroupRequest: Encodable {
+    let title: String?
+    let workingDir: String?
+    let groupMode: String?
+    let moderatorAgentID: String?
+    let maxRounds: Int?
+    let memberIDs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case workingDir = "working_dir"
+        case groupMode = "group_mode"
+        case moderatorAgentID = "moderator_agent_id"
+        case maxRounds = "max_rounds"
+        case memberIDs = "member_ids"
+    }
+}
+
+private struct CreateMemoryRequest: Encodable {
+    let scope: String
+    let agentID: String?
+    let category: String
+    let content: String
+    let importance: Double
+
+    enum CodingKeys: String, CodingKey {
+        case scope, category, content, importance
+        case agentID = "agent_id"
+    }
+}
+
+private struct UpdateMemoryRequest: Encodable {
+    let content: String
+    let category: String
+    let importance: Double
+}
+
+final class APIClient: Sendable {
+    let baseURL: URL
+
+    init(port: Int) {
+        self.baseURL = URL(string: "http://127.0.0.1:\(port)/api/v1")!
+    }
+
+    func attachmentContentURL(id: String) -> URL {
+        baseURL.appendingPathComponent("attachments/\(id)/content")
+    }
+
+    func fetchHealth() async throws -> HealthResponse {
+        try await request("GET", path: "health", body: Optional<String>.none)
+    }
+
+    func listAgents() async throws -> [AgentModel] {
+        let resp: AgentListResponse = try await request("GET", path: "agents", body: Optional<String>.none)
+        return resp.items
+    }
+
+    func discoverRemoteAgent(endpointURL: String, authHeader: String) async throws -> DiscoverAgentResponse {
+        try await request(
+            "POST",
+            path: "agents/discover",
+            body: DiscoverAgentRequest(endpointURL: endpointURL, authHeader: authHeader)
+        )
+    }
+
+    func refreshRemoteCard(id: String) async throws -> AgentModel {
+        try await request("POST", path: "agents/\(id)/refresh-card", body: Optional<String>.none)
+    }
+
+    func createAgent(
+        type: String = "hosted",
+        role: String = "specialist",
+        name: String,
+        avatar: String,
+        description: String,
+        systemPrompt: String,
+        modelProvider: String,
+        modelBaseURL: String,
+        modelAPIKey: String,
+        modelName: String,
+        harnessConfig: HarnessConfigModel? = nil,
+        skills: [AgentSkillModel]? = nil,
+        endpointURL: String = "",
+        authHeader: String = "",
+        inputModes: [String]
+    ) async throws -> AgentModel {
+        let payload = CreateAgentRequest(
+            type: type,
+            role: role,
+            name: name,
+            avatar: avatar,
+            description: description,
+            systemPrompt: systemPrompt,
+            modelProvider: modelProvider,
+            modelBaseURL: modelBaseURL,
+            modelAPIKey: modelAPIKey,
+            modelName: modelName,
+            harnessConfig: harnessConfig,
+            skills: skills,
+            endpointURL: endpointURL,
+            authHeader: authHeader,
+            inputModes: inputModes
+        )
+        return try await request("POST", path: "agents", body: payload)
+    }
+
+    func updateAgent(
+        id: String,
+        role: String,
+        name: String,
+        avatar: String,
+        description: String,
+        systemPrompt: String,
+        modelProvider: String,
+        modelBaseURL: String,
+        modelAPIKey: String,
+        clearModelAPIKey: Bool,
+        modelName: String,
+        harnessConfig: HarnessConfigModel? = nil,
+        skills: [AgentSkillModel]? = nil,
+        authHeader: String = "",
+        inputModes: [String]
+    ) async throws -> AgentModel {
+        let payload = UpdateAgentRequest(
+            name: name,
+            role: role,
+            avatar: avatar,
+            description: description,
+            systemPrompt: systemPrompt,
+            modelProvider: modelProvider,
+            modelBaseURL: modelBaseURL,
+            modelAPIKey: modelAPIKey,
+            clearModelAPIKey: clearModelAPIKey,
+            modelName: modelName,
+            harnessConfig: harnessConfig,
+            skills: skills,
+            authHeader: authHeader,
+            inputModes: inputModes
+        )
+        return try await request("PUT", path: "agents/\(id)", body: payload)
+    }
+
+    // MARK: - QA Presets Suite & Governance Guardrails
+
+    func listQAPresets() async throws -> [QAPresetItem] {
+        let resp: QAPresetListResponse = try await request("GET", path: "presets/qa-suite", body: Optional<String>.none)
+        return resp.items
+    }
+
+    func ensureQASuite(includeOptional: Bool = true, createGroup: Bool = true, presetKeys: [String]? = nil) async throws -> QASuiteEnsureResponse {
+        try await request(
+            "POST",
+            path: "presets/qa-suite",
+            body: EnsureQASuiteRequest(includeOptional: includeOptional, createGroup: createGroup, presetKeys: presetKeys)
+        )
+    }
+
+    func getQAGuardrails() async throws -> QAGuardrailPolicyModel {
+        try await request("GET", path: "qa/guardrails", body: Optional<String>.none)
+    }
+
+    func updateQAGuardrails(_ policy: QAGuardrailPolicyModel) async throws -> QAGuardrailPolicyModel {
+        try await request("PUT", path: "qa/guardrails", body: policy)
+    }
+
+    func checkQAScope(url: String) async throws -> ScopeCheckResponse {
+        try await request("POST", path: "qa/scope/check", body: ["url": url])
+    }
+
+    func listQARuns(conversationID: String? = nil, limit: Int = 30) async throws -> [QARunRecordModel] {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("qa/runs"), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name: "limit", value: String(limit))]
+        if let conversationID, !conversationID.isEmpty {
+            items.append(URLQueryItem(name: "conversation_id", value: conversationID))
+        }
+        comps.queryItems = items
+        let (data, response) = try await URLSession.shared.data(from: comps.url!)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(QARunListResponse.self, from: data).items
+    }
+
+    func abortQARun(id: String, reason: String = "用户手动触发紧急熔断") async throws {
+        var req = URLRequest(url: baseURL.appendingPathComponent("qa/runs/\(id)/abort"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(["reason": reason])
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try validateHTTP(response: response, data: data)
+    }
+
+    // MARK: - Harness (Laptop Operation)
+
+    func fetchHarnessStatus() async throws -> HarnessStatusResponse {
+        try await request("GET", path: "harness/status", body: Optional<String>.none)
+    }
+
+    func createMacOperatorPreset() async throws -> AgentModel {
+        try await request("POST", path: "harness/preset-agent", body: Optional<String>.none)
+    }
+
+    func respondHarnessApproval(id: String, decision: String, reason: String = "") async throws {
+        var req = URLRequest(url: baseURL.appendingPathComponent("harness/approvals/\(id)"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(HarnessApprovalRequest(decision: decision, reason: reason))
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try validateHTTP(response: response, data: data)
+    }
+
+    func listToolExecutions(conversationID: String? = nil, limit: Int = 50) async throws -> [ToolExecutionModel] {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("harness/executions"), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name: "limit", value: String(limit))]
+        if let conversationID, !conversationID.isEmpty {
+            items.append(URLQueryItem(name: "conversation_id", value: conversationID))
+        }
+        comps.queryItems = items
+        let (data, response) = try await URLSession.shared.data(from: comps.url!)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(ToolExecutionListResponse.self, from: data).items
+    }
+
+    func getSessionHarnessMode(conversationID: String) async throws -> Bool {
+        let resp: HarnessModeResponse = try await request("GET", path: "conversations/\(conversationID)/harness-mode", body: Optional<String>.none)
+        return resp.sessionAutoApprove
+    }
+
+    func setSessionHarnessMode(conversationID: String, autoApprove: Bool) async throws -> Bool {
+        let resp: HarnessModeResponse = try await request(
+            "PUT",
+            path: "conversations/\(conversationID)/harness-mode",
+            body: HarnessModeUpdateRequest(sessionAutoApprove: autoApprove)
+        )
+        return resp.sessionAutoApprove
+    }
+
+    func deleteAgent(id: String) async throws {
+        try await requestNoContent("DELETE", path: "agents/\(id)")
+    }
+
+    func listConversations() async throws -> [ConversationModel] {
+        let resp: ConversationListResponse = try await request("GET", path: "conversations", body: Optional<String>.none)
+        return resp.items
+    }
+
+    func createGroup(title: String, groupMode: String, moderatorAgentID: String? = nil, maxRounds: Int = 1, memberIDs: [String]) async throws -> ConversationModel {
+        try await request(
+            "POST",
+            path: "conversations",
+            body: CreateGroupRequest(title: title, groupMode: groupMode, moderatorAgentID: moderatorAgentID, maxRounds: maxRounds, memberIDs: memberIDs)
+        )
+    }
+
+    func updateGroup(id: String, title: String? = nil, workingDir: String? = nil, groupMode: String? = nil, moderatorAgentID: String? = nil, maxRounds: Int? = nil, memberIDs: [String]? = nil) async throws -> ConversationModel {
+        try await request(
+            "PATCH",
+            path: "conversations/\(id)",
+            body: UpdateGroupRequest(title: title, workingDir: workingDir, groupMode: groupMode, moderatorAgentID: moderatorAgentID, maxRounds: maxRounds, memberIDs: memberIDs)
+        )
+    }
+
+    func updateConversationWorkingDir(id: String, workingDir: String) async throws -> ConversationModel {
+        try await updateGroup(id: id, workingDir: workingDir)
+    }
+
+    func deleteConversation(id: String) async throws {
+        try await requestNoContent("DELETE", path: "conversations/\(id)")
+    }
+
+    func getOrCreateDirectConversation(agentID: String) async throws -> ConversationModel {
+        try await request("POST", path: "conversations/direct", body: ["agent_id": agentID])
+    }
+
+    func listMessages(conversationID: String) async throws -> [MessageModel] {
+        let resp: MessageListResponse = try await request(
+            "GET",
+            path: "conversations/\(conversationID)/messages",
+            body: Optional<String>.none
+        )
+        return resp.items
+    }
+
+    func sendMessage(conversationID: String, text: String, attachmentIDs: [String], mentionAgentIDs: [String] = []) async throws -> SendMessageResult {
+        try await request(
+            "POST",
+            path: "conversations/\(conversationID)/messages",
+            body: SendMessageRequest(text: text, attachmentIDs: attachmentIDs, mentionAgentIDs: mentionAgentIDs)
+        )
+    }
+
+    func cancelAll(conversationID: String) async throws {
+        let _: [String: String] = try await request(
+            "POST",
+            path: "conversations/\(conversationID)/cancel-all",
+            body: Optional<String>.none
+        )
+    }
+
+    static let maxAttachmentSizeBytes: Int64 = 20 * 1024 * 1024
+
+    func uploadAttachment(fileURL: URL) async throws -> AttachmentModel {
+        let resolvedURL = (fileURL as NSURL).filePathURL?.standardizedFileURL ?? fileURL.standardizedFileURL
+        let fileName = resolvedURL.lastPathComponent.isEmpty ? "attachment" : resolvedURL.lastPathComponent
+
+        let values = try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        if values?.isDirectory == true {
+            throw NSError(
+                domain: "ThinkTankAPI",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "暂不支持直接拖拽文件夹「\(fileName)」，请拖拽具体文件"]
+            )
+        }
+        if let fileSize = values?.fileSize, Int64(fileSize) > Self.maxAttachmentSizeBytes {
+            throw NSError(
+                domain: "ThinkTankAPI",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "「\(fileName)」超过 20MB 上限"]
+            )
+        }
+
+        let fileData = try Data(contentsOf: resolvedURL)
+        let mimeType = Self.inferMIMEType(for: resolvedURL)
+        return try await uploadAttachment(data: fileData, fileName: fileName, mimeType: mimeType)
+    }
+
+    func uploadAttachment(data fileData: Data, fileName: String, mimeType: String) async throws -> AttachmentModel {
+        let cleanName = Self.sanitizeMultipartFileName(fileName)
+        if Int64(fileData.count) > Self.maxAttachmentSizeBytes {
+            throw NSError(
+                domain: "ThinkTankAPI",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "「\(cleanName)」超过 20MB 上限"]
+            )
+        }
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(cleanName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(fileData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = URLRequest(url: baseURL.appendingPathComponent("attachments"))
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(AttachmentModel.self, from: data)
+    }
+
+    static func inferMIMEType(for fileURL: URL) -> String {
+        let ext = fileURL.pathExtension.lowercased()
+        let explicitMap: [String: String] = [
+            // Images
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "gif": "image/gif",
+            "webp": "image/webp",
+            "heic": "image/heic",
+            "heif": "image/heif",
+            "bmp": "image/bmp",
+            "svg": "image/svg+xml",
+            "tiff": "image/tiff",
+            "tif": "image/tiff",
+            // Documents & structured text
+            "pdf": "application/pdf",
+            "json": "application/json",
+            "md": "text/markdown",
+            "markdown": "text/markdown",
+            "txt": "text/plain",
+            "log": "text/plain",
+            "env": "text/plain",
+            "ini": "text/plain",
+            "cfg": "text/plain",
+            "conf": "text/plain",
+            "toml": "text/plain",
+            "csv": "text/csv",
+            "tsv": "text/tab-separated-values",
+            "html": "text/html",
+            "htm": "text/html",
+            "css": "text/css",
+            "xml": "text/xml",
+            "yaml": "text/yaml",
+            "yml": "text/yaml",
+            // Source code (normalized to text/plain for consistent A2A & LLM compatibility)
+            "go": "text/plain",
+            "swift": "text/plain",
+            "py": "text/plain",
+            "js": "text/plain",
+            "mjs": "text/plain",
+            "cjs": "text/plain",
+            "jsx": "text/plain",
+            "ts": "text/plain",
+            "tsx": "text/plain",
+            "java": "text/plain",
+            "kt": "text/plain",
+            "kts": "text/plain",
+            "rs": "text/plain",
+            "c": "text/plain",
+            "h": "text/plain",
+            "cpp": "text/plain",
+            "cc": "text/plain",
+            "hpp": "text/plain",
+            "cs": "text/plain",
+            "rb": "text/plain",
+            "php": "text/plain",
+            "sh": "text/plain",
+            "bash": "text/plain",
+            "zsh": "text/plain",
+            "sql": "text/plain",
+            "vue": "text/plain",
+            "svelte": "text/plain",
+            "proto": "text/plain",
+            "gradle": "text/plain",
+            "r": "text/plain",
+            "m": "text/plain",
+            "mm": "text/plain",
+            "lua": "text/plain",
+            "pl": "text/plain",
+            "scala": "text/plain",
+            "dart": "text/plain",
+            "zig": "text/plain",
+            // Audio
+            "mp3": "audio/mpeg",
+            "wav": "audio/wav",
+            "m4a": "audio/mp4",
+            "ogg": "audio/ogg",
+            "flac": "audio/flac",
+            "aac": "audio/aac"
+        ]
+        if let mapped = explicitMap[ext] {
+            return mapped
+        }
+
+        let lowerName = fileURL.lastPathComponent.lowercased()
+        if ["dockerfile", "makefile", "procfile", "gemfile", "podfile", "readme", "license"].contains(lowerName) {
+            return "text/plain"
+        }
+
+        if let utType = UTType(filenameExtension: ext) {
+            if let preferred = utType.preferredMIMEType {
+                let lower = preferred.lowercased()
+                if lower.hasPrefix("image/") || lower.hasPrefix("text/") || lower.hasPrefix("audio/") ||
+                    lower == "application/pdf" || lower == "application/json" || lower == "application/markdown" {
+                    return preferred
+                }
+            }
+            if utType.conforms(to: .sourceCode) || utType.conforms(to: .text) {
+                return "text/plain"
+            }
+            if let preferred = utType.preferredMIMEType {
+                return preferred
+            }
+        }
+        return "application/octet-stream"
+    }
+
+    static func sanitizeMultipartFileName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+        return trimmed.isEmpty ? "attachment" : trimmed
+    }
+
+    func listMemories(scope: String? = nil, agentID: String? = nil, query: String = "") async throws -> [MemoryModel] {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("memories"), resolvingAgainstBaseURL: false)!
+        var items: [URLQueryItem] = []
+        if let scope, !scope.isEmpty { items.append(URLQueryItem(name: "scope", value: scope)) }
+        if let agentID, !agentID.isEmpty { items.append(URLQueryItem(name: "agent_id", value: agentID)) }
+        if !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if !items.isEmpty { comps.queryItems = items }
+
+        let (data, response) = try await URLSession.shared.data(from: comps.url!)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(MemoryListResponse.self, from: data).items
+    }
+
+    func createMemory(scope: String, agentID: String?, category: String, content: String, importance: Double) async throws -> MemoryModel {
+        try await request(
+            "POST",
+            path: "memories",
+            body: CreateMemoryRequest(scope: scope, agentID: agentID, category: category, content: content, importance: importance)
+        )
+    }
+
+    func updateMemory(id: String, content: String, category: String, importance: Double) async throws -> MemoryModel {
+        try await request(
+            "PUT",
+            path: "memories/\(id)",
+            body: UpdateMemoryRequest(content: content, category: category, importance: importance)
+        )
+    }
+
+    func deleteMemory(id: String) async throws {
+        try await requestNoContent("DELETE", path: "memories/\(id)")
+    }
+
+    func getSettings() async throws -> AppSettingsResponse {
+        try await request("GET", path: "settings", body: Optional<String>.none)
+    }
+
+    func updateSettings(provider: String, baseURL: String, model: String, apiKey: String) async throws {
+        let payload: [String: String] = [
+            "llm_provider": provider,
+            "llm_base_url": baseURL,
+            "llm_model": model,
+            "llm_api_key": apiKey
+        ]
+        let _: [String: String] = try await request("PUT", path: "settings", body: payload)
+    }
+
+    private func requestNoContent(_ method: String, path: String) async throws {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = method
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try validateHTTP(response: response, data: data)
+    }
+
+    private func request<Body: Encodable, Output: Decodable>(
+        _ method: String,
+        path: String,
+        body: Body?
+    ) async throws -> Output {
+        let url = baseURL.appendingPathComponent(path)
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(body)
+        }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(Output.self, from: data)
+    }
+
+    private func validateHTTP(response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        if !(200..<300).contains(http.statusCode) {
+            if let errObj = try? JSONDecoder().decode([String: String].self, from: data),
+               let msg = errObj["error"] {
+                throw NSError(domain: "ThinkTankAPI", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+            throw URLError(.badServerResponse)
+        }
+    }
+}

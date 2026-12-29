@@ -1,0 +1,335 @@
+package domain
+
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
+
+const (
+	// MaxPageLimit caps all paginated list queries to prevent unbounded scans / DoS amplification.
+	MaxPageLimit = 200
+	// MaxMessageTextRunes caps user message text length (in Unicode characters).
+	MaxMessageTextRunes = 32000
+)
+
+// AgentType distinguishes platform-hosted agents from external remote A2A agents.
+type AgentType string
+
+const (
+	AgentTypeHosted AgentType = "hosted"
+	AgentTypeRemote AgentType = "remote"
+)
+
+// AgentStatus tracks availability of an agent.
+type AgentStatus string
+
+const (
+	AgentStatusActive      AgentStatus = "active"
+	AgentStatusDisabled    AgentStatus = "disabled"
+	AgentStatusUnreachable AgentStatus = "unreachable"
+)
+
+// HarnessApprovalPolicy defines how the agent harness confirms local machine actions.
+type HarnessApprovalPolicy string
+
+const (
+	HarnessApprovalAskWrites HarnessApprovalPolicy = "ask_writes"
+	HarnessApprovalAlwaysAsk HarnessApprovalPolicy = "always_ask"
+	HarnessApprovalAuto      HarnessApprovalPolicy = "auto"
+)
+
+// HarnessConfig controls an agent's ability to operate the local macOS laptop.
+type HarnessConfig struct {
+	Enabled           bool                  `json:"enabled"`
+	ApprovalPolicy    HarnessApprovalPolicy `json:"approval_policy"`
+	WorkingDir        string                `json:"working_dir"`
+	MaxSteps          int                   `json:"max_steps"`
+	CommandTimeoutSec int                   `json:"command_timeout_sec"`
+	ToolGroups        []string              `json:"tool_groups"`
+}
+
+// DefaultHarnessConfig returns the recommended tiered-confirmation full-control configuration.
+func DefaultHarnessConfig() HarnessConfig {
+	return HarnessConfig{
+		Enabled:           false,
+		ApprovalPolicy:    HarnessApprovalAskWrites,
+		WorkingDir:        "",
+		MaxSteps:          15,
+		CommandTimeoutSec: 60,
+		ToolGroups:        []string{"shell", "filesystem", "macos", "gui"},
+	}
+}
+
+// Normalize clamps bounds and populates missing defaults on a HarnessConfig.
+func (c HarnessConfig) Normalize() HarnessConfig {
+	out := c
+	switch out.ApprovalPolicy {
+	case HarnessApprovalAskWrites, HarnessApprovalAlwaysAsk, HarnessApprovalAuto:
+	default:
+		out.ApprovalPolicy = HarnessApprovalAskWrites
+	}
+	if out.MaxSteps <= 0 {
+		out.MaxSteps = 15
+	}
+	if out.MaxSteps > 40 {
+		out.MaxSteps = 40
+	}
+	if out.CommandTimeoutSec <= 0 {
+		out.CommandTimeoutSec = 60
+	}
+	if out.CommandTimeoutSec < 5 {
+		out.CommandTimeoutSec = 5
+	}
+	if out.CommandTimeoutSec > 300 {
+		out.CommandTimeoutSec = 300
+	}
+	if len(out.ToolGroups) == 0 {
+		out.ToolGroups = []string{"shell", "filesystem", "macos", "gui"}
+	}
+	return out
+}
+
+// AgentRole distinguishes master orchestrator agents from specialist agents.
+type AgentRole string
+
+const (
+	AgentRoleSpecialist   AgentRole = "specialist"
+	AgentRoleOrchestrator AgentRole = "orchestrator"
+)
+
+// AgentSkillSpec declares a structured A2A skill published in AgentCard.Skills.
+type AgentSkillSpec struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags,omitempty"`
+	Examples    []string `json:"examples,omitempty"`
+}
+
+// Agent represents either a platform-hosted or remote A2A-compliant agent.
+type Agent struct {
+	ID                   string           `gorm:"primaryKey;type:text" json:"id"`
+	Type                 AgentType        `gorm:"type:text;not null;index" json:"type"`
+	Role                 AgentRole        `gorm:"type:text;not null;default:specialist;index" json:"role"`
+	PresetKey            string           `gorm:"type:text;index" json:"preset_key,omitempty"`
+	Name                 string           `gorm:"type:text;not null" json:"name"`
+	Avatar               string           `gorm:"type:text" json:"avatar"`
+	Description          string           `gorm:"type:text" json:"description"`
+	EndpointURL          string           `gorm:"type:text" json:"endpoint_url"`
+	AuthConfigEncrypted  string           `gorm:"type:text" json:"-"`
+	SystemPrompt         string           `gorm:"type:text" json:"system_prompt"`
+	ModelProvider        string           `gorm:"type:text" json:"model_provider"`
+	ModelBaseURL         string           `gorm:"type:text" json:"model_base_url"`
+	ModelAPIKeyEncrypted string           `gorm:"type:text" json:"-"`
+	HasModelAPIKey       bool             `gorm:"-" json:"has_model_api_key"`
+	ModelName            string           `gorm:"type:text" json:"model_name"`
+	ModelParams          string           `gorm:"type:text" json:"model_params"`
+	HarnessConfigJSON    string           `gorm:"type:text" json:"harness_config_json,omitempty"`
+	HarnessConfig        *HarnessConfig   `gorm:"-" json:"harness_config,omitempty"`
+	SkillsJSON           string           `gorm:"type:text" json:"skills_json,omitempty"`
+	Skills               []AgentSkillSpec `gorm:"-" json:"skills,omitempty"`
+	AgentCardJSON        string           `gorm:"type:text" json:"agent_card_json"`
+	Status               AgentStatus      `gorm:"type:text;not null;default:active;index" json:"status"`
+	CreatedAt            time.Time        `json:"created_at"`
+	UpdatedAt            time.Time        `json:"updated_at"`
+	DeletedAt            gorm.DeletedAt   `gorm:"index" json:"-"`
+}
+
+// ConversationType distinguishes 1-on-1 chats from multi-agent group chats.
+type ConversationType string
+
+const (
+	ConversationTypeDirect ConversationType = "direct"
+	ConversationTypeGroup  ConversationType = "group"
+)
+
+// GroupMode defines how the group scheduler dispatches messages.
+type GroupMode string
+
+const (
+	GroupModeBroadcast  GroupMode = "broadcast"
+	GroupModeMention    GroupMode = "mention"
+	GroupModeModerator  GroupMode = "moderator"
+	GroupModeRoundRobin GroupMode = "round_robin"
+)
+
+// Conversation represents a direct or group chat session.
+type Conversation struct {
+	ID               string           `gorm:"primaryKey;type:text" json:"id"`
+	Type             ConversationType `gorm:"type:text;not null;index" json:"type"`
+	Title            string           `gorm:"type:text;not null" json:"title"`
+	WorkingDir       string           `gorm:"type:text;default:''" json:"working_dir"`
+	GroupMode        GroupMode        `gorm:"type:text;default:broadcast" json:"group_mode"`
+	ModeratorAgentID *string          `gorm:"type:text" json:"moderator_agent_id,omitempty"`
+	GroupPolicy      string           `gorm:"type:text" json:"group_policy"`
+	RollingSummary   string           `gorm:"type:text" json:"rolling_summary"`
+	SummaryUptoMsgID *string          `gorm:"type:text" json:"summary_upto_msg_id,omitempty"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
+	DeletedAt        gorm.DeletedAt   `gorm:"index" json:"-"`
+
+	Members []ConversationMember `gorm:"foreignKey:ConversationID" json:"members,omitempty"`
+}
+
+// ConversationMember associates an agent with a conversation and its A2A contextId.
+type ConversationMember struct {
+	ID             string    `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID string    `gorm:"type:text;not null;index" json:"conversation_id"`
+	AgentID        string    `gorm:"type:text;not null;index" json:"agent_id"`
+	A2AContextID   string    `gorm:"type:text;not null" json:"a2a_context_id"`
+	SortOrder      int       `gorm:"not null;default:0" json:"sort_order"`
+	JoinedAt       time.Time `json:"joined_at"`
+}
+
+// SenderType identifies who produced a message.
+type SenderType string
+
+const (
+	SenderTypeUser   SenderType = "user"
+	SenderTypeAgent  SenderType = "agent"
+	SenderTypeSystem SenderType = "system"
+)
+
+// MessageStatus tracks the lifecycle of a message.
+type MessageStatus string
+
+const (
+	MessageStatusPending       MessageStatus = "pending"
+	MessageStatusStreaming     MessageStatus = "streaming"
+	MessageStatusInputRequired MessageStatus = "input_required"
+	MessageStatusCompleted     MessageStatus = "completed"
+	MessageStatusFailed        MessageStatus = "failed"
+	MessageStatusCanceled      MessageStatus = "canceled"
+)
+
+// Message stores a single turn in a conversation using A2A Part JSON.
+type Message struct {
+	ID             string        `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID string        `gorm:"type:text;not null;index" json:"conversation_id"`
+	SenderType     SenderType    `gorm:"type:text;not null" json:"sender_type"`
+	SenderAgentID  *string       `gorm:"type:text;index" json:"sender_agent_id,omitempty"`
+	PartsJSON      string        `gorm:"type:text;not null" json:"parts_json"`
+	Status         MessageStatus `gorm:"type:text;not null;default:completed" json:"status"`
+	ErrorMessage   string        `gorm:"type:text" json:"error_message,omitempty"`
+	CreatedAt      time.Time     `gorm:"index" json:"created_at"`
+}
+
+// Attachment represents an uploaded multimodal file.
+type Attachment struct {
+	ID         string    `gorm:"primaryKey;type:text" json:"id"`
+	MessageID  *string   `gorm:"type:text;index" json:"message_id,omitempty"`
+	FileName   string    `gorm:"type:text;not null" json:"file_name"`
+	MimeType   string    `gorm:"type:text;not null" json:"mime_type"`
+	SizeBytes  int64     `gorm:"not null" json:"size_bytes"`
+	StorageKey string    `gorm:"type:text;not null" json:"storage_key"`
+	SHA256     string    `gorm:"type:text;index" json:"sha256"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// TaskRun records an individual A2A task invocation for observability and cancellation.
+type TaskRun struct {
+	ID           string     `gorm:"primaryKey;type:text" json:"id"`
+	MessageID    string     `gorm:"type:text;not null;index" json:"message_id"`
+	AgentID      string     `gorm:"type:text;not null;index" json:"agent_id"`
+	A2ATaskID    string     `gorm:"type:text;index" json:"a2a_task_id"`
+	A2AContextID string     `gorm:"type:text" json:"a2a_context_id"`
+	Status       string     `gorm:"type:text;not null" json:"status"`
+	LatencyMS    int64      `json:"latency_ms"`
+	UsageJSON    string     `gorm:"type:text" json:"usage_json,omitempty"`
+	StartedAt    time.Time  `json:"started_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+// MemoryScope defines visibility boundaries for long-term memories.
+type MemoryScope string
+
+const (
+	MemoryScopeGlobal MemoryScope = "global"
+	MemoryScopeAgent  MemoryScope = "agent"
+	MemoryScopeGroup  MemoryScope = "group"
+)
+
+// MemoryCategory classifies long-term memory entries.
+type MemoryCategory string
+
+const (
+	MemoryCategoryFact       MemoryCategory = "fact"
+	MemoryCategoryPreference MemoryCategory = "preference"
+	MemoryCategoryDecision   MemoryCategory = "decision"
+	MemoryCategoryExperience MemoryCategory = "experience"
+)
+
+// Memory stores a long-term memory entry for hybrid recall.
+type Memory struct {
+	ID              string         `gorm:"primaryKey;type:text" json:"id"`
+	Scope           MemoryScope    `gorm:"type:text;not null;index" json:"scope"`
+	AgentID         *string        `gorm:"type:text;index" json:"agent_id,omitempty"`
+	ConversationID  *string        `gorm:"type:text;index" json:"conversation_id,omitempty"`
+	Category        MemoryCategory `gorm:"type:text;not null;default:fact" json:"category"`
+	Content         string         `gorm:"type:text;not null" json:"content"`
+	Importance      float64        `gorm:"not null;default:0.5" json:"importance"`
+	SourceMessageID *string        `gorm:"type:text" json:"source_message_id,omitempty"`
+	EmbeddingRef    string         `gorm:"type:text" json:"embedding_ref,omitempty"`
+	LastAccessedAt  time.Time      `json:"last_accessed_at"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+}
+
+// AppSetting stores key-value application configuration (e.g. default LLM provider).
+type AppSetting struct {
+	Key       string    `gorm:"primaryKey;type:text" json:"key"`
+	Value     string    `gorm:"type:text;not null" json:"value"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ToolExecution stores an audit record for every local laptop action invoked by the agent harness.
+type ToolExecution struct {
+	ID             string     `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID string     `gorm:"type:text;index" json:"conversation_id"`
+	MessageID      string     `gorm:"type:text;index" json:"message_id"`
+	AgentID        string     `gorm:"type:text;index" json:"agent_id"`
+	TaskRunID      string     `gorm:"type:text;index" json:"task_run_id"`
+	StepIndex      int        `json:"step_index"`
+	ToolCallID     string     `gorm:"type:text" json:"tool_call_id"`
+	ToolName       string     `gorm:"type:text;index" json:"tool_name"`
+	ToolGroup      string     `gorm:"type:text" json:"tool_group"`
+	RiskLevel      string     `gorm:"type:text" json:"risk_level"`
+	Summary        string     `gorm:"type:text" json:"summary"`
+	ArgumentsJSON  string     `gorm:"type:text" json:"arguments_json"`
+	Status         string     `gorm:"type:text;index" json:"status"` // awaiting_approval | running | completed | failed | rejected | blocked | canceled
+	ApprovalID     string     `gorm:"type:text;index" json:"approval_id,omitempty"`
+	Output         string     `gorm:"type:text" json:"output"`
+	ErrorMessage   string     `gorm:"type:text" json:"error_message,omitempty"`
+	AttachmentID   string     `gorm:"type:text" json:"attachment_id,omitempty"`
+	DurationMS     int64      `json:"duration_ms"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+}
+
+// Part mirrors the A2A protocol message Part structure.
+type Part struct {
+	Kind string    `json:"kind"` // text | file | data
+	Text string    `json:"text,omitempty"`
+	File *FilePart `json:"file,omitempty"`
+	Data any       `json:"data,omitempty"`
+}
+
+// FilePart represents an A2A file payload (either URI or inline bytes).
+type FilePart struct {
+	Name     string `json:"name,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	URI      string `json:"uri,omitempty"`
+	Bytes    string `json:"bytes,omitempty"`
+}
+
+// StreamEnvelope is the unified WebSocket event payload pushed to clients.
+type StreamEnvelope struct {
+	Event          string `json:"event"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	MessageID      string `json:"message_id,omitempty"`
+	AgentID        string `json:"agent_id,omitempty"`
+	TaskRunID      string `json:"task_run_id,omitempty"`
+	Timestamp      int64  `json:"timestamp"`
+	Data           any    `json:"data,omitempty"`
+}
