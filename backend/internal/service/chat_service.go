@@ -368,7 +368,7 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 		if conv.GroupMode == domain.GroupModeRoundRobin {
 			go s.dispatchGroupRoundRobin(conv, userMsg.ID, trimmed, attachments, transportParts, targets, refs, runs)
 		} else {
-			sharedHistory := s.buildGroupSharedHistory(ctx, conv.ID, userMsg.ID, 20)
+			sharedHistory := s.buildGroupSharedHistory(ctx, conv.ID, userMsg.ID, 24)
 			go s.dispatchGroupConcurrent(conv, userMsg.ID, trimmed, attachments, transportParts, sharedHistory, targets, refs, runs)
 		}
 
@@ -744,11 +744,12 @@ streamDone:
 					AgentID:        agent.ID,
 					TaskRunID:      run.ID,
 					Data: map[string]any{
-						"kind":             "context_compressed",
-						"compressed_count": res.CompressedCount,
-						"before_runes":     res.BeforeRunes,
-						"after_runes":      res.AfterRunes,
-						"summary":          res.RollingSummary,
+						"kind":                "context_compressed",
+						"compressed_count":    res.CompressedCount,
+						"before_runes":        res.BeforeRunes,
+						"after_runes":         res.AfterRunes,
+						"summary":             res.RollingSummary,
+						"summary_upto_msg_id": res.SummaryUptoMsgID,
 					},
 				})
 			}

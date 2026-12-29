@@ -675,6 +675,23 @@ final class APIClient: Sendable {
         let _: [String: String] = try await request("PUT", path: "settings", body: payload)
     }
 
+    func updateContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int) async throws {
+        let payload: [String: String] = [
+            "context_summary_threshold": String(summaryThreshold),
+            "context_char_threshold": String(charThreshold),
+            "context_keep_recent_window": String(keepRecentWindow)
+        ]
+        let _: [String: String] = try await request("PUT", path: "settings", body: payload)
+    }
+
+    func compactConversation(id: String) async throws -> CompactConversationResponse {
+        try await request("POST", path: "conversations/\(id)/compact", body: Optional<String>.none)
+    }
+
+    func clearConversationSummary(id: String) async throws -> ConversationModel {
+        try await request("DELETE", path: "conversations/\(id)/summary", body: Optional<String>.none)
+    }
+
     private func requestNoContent(_ method: String, path: String) async throws {
         let req = makeRequest(url: baseURL.appendingPathComponent(path), method: method)
         let (data, response) = try await URLSession.shared.data(for: req)

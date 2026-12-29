@@ -299,6 +299,26 @@ func NewRouter(deps Dependencies) *gin.Engine {
 				}
 				c.JSON(http.StatusOK, gin.H{"status": "canceled"})
 			})
+
+			if deps.MemorySvc != nil {
+				v1.POST("/conversations/:id/compact", func(c *gin.Context) {
+					res, err := deps.MemorySvc.ForceCompactContext(c.Request.Context(), c.Param("id"))
+					if err != nil {
+						writeServiceErr(c, err)
+						return
+					}
+					c.JSON(http.StatusOK, res)
+				})
+
+				v1.DELETE("/conversations/:id/summary", func(c *gin.Context) {
+					conv, err := deps.MemorySvc.ClearRollingSummary(c.Request.Context(), c.Param("id"))
+					if err != nil {
+						writeServiceErr(c, err)
+						return
+					}
+					c.JSON(http.StatusOK, conv)
+				})
+			}
 		}
 
 		// Multimodal Attachments
@@ -624,11 +644,22 @@ func NewRouter(deps Dependencies) *gin.Engine {
 					return
 				}
 				hasKey := m["llm_api_key"] != ""
+				policy := service.ContextPolicy{
+					SummaryThreshold:     32,
+					SummaryCharThreshold: 48000,
+					KeepRecentWindow:     12,
+				}
+				if deps.MemorySvc != nil {
+					policy = deps.MemorySvc.EffectiveContextPolicy(c.Request.Context())
+				}
 				c.JSON(http.StatusOK, gin.H{
-					"llm_provider": m["llm_provider"],
-					"llm_base_url": m["llm_base_url"],
-					"llm_model":    m["llm_model"],
-					"has_api_key":  hasKey,
+					"llm_provider":               m["llm_provider"],
+					"llm_base_url":               m["llm_base_url"],
+					"llm_model":                  m["llm_model"],
+					"has_api_key":                hasKey,
+					"context_summary_threshold":  policy.SummaryThreshold,
+					"context_char_threshold":     policy.SummaryCharThreshold,
+					"context_keep_recent_window": policy.KeepRecentWindow,
 				})
 			})
 
@@ -639,10 +670,13 @@ func NewRouter(deps Dependencies) *gin.Engine {
 					return
 				}
 				allowed := map[string]bool{
-					"llm_provider": true,
-					"llm_base_url": true,
-					"llm_api_key":  true,
-					"llm_model":    true,
+					"llm_provider":               true,
+					"llm_base_url":               true,
+					"llm_api_key":                true,
+					"llm_model":                  true,
+					"context_summary_threshold":  true,
+					"context_char_threshold":     true,
+					"context_keep_recent_window": true,
 				}
 				filtered := make(map[string]string)
 				for k, v := range body {

@@ -30,8 +30,9 @@ type Server struct {
 	history       map[string][]domain.LLMMessage // key: agentID + ":" + contextID
 	activeCancels map[a2a.TaskID]context.CancelFunc
 
-	MaxContextRunes int // triggers automatic in-context compression when history exceeds this rune budget
-	KeepRecentMsgs  int // number of recent messages preserved verbatim during compression
+	MaxContextRunes        int // triggers automatic in-context compression when history exceeds this rune budget
+	HarnessMaxContextRunes int // higher rune budget for tool-enabled harness agents (code/shell/QA workflows)
+	KeepRecentMsgs         int // number of recent messages preserved verbatim during compression
 }
 
 func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRunner ...*harness.Runner) *Server {
@@ -40,14 +41,15 @@ func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRu
 		runner = harnessRunner[0]
 	}
 	return &Server{
-		agentSvc:        agentSvc,
-		llm:             llm,
-		harnessRunner:   runner,
-		handlers:        make(map[string]http.Handler),
-		history:         make(map[string][]domain.LLMMessage),
-		activeCancels:   make(map[a2a.TaskID]context.CancelFunc),
-		MaxContextRunes: 24000,
-		KeepRecentMsgs:  6,
+		agentSvc:               agentSvc,
+		llm:                    llm,
+		harnessRunner:          runner,
+		handlers:               make(map[string]http.Handler),
+		history:                make(map[string][]domain.LLMMessage),
+		activeCancels:          make(map[a2a.TaskID]context.CancelFunc),
+		MaxContextRunes:        100000,
+		HarnessMaxContextRunes: 180000,
+		KeepRecentMsgs:         12,
 	}
 }
 
@@ -131,7 +133,7 @@ func (s *Server) appendHistory(key string, msgs ...domain.LLMMessage) {
 	defer s.mu.Unlock()
 	s.history[key] = append(s.history[key], msgs...)
 	// Keep working window bounded for Phase 1 (rolling summary comes in Phase 2).
-	const maxWindow = 40
+	const maxWindow = 80
 	if len(s.history[key]) > maxWindow {
 		s.history[key] = s.history[key][len(s.history[key])-maxWindow:]
 	}
@@ -153,10 +155,19 @@ type historyCompressionStats struct {
 	Summary         string
 }
 
-func (s *Server) compactHistoryIfNeeded(ctx context.Context, key string, history []domain.LLMMessage, currentMsg domain.LLMMessage) ([]domain.LLMMessage, historyCompressionStats) {
+func (s *Server) compactHistoryIfNeeded(ctx context.Context, key string, history []domain.LLMMessage, currentMsg domain.LLMMessage, isHarness bool) ([]domain.LLMMessage, historyCompressionStats) {
 	budget := s.MaxContextRunes
 	if budget <= 0 {
-		budget = 24000
+		budget = 100000
+	}
+	if isHarness {
+		harnessBudget := s.HarnessMaxContextRunes
+		if harnessBudget <= 0 {
+			harnessBudget = 180000
+		}
+		if harnessBudget > budget {
+			budget = harnessBudget
+		}
 	}
 	keep := s.KeepRecentMsgs
 	if keep < 2 {
@@ -206,14 +217,14 @@ func (s *Server) compactHistoryIfNeeded(ctx context.Context, key string, history
 		} else if m.Role == "system" {
 			role = "历史摘要"
 		}
-		transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateHostedRunes(txt, 400)))
+		transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateHostedRunes(txt, 1600)))
 	}
 
 	var summary string
 	if completer, ok := s.llm.(interface {
 		CompleteOnce(ctx context.Context, systemPrompt, userPrompt string) (string, error)
 	}); ok {
-		prompt := "请将以下较早的对话记录压缩为简洁、高密度的中文上下文摘要（保留关键事实、目标、约束、代码/文件结论与未决问题，不超过 500 字）：\n\n" + transcript.String()
+		prompt := "请将以下较早的对话记录压缩为简洁、高密度的中文上下文摘要（保留关键事实、目标、约束、代码/文件结论与未决问题，不超过 1200 字）：\n\n" + transcript.String()
 		if out, err := completer.CompleteOnce(ctx, "你是对话上下文压缩助手，只输出精炼摘要正文。", prompt); err == nil && strings.TrimSpace(out) != "" {
 			summary = strings.TrimSpace(out)
 		}
@@ -373,8 +384,11 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 		return queue.Write(execCtx, ev)
 	}
 
+	disableHarness, _ := reqCtx.Metadata["disable_harness"].(bool)
+	isHarnessAgent := !disableHarness && agent.HarnessConfig != nil && agent.HarnessConfig.Enabled && e.server.harnessRunner != nil
+
 	var compStats historyCompressionStats
-	history, compStats = e.server.compactHistoryIfNeeded(execCtx, histKey, history, userMsg)
+	history, compStats = e.server.compactHistoryIfNeeded(execCtx, histKey, history, userMsg, isHarnessAgent)
 	if compStats.Compressed {
 		_ = writeArtifactPart(a2a.DataPart{
 			Data: normalizeDataPartMap(map[string]any{
@@ -396,7 +410,6 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 	}
 
 	// Harness execution path for laptop-control & A2A orchestration agents
-	disableHarness, _ := reqCtx.Metadata["disable_harness"].(bool)
 	testContext := metadataTestContext(reqCtx.Metadata)
 	convWorkingDir := ""
 	if reqCtx.Metadata != nil {

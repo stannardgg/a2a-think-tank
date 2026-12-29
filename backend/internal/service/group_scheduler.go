@@ -24,7 +24,7 @@ type GroupPolicy struct {
 }
 
 func parseGroupPolicy(raw string) GroupPolicy {
-	p := GroupPolicy{MaxRounds: 1, ContextWindow: 20}
+	p := GroupPolicy{MaxRounds: 1, ContextWindow: 24}
 	if strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &p)
 	}
@@ -35,7 +35,7 @@ func parseGroupPolicy(raw string) GroupPolicy {
 		p.MaxRounds = 5 // Hard upper bound to prevent infinite loops / token runaway
 	}
 	if p.ContextWindow <= 0 {
-		p.ContextWindow = 20
+		p.ContextWindow = 24
 	}
 	return p
 }
@@ -444,7 +444,7 @@ type memberTarget struct {
 // buildGroupSharedHistory formats the most recent N group messages with explicit speaker labels.
 func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationID string, excludeMsgID string, windowSize int) string {
 	if windowSize <= 0 {
-		windowSize = 20
+		windowSize = 24
 	}
 	msgs, err := s.msgRepo.ListByConversation(ctx, conversationID, 200, 0)
 	if err != nil || len(msgs) == 0 {
@@ -483,7 +483,7 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 		}
 		text := extractPartsText(m.PartsJSON)
 		if text != "" {
-			b.WriteString(fmt.Sprintf("[%s]: %s\n", speaker, truncateRunes(text, 400)))
+			b.WriteString(fmt.Sprintf("[%s]: %s\n", speaker, truncateRunes(text, 1600)))
 		}
 	}
 	return b.String()

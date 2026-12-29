@@ -14,6 +14,7 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var selection: SidebarSelection?
     @Published var currentConversation: ConversationModel?
     @Published var messages: [MessageModel] = []
+    @Published var conversationLoadToken: Int = 0
     @Published var draftText: String = ""
     @Published var replyingToMessage: MessageModel?
     @Published var copiedMessageID: String?
@@ -23,6 +24,12 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var isStreaming: Bool = false
     @Published var errorMessage: String?
     @Published var contextCompressedNotice: String?
+
+    // Context window policy & compaction state
+    @Published var contextSummaryThreshold: Int = 32
+    @Published var contextCharThreshold: Int = 48000
+    @Published var contextKeepRecentWindow: Int = 12
+    @Published var isCompactingContext: Bool = false
 
     // Message collapse & live-processing auto-compression state
     @Published var collapsedMessageIDs: Set<String> = []
@@ -221,6 +228,7 @@ final class ThinkTankViewModel: ObservableObject {
             let loadedMessages = try await api.listMessages(conversationID: conv.id)
             guard !Task.isCancelled, selection == newSelection else { return }
             messages = loadedMessages
+            conversationLoadToken &+= 1
             activeStreamingTurnMessageIDs = Set(loadedMessages.filter(\.isProcessing).map(\.id))
             bypassAutoCompressMessageIDs.removeAll()
             syncStreamingState()
@@ -732,6 +740,14 @@ final class ThinkTankViewModel: ObservableObject {
             let before = env.data?.beforeRunes ?? 0
             let after = env.data?.afterRunes ?? 0
             let saved = max(0, before - after)
+            if let conv = currentConversation {
+                let updatedSummary = env.data?.summary ?? conv.rollingSummary
+                let updatedUpto = env.data?.summaryUptoMsgID ?? conv.summaryUptoMsgID
+                currentConversation = conv.updatingSummary(
+                    rollingSummary: updatedSummary,
+                    summaryUptoMsgID: updatedUpto
+                )
+            }
             if count > 0 && saved > 0 {
                 contextCompressedNotice = "上下文过长，已自动压缩较早的 \(count) 条消息（约压缩 \(saved) 字）"
             } else if saved > 0 {
@@ -1019,6 +1035,74 @@ final class ThinkTankViewModel: ObservableObject {
 
     // MARK: - Settings
 
+    var currentContextMetrics: ConversationContextMetrics {
+        ConversationContextMetrics.compute(
+            messages: messages,
+            conversation: currentConversation,
+            draftText: draftText,
+            summaryThreshold: contextSummaryThreshold,
+            charThreshold: contextCharThreshold,
+            keepRecentWindow: contextKeepRecentWindow
+        )
+    }
+
+    func compactCurrentConversation() async {
+        guard let api, let conv = currentConversation, !isCompactingContext else { return }
+        isCompactingContext = true
+        defer { isCompactingContext = false }
+        do {
+            let res = try await api.compactConversation(id: conv.id)
+            if res.compressed {
+                currentConversation = conv.updatingSummary(
+                    rollingSummary: res.rollingSummary,
+                    summaryUptoMsgID: res.summaryUptoMsgID
+                )
+                let saved = max(0, res.beforeRunes - res.afterRunes)
+                if saved > 0 {
+                    contextCompressedNotice = "已手动压缩较早的 \(res.compressedCount) 条消息（约释放 \(saved) 字上下文）"
+                } else {
+                    contextCompressedNotice = "已手动压缩较早的 \(res.compressedCount) 条消息并更新摘要"
+                }
+                await refreshGroups()
+            } else {
+                contextCompressedNotice = "当前未压缩消息较少（≤ 2 条），暂无需压缩"
+            }
+        } catch {
+            errorMessage = "手动压缩上下文失败: \(error.localizedDescription)"
+        }
+    }
+
+    func clearCurrentRollingSummary() async {
+        guard let api, let conv = currentConversation else { return }
+        do {
+            let updated = try await api.clearConversationSummary(id: conv.id)
+            currentConversation = updated
+            contextCompressedNotice = "已清空当前会话的早期摘要，上下文统计已重置"
+            await refreshGroups()
+        } catch {
+            errorMessage = "清空早期摘要失败: \(error.localizedDescription)"
+        }
+    }
+
+    func saveContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int) async {
+        let clampedMsg = max(4, min(200, summaryThreshold))
+        let clampedChar = max(2000, min(250000, charThreshold))
+        let clampedKeep = max(2, min(keepRecentWindow, clampedMsg - 1))
+        contextSummaryThreshold = clampedMsg
+        contextCharThreshold = clampedChar
+        contextKeepRecentWindow = clampedKeep
+        guard let api else { return }
+        do {
+            try await api.updateContextPolicy(
+                summaryThreshold: clampedMsg,
+                charThreshold: clampedChar,
+                keepRecentWindow: clampedKeep
+            )
+        } catch {
+            errorMessage = "保存上下文窗口设置失败: \(error.localizedDescription)"
+        }
+    }
+
     func loadSettings() async {
         guard let api else { return }
         do {
@@ -1030,6 +1114,15 @@ final class ThinkTankViewModel: ObservableObject {
             llmModel = s.llmModel.isEmpty ? (preset?.defaultModel ?? "") : s.llmModel
             hasAPIKey = s.hasAPIKey
             llmAPIKeyInput = ""
+            if let v = s.contextSummaryThreshold, v >= 4 {
+                contextSummaryThreshold = v
+            }
+            if let v = s.contextCharThreshold, v >= 2000 {
+                contextCharThreshold = v
+            }
+            if let v = s.contextKeepRecentWindow, v >= 2 {
+                contextKeepRecentWindow = min(v, max(2, contextSummaryThreshold - 1))
+            }
         } catch {
             errorMessage = "读取设置失败: \(error.localizedDescription)"
         }

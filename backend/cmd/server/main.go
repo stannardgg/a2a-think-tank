@@ -71,6 +71,7 @@ func main() {
 	llmProvider := llm.NewEinoProvider(settingRepo)
 	fileSvc := service.NewFileService(attRepo, diskStorage)
 	memorySvc := service.NewMemoryService(memRepo, convRepo, msgRepo, llmProvider)
+	memorySvc.SetSettingRepo(settingRepo)
 	harnessRegistry := harness.NewRegistry()
 	approvalMgr := harness.NewApprovalManager()
 	harnessRunner := harness.NewRunner(harnessRegistry, approvalMgr, toolExecRepo, llmProvider, fileSvc.Upload)

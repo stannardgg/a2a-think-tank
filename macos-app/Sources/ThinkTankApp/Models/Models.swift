@@ -335,6 +335,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
     let groupMode: String
     let moderatorAgentID: String?
     let rollingSummary: String?
+    let summaryUptoMsgID: String?
     let members: [ConversationMemberModel]?
 
     enum CodingKeys: String, CodingKey {
@@ -343,6 +344,29 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         case groupMode = "group_mode"
         case moderatorAgentID = "moderator_agent_id"
         case rollingSummary = "rolling_summary"
+        case summaryUptoMsgID = "summary_upto_msg_id"
+    }
+
+    init(
+        id: String,
+        type: String,
+        title: String,
+        workingDir: String,
+        groupMode: String,
+        moderatorAgentID: String?,
+        rollingSummary: String?,
+        summaryUptoMsgID: String?,
+        members: [ConversationMemberModel]?
+    ) {
+        self.id = id
+        self.type = type
+        self.title = title
+        self.workingDir = workingDir
+        self.groupMode = groupMode
+        self.moderatorAgentID = moderatorAgentID
+        self.rollingSummary = rollingSummary
+        self.summaryUptoMsgID = summaryUptoMsgID
+        self.members = members
     }
 
     init(from decoder: Decoder) throws {
@@ -354,7 +378,22 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         groupMode = try c.decodeIfPresent(String.self, forKey: .groupMode) ?? "broadcast"
         moderatorAgentID = try c.decodeIfPresent(String.self, forKey: .moderatorAgentID)
         rollingSummary = try c.decodeIfPresent(String.self, forKey: .rollingSummary)
+        summaryUptoMsgID = try c.decodeIfPresent(String.self, forKey: .summaryUptoMsgID)
         members = try c.decodeIfPresent([ConversationMemberModel].self, forKey: .members)
+    }
+
+    func updatingSummary(rollingSummary: String?, summaryUptoMsgID: String?) -> ConversationModel {
+        ConversationModel(
+            id: id,
+            type: type,
+            title: title,
+            workingDir: workingDir,
+            groupMode: groupMode,
+            moderatorAgentID: moderatorAgentID,
+            rollingSummary: rollingSummary,
+            summaryUptoMsgID: summaryUptoMsgID,
+            members: members
+        )
     }
 
     var isGroup: Bool {
@@ -1353,12 +1392,186 @@ struct AppSettingsResponse: Codable, Sendable {
     let llmBaseURL: String
     let llmModel: String
     let hasAPIKey: Bool
+    let contextSummaryThreshold: Int?
+    let contextCharThreshold: Int?
+    let contextKeepRecentWindow: Int?
 
     enum CodingKeys: String, CodingKey {
         case llmProvider = "llm_provider"
         case llmBaseURL = "llm_base_url"
         case llmModel = "llm_model"
         case hasAPIKey = "has_api_key"
+        case contextSummaryThreshold = "context_summary_threshold"
+        case contextCharThreshold = "context_char_threshold"
+        case contextKeepRecentWindow = "context_keep_recent_window"
+    }
+}
+
+struct CompactConversationResponse: Codable, Sendable {
+    let compressed: Bool
+    let compressedCount: Int
+    let beforeRunes: Int
+    let afterRunes: Int
+    let rollingSummary: String
+    let summaryUptoMsgID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case compressed
+        case compressedCount = "compressed_count"
+        case beforeRunes = "before_runes"
+        case afterRunes = "after_runes"
+        case rollingSummary = "rolling_summary"
+        case summaryUptoMsgID = "summary_upto_msg_id"
+    }
+}
+
+enum ContextStrengthLevel: Sendable {
+    case low
+    case medium
+    case high
+
+    var label: String {
+        switch self {
+        case .low: return "充裕"
+        case .medium: return "偏高"
+        case .high: return "接近上限"
+        }
+    }
+}
+
+struct ConversationContextMetrics: Sendable {
+    let totalMessageCount: Int
+    let uncompressedMessageCount: Int
+    let compressedMessageCount: Int
+    let activeCharCount: Int
+    let summaryCharCount: Int
+    let draftCharCount: Int
+    let estimatedTokens: Int
+    let summaryThreshold: Int
+    let charThreshold: Int
+    let keepRecentWindow: Int
+    let hasRollingSummary: Bool
+
+    var messageRatio: Double {
+        guard summaryThreshold > 0 else { return 0 }
+        return Double(uncompressedMessageCount) / Double(summaryThreshold)
+    }
+
+    var charRatio: Double {
+        guard charThreshold > 0 else { return 0 }
+        return Double(activeCharCount + draftCharCount) / Double(charThreshold)
+    }
+
+    var rawRatio: Double {
+        max(messageRatio, charRatio)
+    }
+
+    var clampedRatio: Double {
+        min(max(rawRatio, 0), 1)
+    }
+
+    var percent: Int {
+        Int((rawRatio * 100).rounded())
+    }
+
+    var level: ContextStrengthLevel {
+        if rawRatio >= 0.85 { return .high }
+        if rawRatio >= 0.60 { return .medium }
+        return .low
+    }
+
+    var canCompactNow: Bool {
+        uncompressedMessageCount > 2
+    }
+
+    static func compute(
+        messages: [MessageModel],
+        conversation: ConversationModel?,
+        draftText: String,
+        summaryThreshold: Int,
+        charThreshold: Int,
+        keepRecentWindow: Int
+    ) -> ConversationContextMetrics {
+        let safeMsgLimit = max(4, summaryThreshold)
+        let safeCharLimit = max(2000, charThreshold)
+        let safeKeep = max(2, min(keepRecentWindow, safeMsgLimit - 1))
+
+        var startIndex = 0
+        if let uptoID = conversation?.summaryUptoMsgID, !uptoID.isEmpty,
+           let idx = messages.firstIndex(where: { $0.id == uptoID }) {
+            startIndex = idx + 1
+        }
+        let compressedCount = min(startIndex, messages.count)
+        let activeMessages = startIndex < messages.count ? Array(messages[startIndex...]) : []
+
+        var activeChars = 0
+        var cjkCount = 0
+        var otherCount = 0
+
+        func countText(_ text: String) {
+            for scalar in text.unicodeScalars {
+                activeChars += 1
+                let v = scalar.value
+                if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
+                    cjkCount += 1
+                } else {
+                    otherCount += 1
+                }
+            }
+        }
+
+        for msg in activeMessages {
+            countText(msg.displayText)
+        }
+
+        let summaryText = (conversation?.rollingSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryChars = summaryText.count
+        var summaryTokens = 0
+        if !summaryText.isEmpty {
+            var sCJK = 0
+            var sOther = 0
+            for scalar in summaryText.unicodeScalars {
+                let v = scalar.value
+                if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
+                    sCJK += 1
+                } else {
+                    sOther += 1
+                }
+            }
+            summaryTokens = Int((Double(sCJK) * 0.65 + Double(sOther) * 0.25).rounded())
+        }
+
+        let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftChars = trimmedDraft.count
+        var draftTokens = 0
+        if !trimmedDraft.isEmpty {
+            var dCJK = 0
+            var dOther = 0
+            for scalar in trimmedDraft.unicodeScalars {
+                let v = scalar.value
+                if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
+                    dCJK += 1
+                } else {
+                    dOther += 1
+                }
+            }
+            draftTokens = Int((Double(dCJK) * 0.65 + Double(dOther) * 0.25).rounded())
+        }
+
+        let activeTokens = Int((Double(cjkCount) * 0.65 + Double(otherCount) * 0.25).rounded())
+        return ConversationContextMetrics(
+            totalMessageCount: messages.count,
+            uncompressedMessageCount: activeMessages.count,
+            compressedMessageCount: compressedCount,
+            activeCharCount: activeChars,
+            summaryCharCount: summaryChars,
+            draftCharCount: draftChars,
+            estimatedTokens: activeTokens + summaryTokens + draftTokens,
+            summaryThreshold: safeMsgLimit,
+            charThreshold: safeCharLimit,
+            keepRecentWindow: safeKeep,
+            hasRollingSummary: !summaryText.isEmpty
+        )
     }
 }
 
@@ -1402,6 +1615,7 @@ struct WSEventPayload: Codable, Sendable {
     let compressedCount: Int?
     let beforeRunes: Int?
     let afterRunes: Int?
+    let summaryUptoMsgID: String?
 
     enum CodingKeys: String, CodingKey {
         case delta, status, error, kind, summary, output, finding, reason, mode
@@ -1429,6 +1643,7 @@ struct WSEventPayload: Codable, Sendable {
         case compressedCount = "compressed_count"
         case beforeRunes = "before_runes"
         case afterRunes = "after_runes"
+        case summaryUptoMsgID = "summary_upto_msg_id"
     }
 
     func asQAGovernanceEvent() -> QAGovernanceEventModel? {

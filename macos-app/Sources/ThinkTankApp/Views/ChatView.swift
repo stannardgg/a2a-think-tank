@@ -8,6 +8,12 @@ final class ChatComposerUIState: ObservableObject {
     @Published var isComposerAreaDropTargeted: Bool = false
     @Published var isTextInputDropTargeted: Bool = false
     @Published var isComposerFocused: Bool = false
+    @Published var showContextPopover: Bool = false
+    @Published var draftSummaryThreshold: Int = 32
+    @Published var draftCharThreshold: Int = 48000
+    @Published var draftKeepRecentWindow: Int = 12
+    var initialScrollTask: Task<Void, Never>?
+    var lastLoadedToken: Int = -1
 
     var isComposerDropTargeted: Bool {
         isComposerAreaDropTargeted || isTextInputDropTargeted
@@ -21,6 +27,8 @@ final class ChatComposerUIState: ObservableObject {
 }
 
 struct ChatView: View {
+    private static let bottomAnchorID = "chat-bottom-anchor"
+
     @ObservedObject var vm: ThinkTankViewModel
     let conversation: ConversationModel
     @StateObject private var composerUI = ChatComposerUIState()
@@ -681,17 +689,65 @@ struct ChatView: View {
                             )
                             .id(msg.id)
                         }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.bottomAnchorID)
                     }
                 }
                 .padding(16)
             }
-            .onChange(of: vm.messages.last?.contentVersion) { _, _ in
-                if let lastID = vm.messages.last?.id {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
-                }
+            .onAppear {
+                scheduleInitialScrollToBottom(proxy: proxy)
             }
+            .onDisappear {
+                composerUI.initialScrollTask?.cancel()
+                composerUI.initialScrollTask = nil
+            }
+            .onChange(of: vm.conversationLoadToken) { _, _ in
+                scheduleInitialScrollToBottom(proxy: proxy)
+            }
+            .onChange(of: vm.messages.last?.id) { _, newID in
+                guard newID != nil, vm.conversationLoadToken == composerUI.lastLoadedToken else { return }
+                scrollToLatestMessage(proxy: proxy, animated: true)
+            }
+            .onChange(of: vm.messages.last?.contentVersion) { _, _ in
+                guard !vm.messages.isEmpty, vm.conversationLoadToken == composerUI.lastLoadedToken else { return }
+                scrollToLatestMessage(proxy: proxy, animated: true)
+            }
+        }
+    }
+
+    private func scrollToLatestMessage(proxy: ScrollViewProxy, animated: Bool) {
+        guard !vm.messages.isEmpty else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+        }
+    }
+
+    private func scheduleInitialScrollToBottom(proxy: ScrollViewProxy) {
+        composerUI.initialScrollTask?.cancel()
+        let token = vm.conversationLoadToken
+        composerUI.lastLoadedToken = token
+        guard !vm.messages.isEmpty else { return }
+
+        scrollToLatestMessage(proxy: proxy, animated: false)
+        composerUI.initialScrollTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, vm.conversationLoadToken == token, !vm.messages.isEmpty else { return }
+            scrollToLatestMessage(proxy: proxy, animated: false)
+
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, vm.conversationLoadToken == token, !vm.messages.isEmpty else { return }
+            scrollToLatestMessage(proxy: proxy, animated: false)
+
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, vm.conversationLoadToken == token, !vm.messages.isEmpty else { return }
+            scrollToLatestMessage(proxy: proxy, animated: false)
         }
     }
 
@@ -1062,9 +1118,282 @@ struct ChatView: View {
                 .help("清除自定义目录，恢复默认操作空间")
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+
+            contextStrengthPill
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func contextStrengthColor(_ level: ContextStrengthLevel) -> Color {
+        switch level {
+        case .low: return .green
+        case .medium: return .orange
+        case .high: return .red
+        }
+    }
+
+    private func formatCompactNumber(_ n: Int) -> String {
+        if n >= 10000 {
+            return String(format: "%.1fk", Double(n) / 1000.0)
+        }
+        if n >= 1000 {
+            return String(format: "%.1fk", Double(n) / 1000.0)
+        }
+        return "\(n)"
+    }
+
+    private var contextStrengthPill: some View {
+        let metrics = vm.currentContextMetrics
+        let tint = contextStrengthColor(metrics.level)
+
+        return Button {
+            composerUI.draftSummaryThreshold = vm.contextSummaryThreshold
+            composerUI.draftCharThreshold = vm.contextCharThreshold
+            composerUI.draftKeepRecentWindow = vm.contextKeepRecentWindow
+            composerUI.showContextPopover.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 6, height: 6)
+
+                Text("上下文 \(metrics.percent)%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.primary)
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(width: 44, height: 5)
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(4, 44 * metrics.clampedRatio), height: 5)
+                }
+
+                Text("\(metrics.uncompressedMessageCount)/\(metrics.summaryThreshold)条 · ~\(formatCompactNumber(metrics.estimatedTokens)) tok")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if vm.isCompactingContext {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(tint.opacity(metrics.level == .low ? 0.08 : 0.13))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(tint.opacity(0.32), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel("上下文强度 \(metrics.percent)%，点击控制上下文窗口")
+        .help("当前对话上下文强度：\(metrics.percent)%（\(metrics.level.label)）\n未压缩消息：\(metrics.uncompressedMessageCount)/\(metrics.summaryThreshold) 条，活跃字数：\(metrics.activeCharCount)/\(metrics.charThreshold) 字\n点击调整上下文窗口或手动压缩")
+        .popover(isPresented: $composerUI.showContextPopover, arrowEdge: .top) {
+            contextControlPopover(metrics: metrics)
+        }
+    }
+
+    private func contextControlPopover(metrics: ConversationContextMetrics) -> some View {
+        let tint = contextStrengthColor(metrics.level)
+        let presets: [(title: String, msg: Int, chars: Int, keep: Int)] = [
+            ("紧凑", 16, 16000, 6),
+            ("均衡", 32, 48000, 12),
+            ("长窗口", 50, 100000, 18),
+            ("超长", 80, 200000, 24),
+        ]
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("上下文窗口控制", systemImage: "gauge.with.needle")
+                    .font(.headline)
+                Spacer()
+                Text("\(metrics.percent)% · \(metrics.level.label)")
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(tint.opacity(0.14), in: Capsule())
+            }
+
+            ProgressView(value: metrics.clampedRatio)
+                .tint(tint)
+
+            VStack(spacing: 6) {
+                HStack {
+                    Text("活跃未压缩消息")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(metrics.uncompressedMessageCount) / \(metrics.summaryThreshold) 条")
+                        .font(.caption.monospacedDigit())
+                }
+                HStack {
+                    Text("活跃字符 / 估算 Token")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(metrics.activeCharCount) / \(metrics.charThreshold) 字 · ~\(metrics.estimatedTokens) tok")
+                        .font(.caption.monospacedDigit())
+                }
+                HStack {
+                    Text("已压缩历史消息")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(metrics.compressedMessageCount > 0 ? "\(metrics.compressedMessageCount) 条（摘要 \(metrics.summaryCharCount) 字）" : "暂无")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(metrics.compressedMessageCount > 0 ? .primary : .secondary)
+                }
+            }
+            .padding(10)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await vm.compactCurrentConversation() }
+                } label: {
+                    if vm.isCompactingContext {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("压缩中…")
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        Label("立即压缩上下文", systemImage: "arrow.down.right.and.arrow.up.left")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!metrics.canCompactNow || vm.isCompactingContext)
+
+                if metrics.hasRollingSummary {
+                    Button(role: .destructive) {
+                        Task { await vm.clearCurrentRollingSummary() }
+                    } label: {
+                        Label("清空摘要", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.isCompactingContext)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("窗口预算预设")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    ForEach(presets, id: \.title) { p in
+                        let isSelected = composerUI.draftSummaryThreshold == p.msg &&
+                            composerUI.draftCharThreshold == p.chars &&
+                            composerUI.draftKeepRecentWindow == p.keep
+                        Button {
+                            composerUI.draftSummaryThreshold = p.msg
+                            composerUI.draftCharThreshold = p.chars
+                            composerUI.draftKeepRecentWindow = p.keep
+                        } label: {
+                            Text(p.title)
+                                .font(.caption)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isSelected ? .accentColor : .secondary)
+                        .controlSize(.small)
+                    }
+                }
+
+                VStack(spacing: 6) {
+                    Stepper(
+                        value: $composerUI.draftSummaryThreshold,
+                        in: 4...200,
+                        step: 4
+                    ) {
+                        HStack {
+                            Text("自动压缩消息阈值")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(composerUI.draftSummaryThreshold) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Stepper(
+                        value: $composerUI.draftCharThreshold,
+                        in: 2000...250000,
+                        step: 4000
+                    ) {
+                        HStack {
+                            Text("自动压缩字符预算")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(composerUI.draftCharThreshold) 字")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Stepper(
+                        value: $composerUI.draftKeepRecentWindow,
+                        in: 2...max(2, composerUI.draftSummaryThreshold - 1),
+                        step: 2
+                    ) {
+                        HStack {
+                            Text("压缩后保留最近")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(min(composerUI.draftKeepRecentWindow, max(2, composerUI.draftSummaryThreshold - 1))) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .controlSize(.small)
+
+                HStack {
+                    Text("超出阈值后自动将早期对话压缩为摘要")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("应用设置") {
+                        let keep = min(composerUI.draftKeepRecentWindow, max(2, composerUI.draftSummaryThreshold - 1))
+                        composerUI.draftKeepRecentWindow = keep
+                        Task {
+                            await vm.saveContextPolicy(
+                                summaryThreshold: composerUI.draftSummaryThreshold,
+                                charThreshold: composerUI.draftCharThreshold,
+                                keepRecentWindow: keep
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(
+                        composerUI.draftSummaryThreshold == vm.contextSummaryThreshold &&
+                        composerUI.draftCharThreshold == vm.contextCharThreshold &&
+                        min(composerUI.draftKeepRecentWindow, max(2, composerUI.draftSummaryThreshold - 1)) == vm.contextKeepRecentWindow
+                    )
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
     }
 
     private func abbreviatedPath(_ path: String) -> String {
