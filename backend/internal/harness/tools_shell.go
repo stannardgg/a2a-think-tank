@@ -204,10 +204,14 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 		shellBin = "/bin/sh"
 	}
 
-	cmd := exec.Command(shellBin, "-lc", command)
+	// Run without a login shell: "-lc" would source ~/.zprofile & co., adding startup latency,
+	// surprise PATH mutations and side effects unrelated to the requested command.
+	cmd := exec.Command(shellBin, "-c", command)
 	cmd.Dir = workDir
 	cmd.Env = sanitizedShellEnv(execCtx.EnvVars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Bound how long Wait can block on inherited stdio pipes after the process is killed.
+	cmd.WaitDelay = 2 * time.Second
 
 	buf := newCappedBuffer(shellCaptureLimitBytes)
 	cmd.Stdout = buf

@@ -73,11 +73,12 @@ func (s *ChatService) BranchConversation(ctx context.Context, conversationID str
 	}
 
 	newConv := &domain.Conversation{
-		ID:         domain.NewID("conv_"),
-		Type:       domain.ConversationTypeDirect,
-		Title:      title,
-		WorkingDir: sourceConv.WorkingDir,
-		GroupMode:  domain.GroupModeBroadcast,
+		ID:                   domain.NewID("conv_"),
+		Type:                 domain.ConversationTypeDirect,
+		Title:                title,
+		WorkingDir:           sourceConv.WorkingDir,
+		GroupMode:            domain.GroupModeBroadcast,
+		ParentConversationID: &sourceConv.ID,
 	}
 	member := &domain.ConversationMember{
 		ID:             domain.NewID("mem_"),
@@ -326,12 +327,16 @@ func (s *ChatService) ListMessagesPage(ctx context.Context, conversationID strin
 			return page, nil
 		}
 		s.cache.RecordMiss()
-		if _, err := s.warmConversationCache(ctx, conversationID); err != nil {
-			return nil, err
-		}
-		if page, ok := s.cache.GetOffsetWindow(conversationID, limit, offset); ok {
-			page.CacheHit = false
-			return page, nil
+		// Only warm the tail once: if the tail is already loaded but offset pagination falls
+		// outside it, re-warming would just churn the cache on every poll. Go straight to SQLite.
+		if !s.cache.HasTailLoaded(conversationID) {
+			if _, err := s.warmConversationCache(ctx, conversationID); err != nil {
+				return nil, err
+			}
+			if page, ok := s.cache.GetOffsetWindow(conversationID, limit, offset); ok {
+				page.CacheHit = false
+				return page, nil
+			}
 		}
 	}
 	if err := s.EnsureConversationExists(ctx, conversationID); err != nil {
@@ -463,22 +468,60 @@ func (s *ChatService) BuildConversationContext(ctx context.Context, conversation
 		return nil, nil
 	}
 
-	var msgs []domain.Message
-	if conv.SummaryUptoMsgID != nil && strings.TrimSpace(*conv.SummaryUptoMsgID) != "" {
-		after, _, afterErr := s.msgRepo.ListAfterMessage(ctx, conversationID, *conv.SummaryUptoMsgID, domain.MaxPageLimit)
-		if afterErr != nil {
-			if !errors.Is(afterErr, repository.ErrNotFound) {
-				return nil, afterErr
+	watermark := ""
+	if conv.SummaryUptoMsgID != nil {
+		watermark = strings.TrimSpace(*conv.SummaryUptoMsgID)
+	}
+	windowSize := maxMessages + 10
+	if windowSize > domain.MaxPageLimit {
+		windowSize = domain.MaxPageLimit
+	}
+
+	// Prefer the newest window (served from the conversation cache when warm) so long
+	// conversations never hand the model the oldest 200 messages after the watermark.
+	var window []domain.Message
+	if s.cache != nil {
+		if page, ok := s.cache.GetLatestWindow(conversationID, windowSize); ok && page != nil {
+			window = page.Items
+		} else if _, err := s.warmConversationCache(ctx, conversationID); err == nil {
+			if page, ok := s.cache.GetLatestWindow(conversationID, windowSize); ok && page != nil {
+				window = page.Items
 			}
-		} else {
-			msgs = after
 		}
-	} else {
-		latest, _, latestErr := s.msgRepo.ListLatestByConversation(ctx, conversationID, maxMessages+10)
+	}
+	if window == nil {
+		latest, _, latestErr := s.msgRepo.ListLatestByConversation(ctx, conversationID, windowSize)
 		if latestErr != nil {
 			return nil, latestErr
 		}
-		msgs = latest
+		window = latest
+	}
+
+	var msgs []domain.Message
+	if watermark != "" {
+		idx := -1
+		for i := range window {
+			if window[i].ID == watermark {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			msgs = window[idx+1:]
+		} else {
+			// Watermark fell out of the latest window: fall back to the post-watermark query,
+			// keeping only the newest maxMessages entries if it spans more than one page.
+			after, _, afterErr := s.msgRepo.ListAfterMessage(ctx, conversationID, watermark, domain.MaxPageLimit)
+			if afterErr != nil && !errors.Is(afterErr, repository.ErrNotFound) {
+				return nil, afterErr
+			}
+			if len(after) > windowSize {
+				after = after[len(after)-windowSize:]
+			}
+			msgs = after
+		}
+	} else {
+		msgs = window
 	}
 
 	out := make([]domain.LLMMessage, 0, len(msgs)+1)
@@ -541,4 +584,68 @@ func (s *ChatService) ListTaskRuns(ctx context.Context, conversationID string, l
 		return nil, err
 	}
 	return s.runRepo.ListByConversation(ctx, conversationID, limit)
+}
+
+// ClearConversationContext clears all persisted messages, FTS entries, task runs, and rolling summary
+// for a conversation while preserving the conversation and its members, and rotates each member's
+// A2A context ID so subsequent turns start from a completely clean context.
+func (s *ChatService) ClearConversationContext(ctx context.Context, conversationID string) (*domain.Conversation, error) {
+	conv, err := s.convRepo.GetByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Stop any active agent streams / group dispatches before clearing persisted messages.
+	_ = s.CancelAllInConversation(ctx, conversationID)
+
+	var deletedCount int64
+	if err := s.convRepo.Transaction(ctx, func(tx *gorm.DB) error {
+		txConv := s.convRepo.WithTx(tx)
+		txMsg := s.msgRepo.WithTx(tx)
+		txRun := s.runRepo.WithTx(tx)
+
+		// Detach message-bound attachments so GC can reclaim them safely without dangling references.
+		if err := tx.Model(&domain.Attachment{}).
+			Where("message_id IN (SELECT id FROM messages WHERE conversation_id = ?)", conversationID).
+			Update("message_id", nil).Error; err != nil {
+			return err
+		}
+		if err := txRun.DeleteByConversation(ctx, conversationID); err != nil {
+			return err
+		}
+		n, err := txMsg.DeleteByConversation(ctx, conversationID)
+		if err != nil {
+			return err
+		}
+		deletedCount = n
+
+		conv.RollingSummary = ""
+		conv.SummaryUptoMsgID = nil
+		conv.UpdatedAt = time.Now()
+		if err := txConv.Update(ctx, conv); err != nil {
+			return err
+		}
+		for _, member := range conv.Members {
+			if err := txConv.UpdateMemberContextID(ctx, member.ID, a2a.NewContextID()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if s.cache != nil {
+		s.cache.InvalidateConversation(conversationID)
+	}
+
+	s.publish(conversationID, domain.StreamEnvelope{
+		Event:          "context.cleared",
+		ConversationID: conversationID,
+		Data: map[string]any{
+			"deleted_messages": deletedCount,
+		},
+	})
+
+	return s.convRepo.GetByID(ctx, conversationID)
 }

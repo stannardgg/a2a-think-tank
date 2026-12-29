@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
@@ -17,19 +18,22 @@ import (
 // SQLite tuning applied on every pooled connection via DSN parameters.
 const (
 	// readerPoolSize is the number of concurrent read-only connections in WAL mode.
-	readerPoolSize = 6
+	readerPoolSize = 4
 	// searchBackfillBatchSize bounds memory and write-lock duration while reindexing legacy messages.
 	searchBackfillBatchSize = 500
 )
 
 // sqliteDSN builds the go-sqlite3 DSN with performance pragmas applied per connection.
 func sqliteDSN(dbPath string, readOnly bool) string {
+	// Readers keep a small page cache (8MB) since they are pooled and mostly serve point
+	// lookups/tail scans; the single writer keeps the larger cache for compaction workloads.
+	cacheSizeKB := 8000
 	params := []string{
 		"_busy_timeout=10000",
 		"_foreign_keys=on",
 		"_synchronous=NORMAL",
 		"_temp_store=MEMORY",
-		"_cache_size=-64000",
+		fmt.Sprintf("_cache_size=-%d", cacheSizeKB),
 		"_mmap_size=268435456",
 	}
 	if readOnly {
@@ -95,6 +99,7 @@ func CloseSQLite(db *gorm.DB) error {
 	if db == nil {
 		return nil
 	}
+	searchBackfillWG.Wait()
 	if pool, ok := db.ConnPool.(*rwConnPool); ok && pool != nil {
 		return pool.Close()
 	}
@@ -176,6 +181,8 @@ func autoMigrate(db *gorm.DB) error {
 		&domain.QARunRecord{},
 		&domain.TokenUsageRecord{},
 		&domain.TokenUsageRollup{},
+		&domain.ScheduledAgentTask{},
+		&domain.ScheduledAgentRun{},
 	); err != nil {
 		return fmt.Errorf("auto migrate tables: %w", err)
 	}
@@ -187,15 +194,15 @@ func autoMigrate(db *gorm.DB) error {
 	`).Error; err != nil {
 		slog.Warn("composite message index skipped", "error", err)
 	}
+	for _, stmt := range additionalIndexStatements {
+		if err := db.Exec(stmt).Error; err != nil {
+			slog.Warn("supplementary index skipped", "sql", stmt, "error", err)
+		}
+	}
 
-	// Best-effort FTS5 virtual table for long-term memory keyword search.
-	// Requires building with FTS5 support on mattn/go-sqlite3.
-	if err := db.Exec(`
-		CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-			memory_id UNINDEXED,
-			content
-		);
-	`).Error; err != nil {
+	// Best-effort FTS5 virtual table for long-term memory keyword search, using the trigram
+	// tokenizer so CJK substrings work with MATCH instead of LIKE scans.
+	if err := ensureMemoriesFTS(db); err != nil {
 		slog.Warn("FTS5 virtual table skipped; build with FTS5 support to enable", "error", err)
 	}
 
@@ -205,16 +212,81 @@ func autoMigrate(db *gorm.DB) error {
 		slog.Warn("messages_fts virtual table skipped", "error", err)
 	}
 
-	// Backfill search_text / FTS index for legacy rows in bounded, transactional batches.
-	if err := backfillMessageSearchIndex(db); err != nil {
-		slog.Warn("message search backfill warning", "error", err)
-	}
+	// Backfill search_text / FTS index for legacy rows after startup returns so large message
+	// tables (thousands of rows) never delay the HTTP server from becoming ready.
+	startBackgroundSearchBackfill(db)
 
 	// Materialize token usage aggregates from legacy raw records when rollups are absent.
 	if err := backfillTokenUsageRollups(db); err != nil {
 		slog.Warn("token usage rollup backfill warning", "error", err)
 	}
 
+	return nil
+}
+
+// additionalIndexStatements are secondary indexes added after the core schema migration.
+var additionalIndexStatements = []string{
+	`CREATE INDEX IF NOT EXISTS idx_messages_search_index_version ON messages (search_index_version)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_status ON messages (status)`,
+	`CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs (status)`,
+	`CREATE INDEX IF NOT EXISTS idx_scheduled_agent_runs_status ON scheduled_agent_runs (status)`,
+	`CREATE INDEX IF NOT EXISTS idx_tool_executions_attachment_id ON tool_executions (attachment_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments (created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_tool_executions_conv_created ON tool_executions (conversation_id, created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_token_usage_records_conv_created ON token_usage_records (conversation_id, created_at)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_members_conv_agent ON conversation_members (conversation_id, agent_id)`,
+}
+
+var searchBackfillWG sync.WaitGroup
+
+// WaitForSearchBackfill blocks until any background FTS backfill started by OpenSQLite completes.
+func WaitForSearchBackfill() { searchBackfillWG.Wait() }
+
+func startBackgroundSearchBackfill(db *gorm.DB) {
+	searchBackfillWG.Add(1)
+	go func() {
+		defer searchBackfillWG.Done()
+		if err := backfillMessageSearchIndex(db); err != nil {
+			slog.Warn("message search backfill warning", "error", err)
+		}
+	}()
+}
+
+// ensureMemoriesFTS (re)creates the trigram-tokenized memories_fts table when missing or when
+// an older non-trigram schema is detected, then repopulates it from the memories table.
+func ensureMemoriesFTS(db *gorm.DB) error {
+	var existingSQL string
+	row := db.Raw(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'`).Row()
+	needsRebuild := false
+	if err := row.Scan(&existingSQL); err == nil && existingSQL != "" && !strings.Contains(strings.ToLower(existingSQL), "trigram") {
+		if err := db.Exec("DROP TABLE memories_fts").Error; err != nil {
+			return err
+		}
+		needsRebuild = true
+	}
+	if err := db.Exec(`
+		CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+			memory_id UNINDEXED,
+			content,
+			tokenize='trigram'
+		);
+	`).Error; err != nil {
+		return err
+	}
+	if needsRebuild {
+		var rows []struct {
+			ID      string
+			Content string
+		}
+		if err := db.Model(&domain.Memory{}).Select("id, content").Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if err := db.Exec("INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)", r.ID, r.Content).Error; err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

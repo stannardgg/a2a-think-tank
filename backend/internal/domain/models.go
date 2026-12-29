@@ -171,6 +171,8 @@ type Conversation struct {
 	GroupPolicy      string           `gorm:"type:text" json:"group_policy"`
 	RollingSummary   string           `gorm:"type:text" json:"rolling_summary"`
 	SummaryUptoMsgID *string          `gorm:"type:text" json:"summary_upto_msg_id,omitempty"`
+	// ParentConversationID links a branched conversation back to its source conversation.
+	ParentConversationID *string      `gorm:"type:text;index" json:"parent_conversation_id,omitempty"`
 	CreatedAt        time.Time        `json:"created_at"`
 	UpdatedAt        time.Time        `json:"updated_at"`
 	DeletedAt        gorm.DeletedAt   `gorm:"index" json:"-"`
@@ -480,6 +482,111 @@ const (
 	TokenUsageScopeConversation = "conversation"
 	TokenUsageScopeTaskRun      = "task_run"
 )
+
+// ScheduledTaskKind classifies what a scheduled agent executes when triggered.
+type ScheduledTaskKind string
+
+const (
+	ScheduledTaskKindSandboxCleanup ScheduledTaskKind = "sandbox_cache_cleanup"
+	ScheduledTaskKindAgentPrompt    ScheduledTaskKind = "agent_prompt"
+)
+
+// ScheduledScheduleType defines how a scheduled agent calculates its next run time.
+type ScheduledScheduleType string
+
+const (
+	ScheduledScheduleInterval ScheduledScheduleType = "interval"
+	ScheduledScheduleDaily    ScheduledScheduleType = "daily"
+)
+
+// SandboxCleanupTaskConfig configures the retention window and cleanup targets for a
+// sandbox_cache_cleanup scheduled agent task.
+type SandboxCleanupTaskConfig struct {
+	SandboxMaxAgeHours          int  `json:"sandbox_max_age_hours"`
+	CleanTempSandboxes          bool `json:"clean_temp_sandboxes"`
+	CleanOrphanTempFiles        bool `json:"clean_orphan_temp_files"`
+	CleanUnboundAttachments     bool `json:"clean_unbound_attachments"`
+	CleanDeletedConvAttachments bool `json:"clean_deleted_conversation_attachments"`
+	UnboundAttachmentMaxAgeHrs  int  `json:"unbound_attachment_max_age_hours"`
+	ForceAll                    bool `json:"force_all"`
+}
+
+// DefaultSandboxCleanupTaskConfig returns conservative defaults for scheduled sandbox cache cleanup.
+func DefaultSandboxCleanupTaskConfig() SandboxCleanupTaskConfig {
+	return SandboxCleanupTaskConfig{
+		SandboxMaxAgeHours:          24,
+		CleanTempSandboxes:          true,
+		CleanOrphanTempFiles:        true,
+		CleanUnboundAttachments:     true,
+		CleanDeletedConvAttachments: true,
+		UnboundAttachmentMaxAgeHrs:  24,
+		ForceAll:                    false,
+	}
+}
+
+// Normalize clamps out-of-range values to safe bounds.
+func (c SandboxCleanupTaskConfig) Normalize() SandboxCleanupTaskConfig {
+	out := c
+	if out.SandboxMaxAgeHours < 0 {
+		out.SandboxMaxAgeHours = 24
+	}
+	if out.SandboxMaxAgeHours > 365*24 {
+		out.SandboxMaxAgeHours = 365 * 24
+	}
+	if out.UnboundAttachmentMaxAgeHrs <= 0 {
+		out.UnboundAttachmentMaxAgeHrs = 24
+	}
+	if out.UnboundAttachmentMaxAgeHrs > 720 {
+		out.UnboundAttachmentMaxAgeHrs = 720
+	}
+	return out
+}
+
+// ScheduledAgentTask persists a recurring scheduled agent job (such as scheduled sandbox cache cleanup).
+type ScheduledAgentTask struct {
+	ID              string                `gorm:"primaryKey;type:text" json:"id"`
+	PresetKey       string                `gorm:"type:text;index" json:"preset_key,omitempty"`
+	Name            string                `gorm:"type:text;not null" json:"name"`
+	Description     string                `gorm:"type:text" json:"description"`
+	AgentID         string                `gorm:"type:text;index" json:"agent_id"`
+	ConversationID  string                `gorm:"type:text;index" json:"conversation_id,omitempty"`
+	TaskKind        ScheduledTaskKind     `gorm:"type:text;not null;default:sandbox_cache_cleanup" json:"task_kind"`
+	Enabled         bool                  `gorm:"not null;default:true" json:"enabled"`
+	ScheduleType    ScheduledScheduleType `gorm:"type:text;not null;default:interval" json:"schedule_type"`
+	IntervalMinutes int                   `gorm:"not null;default:60" json:"interval_minutes"`
+	DailyTime       string                `gorm:"type:text;default:'03:00'" json:"daily_time"`
+	Prompt          string                `gorm:"type:text" json:"prompt,omitempty"`
+	ConfigJSON      string                `gorm:"type:text" json:"config_json,omitempty"`
+	PostToChat      bool                  `gorm:"not null;default:true" json:"post_to_chat"`
+	LastRunAt       *time.Time            `json:"last_run_at,omitempty"`
+	NextRunAt       *time.Time            `json:"next_run_at,omitempty"`
+	LastStatus      string                `gorm:"type:text" json:"last_status,omitempty"`
+	LastSummary     string                `gorm:"type:text" json:"last_summary,omitempty"`
+	LastError       string                `gorm:"type:text" json:"last_error,omitempty"`
+	LastBytesFreed  int64                 `gorm:"not null;default:0" json:"last_bytes_freed"`
+	TotalRuns       int64                 `gorm:"not null;default:0" json:"total_runs"`
+	TotalBytesFreed int64                 `gorm:"not null;default:0" json:"total_bytes_freed"`
+	CreatedAt       time.Time             `json:"created_at"`
+	UpdatedAt       time.Time             `json:"updated_at"`
+}
+
+// ScheduledAgentRun records one execution (scheduled or manual) of a ScheduledAgentTask.
+type ScheduledAgentRun struct {
+	ID             string     `gorm:"primaryKey;type:text" json:"id"`
+	TaskID         string     `gorm:"type:text;not null;index" json:"task_id"`
+	AgentID        string     `gorm:"type:text;index" json:"agent_id"`
+	ConversationID string     `gorm:"type:text;index" json:"conversation_id,omitempty"`
+	Trigger        string     `gorm:"type:text;not null" json:"trigger"` // scheduled | manual
+	Status         string     `gorm:"type:text;not null" json:"status"`  // running | completed | failed
+	Summary        string     `gorm:"type:text" json:"summary"`
+	DetailJSON     string     `gorm:"type:text" json:"detail_json,omitempty"`
+	ErrorMessage   string     `gorm:"type:text" json:"error_message,omitempty"`
+	BytesFreed     int64      `gorm:"not null;default:0" json:"bytes_freed"`
+	ItemsRemoved   int        `gorm:"not null;default:0" json:"items_removed"`
+	DurationMS     int64      `gorm:"not null;default:0" json:"duration_ms"`
+	StartedAt      time.Time  `gorm:"index" json:"started_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+}
 
 // NewID returns a prefixed, time-ordered UUIDv7 identifier. UUIDv7 keeps primary-key inserts
 // sequential for SQLite B-tree locality while retaining full 128-bit uniqueness (unlike 8-char

@@ -57,6 +57,10 @@ var sensitivePathMarkers = []string{
 	"/etc/shadow",
 	"/etc/master.passwd",
 	"/.netrc",
+	// Local application secrets: master encryption key and the SQLite database holding
+	// encrypted API keys and conversation history.
+	"/.secret.key",
+	"/thinktank.db",
 }
 
 var networkCommandSet = map[string]bool{
@@ -146,7 +150,17 @@ func EvaluateSafetyWithContext(spec *ToolSpec, argsJSON string, policy domain.Ha
 
 	if spec.Name == "run_applescript" {
 		scriptStr, _ := args["script"].(string)
+		langStr, _ := args["language"].(string)
 		lower := strings.ToLower(scriptStr)
+		// JXA exposes doShellScript() which bypasses AppleScript's own shell-script guardrails and
+		// the run_shell safety checks; block it outright regardless of approval policy.
+		if isJXAScript(langStr, scriptStr) && strings.Contains(strings.ReplaceAll(lower, " ", ""), "doshellscript") {
+			return SafetyDecision{
+				Allowed:       false,
+				EffectiveRisk: RiskCritical,
+				Reason:        "禁止在 JXA 脚本中调用 doShellScript 执行 Shell 命令；请改用 run_shell 工具（受完整安全护栏约束）",
+			}
+		}
 		if strings.Contains(lower, "do shell script") && (strings.Contains(lower, "administrator privileges") || strings.Contains(lower, "rm -rf")) {
 			effectiveRisk = RiskCritical
 		}
@@ -322,7 +336,7 @@ func checkToolScopeViolation(toolName string, args map[string]any, scope domain.
 	switch toolName {
 	case "run_shell":
 		cmdStr, _ := args["command"].(string)
-		for _, u := range domain.ExtractURLsFromText(cmdStr) {
+		for _, u := range domain.ExtractAllURLs(cmdStr) {
 			if err := scope.ValidateURL(u); err != nil {
 				return "Scope 白名单安全边界拦截（禁止测试未授权目标）：" + err.Error()
 			}
@@ -334,7 +348,7 @@ func checkToolScopeViolation(toolName string, args map[string]any, scope domain.
 		}
 	case "run_applescript":
 		scriptStr, _ := args["script"].(string)
-		for _, u := range domain.ExtractURLsFromText(scriptStr) {
+		for _, u := range domain.ExtractAllURLs(scriptStr) {
 			if err := scope.ValidateURL(u); err != nil {
 				return "Scope 白名单安全边界拦截：" + err.Error()
 			}
@@ -430,4 +444,19 @@ func extractBareNetworkTargets(cmd string) []hostCandidate {
 		}
 	}
 	return out
+}
+
+// isJXAScript reports whether the run_applescript invocation uses JavaScript for Automation.
+// An explicit language flag wins; otherwise common JXA markers (ObjC, Application(), $) are used
+// to avoid mistaking AppleScript "do shell script" syntax for JXA's doShellScript().
+func isJXAScript(language, script string) bool {
+	lang := strings.ToLower(strings.TrimSpace(language))
+	if lang != "" {
+		return lang == "javascript" || lang == "jxa"
+	}
+	lower := strings.ToLower(script)
+	return strings.Contains(lower, "doshellscript") ||
+		strings.Contains(lower, "objc.import") ||
+		strings.Contains(script, "Application(") ||
+		strings.Contains(script, "$.NSTask")
 }

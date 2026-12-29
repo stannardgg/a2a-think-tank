@@ -220,9 +220,11 @@ struct AgentModel: Codable, Identifiable, Equatable, Sendable {
     let skills: [AgentSkillModel]
     let agentCardJSON: String
     let status: String
+    /// Parsed once at decode time instead of re-parsing agentCardJSON on every view evaluation.
+    let supportedInputModes: [String]
 
     enum CodingKeys: String, CodingKey {
-        case id, type, role, name, avatar, description, status, skills
+        case id, type, role, name, avatar, description, status, skills, supportedInputModes
         case presetKey = "preset_key"
         case endpointURL = "endpoint_url"
         case systemPrompt = "system_prompt"
@@ -253,6 +255,16 @@ struct AgentModel: Codable, Identifiable, Equatable, Sendable {
         skills = try c.decodeIfPresent([AgentSkillModel].self, forKey: .skills) ?? []
         agentCardJSON = try c.decodeIfPresent(String.self, forKey: .agentCardJSON) ?? ""
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
+        supportedInputModes = Self.parseInputModes(from: agentCardJSON)
+    }
+
+    private static func parseInputModes(from cardJSON: String) -> [String] {
+        guard let data = cardJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let modes = obj["defaultInputModes"] as? [String], !modes.isEmpty else {
+            return ["text/plain"]
+        }
+        return modes
     }
 
     var isOrchestrator: Bool {
@@ -287,15 +299,6 @@ struct AgentModel: Codable, Identifiable, Equatable, Sendable {
             return "独立 API"
         }
         return nil
-    }
-
-    var supportedInputModes: [String] {
-        guard let data = agentCardJSON.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let modes = obj["defaultInputModes"] as? [String], !modes.isEmpty else {
-            return ["text/plain"]
-        }
-        return modes
     }
 
     var supportsImages: Bool {
@@ -337,16 +340,20 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
     let groupPolicy: String?
     let rollingSummary: String?
     let summaryUptoMsgID: String?
+    let parentConversationID: String?
     let members: [ConversationMemberModel]?
+    /// Parsed once at decode/init time instead of re-parsing groupPolicy on every view evaluation.
+    let maxRounds: Int
 
     enum CodingKeys: String, CodingKey {
-        case id, type, title, members
+        case id, type, title, members, maxRounds
         case workingDir = "working_dir"
         case groupMode = "group_mode"
         case moderatorAgentID = "moderator_agent_id"
         case groupPolicy = "group_policy"
         case rollingSummary = "rolling_summary"
         case summaryUptoMsgID = "summary_upto_msg_id"
+        case parentConversationID = "parent_conversation_id"
     }
 
     init(
@@ -359,6 +366,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         groupPolicy: String? = nil,
         rollingSummary: String?,
         summaryUptoMsgID: String?,
+        parentConversationID: String? = nil,
         members: [ConversationMemberModel]?
     ) {
         self.id = id
@@ -370,7 +378,19 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         self.groupPolicy = groupPolicy
         self.rollingSummary = rollingSummary
         self.summaryUptoMsgID = summaryUptoMsgID
+        self.parentConversationID = parentConversationID
         self.members = members
+        self.maxRounds = Self.parseMaxRounds(from: groupPolicy)
+    }
+
+    private static func parseMaxRounds(from groupPolicy: String?) -> Int {
+        guard let raw = groupPolicy, !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rounds = obj["max_rounds"] as? Int else {
+            return 1
+        }
+        return min(max(rounds, 1), 5)
     }
 
     init(from decoder: Decoder) throws {
@@ -384,7 +404,9 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         groupPolicy = try c.decodeIfPresent(String.self, forKey: .groupPolicy)
         rollingSummary = try c.decodeIfPresent(String.self, forKey: .rollingSummary)
         summaryUptoMsgID = try c.decodeIfPresent(String.self, forKey: .summaryUptoMsgID)
+        parentConversationID = try c.decodeIfPresent(String.self, forKey: .parentConversationID)
         members = try c.decodeIfPresent([ConversationMemberModel].self, forKey: .members)
+        maxRounds = Self.parseMaxRounds(from: groupPolicy)
     }
 
     func updatingSummary(rollingSummary: String?, summaryUptoMsgID: String?) -> ConversationModel {
@@ -408,16 +430,6 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
 
     var memberAgentIDs: [String] {
         (members ?? []).map(\.agentID)
-    }
-
-    var maxRounds: Int {
-        guard let raw = groupPolicy, !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rounds = obj["max_rounds"] as? Int else {
-            return 1
-        }
-        return min(max(rounds, 1), 5)
     }
 }
 
@@ -824,7 +836,11 @@ struct QAStageTaskResultModel: Codable, Identifiable, Equatable, Sendable {
     let suspectedCount: Int
 
     var id: String {
-        "\(agentID)-\(skill ?? "")-\(testContext?.tenantID ?? "")-\(agentName)"
+        // taskID is unique per stage task; fall back to a composite key including agent/skill/tenant.
+        if let taskID, !taskID.isEmpty {
+            return "\(taskID)-\(agentID)-\(skill ?? "")"
+        }
+        return "\(agentID)-\(skill ?? "")-\(testContext?.tenantID ?? "")-\(agentName)"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1433,6 +1449,9 @@ struct MessageModel: Codable, Identifiable, Equatable, Sendable {
         }
         if !fileParts.isEmpty {
             return "包含 \(fileParts.count) 个附件"
+        }
+        if status == "pending" {
+            return "等待上一成员回答中"
         }
         if isProcessing {
             return "正在生成摘要…"
@@ -2131,6 +2150,139 @@ struct CompactConversationResponse: Codable, Sendable {
     }
 }
 
+// MARK: - Storage GC Policy & Usage Models
+
+struct StorageGCPolicyModel: Codable, Equatable, Sendable {
+    var enabled: Bool
+    var intervalMinutes: Int
+    var unboundAttachmentMaxAgeHours: Int
+    var sandboxMaxAgeDays: Int
+    var cleanDeletedConversationAttachments: Bool
+    var cleanOrphanTempFiles: Bool
+
+    static let defaultPolicy = StorageGCPolicyModel(
+        enabled: true,
+        intervalMinutes: 60,
+        unboundAttachmentMaxAgeHours: 24,
+        sandboxMaxAgeDays: 7,
+        cleanDeletedConversationAttachments: true,
+        cleanOrphanTempFiles: true
+    )
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case intervalMinutes = "interval_minutes"
+        case unboundAttachmentMaxAgeHours = "unbound_attachment_max_age_hours"
+        case sandboxMaxAgeDays = "sandbox_max_age_days"
+        case cleanDeletedConversationAttachments = "clean_deleted_conversation_attachments"
+        case cleanOrphanTempFiles = "clean_orphan_temp_files"
+    }
+}
+
+struct StorageUsageSummaryModel: Codable, Equatable, Sendable {
+    let dataDir: String
+    let attachmentsDir: String
+    let qaSandboxesDir: String
+    let databaseBytes: Int64
+    let attachmentsBytes: Int64
+    let attachmentsFileCount: Int
+    let unboundAttachmentCount: Int64
+    let deletedConvAttachmentCount: Int64
+    let sandboxesBytes: Int64
+    let sandboxDirCount: Int
+    let orphanTempFileCount: Int
+    let totalManagedBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case dataDir = "data_dir"
+        case attachmentsDir = "attachments_dir"
+        case qaSandboxesDir = "qa_sandboxes_dir"
+        case databaseBytes = "database_bytes"
+        case attachmentsBytes = "attachments_bytes"
+        case attachmentsFileCount = "attachments_file_count"
+        case unboundAttachmentCount = "unbound_attachment_count"
+        case deletedConvAttachmentCount = "deleted_conv_attachment_count"
+        case sandboxesBytes = "sandboxes_bytes"
+        case sandboxDirCount = "sandbox_dir_count"
+        case orphanTempFileCount = "orphan_temp_file_count"
+        case totalManagedBytes = "total_managed_bytes"
+    }
+}
+
+struct StorageGCStatsModel: Codable, Equatable, Sendable {
+    let unboundAttachments: Int
+    let deletedConversationAttachments: Int
+    let sandboxDirsRemoved: Int
+    let orphanTempFilesRemoved: Int
+    let emptyDirsRemoved: Int
+    let bytesFreed: Int64
+    let durationMS: Int64
+    let trigger: String?
+    let ranAt: String
+
+    var totalItemsRemoved: Int {
+        unboundAttachments + deletedConversationAttachments + sandboxDirsRemoved + orphanTempFilesRemoved
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case unboundAttachments = "unbound_attachments"
+        case deletedConversationAttachments = "deleted_conversation_attachments"
+        case sandboxDirsRemoved = "sandbox_dirs_removed"
+        case orphanTempFilesRemoved = "orphan_temp_files_removed"
+        case emptyDirsRemoved = "empty_dirs_removed"
+        case bytesFreed = "bytes_freed"
+        case durationMS = "duration_ms"
+        case trigger
+        case ranAt = "ran_at"
+    }
+}
+
+struct StorageGCStatusModel: Codable, Equatable, Sendable {
+    let policy: StorageGCPolicyModel
+    let usage: StorageUsageSummaryModel
+    let lastRun: StorageGCStatsModel?
+    let lastError: String?
+    let nextRunAt: String?
+    let running: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case policy
+        case usage
+        case lastRun = "last_run"
+        case lastError = "last_error"
+        case nextRunAt = "next_run_at"
+        case running
+    }
+}
+
+struct StorageGCRunRequestModel: Encodable, Sendable {
+    var cleanUnboundAttachments: Bool?
+    var cleanDeletedConversationAttachments: Bool?
+    var cleanSandboxes: Bool?
+    var cleanOrphanTempFiles: Bool?
+    var forceAll: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case cleanUnboundAttachments = "clean_unbound_attachments"
+        case cleanDeletedConversationAttachments = "clean_deleted_conversation_attachments"
+        case cleanSandboxes = "clean_sandboxes"
+        case cleanOrphanTempFiles = "clean_orphan_temp_files"
+        case forceAll = "force_all"
+    }
+}
+
+struct StorageGCRunResponseModel: Codable, Sendable {
+    let stats: StorageGCStatsModel
+    let usage: StorageUsageSummaryModel
+}
+
+struct LocalClientCacheStats: Equatable, Sendable {
+    let cacheDirPath: String
+    let diskFileCount: Int
+    let diskBytes: Int64
+    let memoryConversationCount: Int
+}
+
 enum ContextStrengthLevel: Sendable {
     case low
     case medium
@@ -2278,6 +2430,8 @@ struct WSEventPayload: Codable, Sendable {
     let status: String?
     let error: String?
     let latencyMS: Int64?
+    let startedAtMS: Int64?
+    let canceled: Bool?
 
     // Harness tool event fields
     let kind: String?
@@ -2333,10 +2487,19 @@ struct WSEventPayload: Codable, Sendable {
     let todayUsage: DailyTokenStatsModel?
     let allTimeUsage: TokenUsageTotalsModel?
 
+    // Scheduled agent run completion event fields
+    let scheduledTask: ScheduledAgentTaskModel?
+    let scheduledRun: ScheduledAgentRunModel?
+    let scheduledMessage: MessageModel?
+
     enum CodingKeys: String, CodingKey {
-        case delta, status, error, kind, summary, output, finding, reason, mode
+        case delta, status, error, kind, summary, output, finding, reason, mode, canceled
         case source, provider, model, estimated
+        case scheduledTask = "task"
+        case scheduledRun = "run"
+        case scheduledMessage = "message"
         case latencyMS = "latency_ms"
+        case startedAtMS = "started_at_ms"
         case eventType = "event_type"
         case executionID = "execution_id"
         case approvalID = "approval_id"
@@ -2514,10 +2677,11 @@ struct StreamEnvelope: Codable, Sendable {
     let agentID: String?
     let taskRunID: String?
     let timestamp: Int64
+    let seq: Int64?
     let data: WSEventPayload?
 
     enum CodingKeys: String, CodingKey {
-        case event, timestamp, data
+        case event, timestamp, data, seq
         case conversationID = "conversation_id"
         case messageID = "message_id"
         case agentID = "agent_id"
@@ -2715,11 +2879,304 @@ enum TokenNumberFormatter {
         switch source {
         case "chat": return "对话回复"
         case "harness": return "工具执行步"
+        case "round_robin_prep": return "轮流辩论预研"
         case "summary": return "上下文压缩"
         case "memory_extract": return "记忆提炼"
         case "moderator_route": return "主持人分诊"
         case "remote_a2a": return "远程 A2A"
         default: return source.isEmpty ? "对话" : source
         }
+    }
+}
+
+// MARK: - Scheduled Agent Models (定时 Agent)
+
+struct SandboxCleanupTaskConfigModel: Codable, Equatable, Sendable {
+    var sandboxMaxAgeHours: Int
+    var cleanTempSandboxes: Bool
+    var cleanOrphanTempFiles: Bool
+    var cleanUnboundAttachments: Bool
+    var cleanDeletedConversationAttachments: Bool
+    var unboundAttachmentMaxAgeHours: Int
+    var forceAll: Bool
+
+    static let defaultConfig = SandboxCleanupTaskConfigModel(
+        sandboxMaxAgeHours: 24,
+        cleanTempSandboxes: true,
+        cleanOrphanTempFiles: true,
+        cleanUnboundAttachments: true,
+        cleanDeletedConversationAttachments: true,
+        unboundAttachmentMaxAgeHours: 24,
+        forceAll: false
+    )
+
+    enum CodingKeys: String, CodingKey {
+        case sandboxMaxAgeHours = "sandbox_max_age_hours"
+        case cleanTempSandboxes = "clean_temp_sandboxes"
+        case cleanOrphanTempFiles = "clean_orphan_temp_files"
+        case cleanUnboundAttachments = "clean_unbound_attachments"
+        case cleanDeletedConversationAttachments = "clean_deleted_conversation_attachments"
+        case unboundAttachmentMaxAgeHours = "unbound_attachment_max_age_hours"
+        case forceAll = "force_all"
+    }
+
+    init(
+        sandboxMaxAgeHours: Int = 24,
+        cleanTempSandboxes: Bool = true,
+        cleanOrphanTempFiles: Bool = true,
+        cleanUnboundAttachments: Bool = true,
+        cleanDeletedConversationAttachments: Bool = true,
+        unboundAttachmentMaxAgeHours: Int = 24,
+        forceAll: Bool = false
+    ) {
+        self.sandboxMaxAgeHours = sandboxMaxAgeHours
+        self.cleanTempSandboxes = cleanTempSandboxes
+        self.cleanOrphanTempFiles = cleanOrphanTempFiles
+        self.cleanUnboundAttachments = cleanUnboundAttachments
+        self.cleanDeletedConversationAttachments = cleanDeletedConversationAttachments
+        self.unboundAttachmentMaxAgeHours = unboundAttachmentMaxAgeHours
+        self.forceAll = forceAll
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sandboxMaxAgeHours = try c.decodeIfPresent(Int.self, forKey: .sandboxMaxAgeHours) ?? 24
+        cleanTempSandboxes = try c.decodeIfPresent(Bool.self, forKey: .cleanTempSandboxes) ?? true
+        cleanOrphanTempFiles = try c.decodeIfPresent(Bool.self, forKey: .cleanOrphanTempFiles) ?? true
+        cleanUnboundAttachments = try c.decodeIfPresent(Bool.self, forKey: .cleanUnboundAttachments) ?? true
+        cleanDeletedConversationAttachments = try c.decodeIfPresent(Bool.self, forKey: .cleanDeletedConversationAttachments) ?? true
+        unboundAttachmentMaxAgeHours = try c.decodeIfPresent(Int.self, forKey: .unboundAttachmentMaxAgeHours) ?? 24
+        forceAll = try c.decodeIfPresent(Bool.self, forKey: .forceAll) ?? false
+    }
+}
+
+struct ScheduledAgentTaskModel: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let presetKey: String
+    var name: String
+    var description: String
+    var agentID: String
+    var conversationID: String
+    var taskKind: String // sandbox_cache_cleanup | agent_prompt
+    var enabled: Bool
+    var scheduleType: String // interval | daily
+    var intervalMinutes: Int
+    var dailyTime: String
+    var prompt: String
+    var configJSON: String
+    var postToChat: Bool
+    var lastRunAt: String?
+    var nextRunAt: String?
+    var lastStatus: String?
+    var lastSummary: String?
+    var lastError: String?
+    var lastBytesFreed: Int64
+    var totalRuns: Int64
+    var totalBytesFreed: Int64
+
+    var isSandboxCleanup: Bool {
+        taskKind == "sandbox_cache_cleanup"
+    }
+
+    var parsedSandboxConfig: SandboxCleanupTaskConfigModel {
+        guard !configJSON.isEmpty,
+              let data = configJSON.data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(SandboxCleanupTaskConfigModel.self, from: data) else {
+            return .defaultConfig
+        }
+        return cfg
+    }
+
+    var scheduleDisplayLabel: String {
+        if scheduleType == "daily" {
+            return "每天 \(dailyTime.isEmpty ? "03:00" : dailyTime)"
+        }
+        if intervalMinutes >= 1440 && intervalMinutes % 1440 == 0 {
+            return "每 \(intervalMinutes / 1440) 天"
+        }
+        if intervalMinutes >= 60 && intervalMinutes % 60 == 0 {
+            return "每 \(intervalMinutes / 60) 小时"
+        }
+        return "每 \(intervalMinutes) 分钟"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, enabled, prompt
+        case presetKey = "preset_key"
+        case agentID = "agent_id"
+        case conversationID = "conversation_id"
+        case taskKind = "task_kind"
+        case scheduleType = "schedule_type"
+        case intervalMinutes = "interval_minutes"
+        case dailyTime = "daily_time"
+        case configJSON = "config_json"
+        case postToChat = "post_to_chat"
+        case lastRunAt = "last_run_at"
+        case nextRunAt = "next_run_at"
+        case lastStatus = "last_status"
+        case lastSummary = "last_summary"
+        case lastError = "last_error"
+        case lastBytesFreed = "last_bytes_freed"
+        case totalRuns = "total_runs"
+        case totalBytesFreed = "total_bytes_freed"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        presetKey = try c.decodeIfPresent(String.self, forKey: .presetKey) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        agentID = try c.decodeIfPresent(String.self, forKey: .agentID) ?? ""
+        conversationID = try c.decodeIfPresent(String.self, forKey: .conversationID) ?? ""
+        taskKind = try c.decodeIfPresent(String.self, forKey: .taskKind) ?? "sandbox_cache_cleanup"
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        scheduleType = try c.decodeIfPresent(String.self, forKey: .scheduleType) ?? "interval"
+        intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 60
+        dailyTime = try c.decodeIfPresent(String.self, forKey: .dailyTime) ?? "03:00"
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        configJSON = try c.decodeIfPresent(String.self, forKey: .configJSON) ?? ""
+        postToChat = try c.decodeIfPresent(Bool.self, forKey: .postToChat) ?? true
+        lastRunAt = try c.decodeIfPresent(String.self, forKey: .lastRunAt)
+        nextRunAt = try c.decodeIfPresent(String.self, forKey: .nextRunAt)
+        lastStatus = try c.decodeIfPresent(String.self, forKey: .lastStatus)
+        lastSummary = try c.decodeIfPresent(String.self, forKey: .lastSummary)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        lastBytesFreed = try c.decodeIfPresent(Int64.self, forKey: .lastBytesFreed) ?? 0
+        totalRuns = try c.decodeIfPresent(Int64.self, forKey: .totalRuns) ?? 0
+        totalBytesFreed = try c.decodeIfPresent(Int64.self, forKey: .totalBytesFreed) ?? 0
+    }
+}
+
+struct ScheduledAgentRunModel: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let taskID: String
+    let agentID: String
+    let conversationID: String
+    let trigger: String
+    let status: String
+    let summary: String
+    let errorMessage: String?
+    let bytesFreed: Int64
+    let itemsRemoved: Int
+    let durationMS: Int64
+    let startedAt: String
+    let finishedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, trigger, status, summary
+        case taskID = "task_id"
+        case agentID = "agent_id"
+        case conversationID = "conversation_id"
+        case errorMessage = "error_message"
+        case bytesFreed = "bytes_freed"
+        case itemsRemoved = "items_removed"
+        case durationMS = "duration_ms"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        taskID = try c.decodeIfPresent(String.self, forKey: .taskID) ?? ""
+        agentID = try c.decodeIfPresent(String.self, forKey: .agentID) ?? ""
+        conversationID = try c.decodeIfPresent(String.self, forKey: .conversationID) ?? ""
+        trigger = try c.decodeIfPresent(String.self, forKey: .trigger) ?? "scheduled"
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "completed"
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        bytesFreed = try c.decodeIfPresent(Int64.self, forKey: .bytesFreed) ?? 0
+        itemsRemoved = try c.decodeIfPresent(Int.self, forKey: .itemsRemoved) ?? 0
+        durationMS = try c.decodeIfPresent(Int64.self, forKey: .durationMS) ?? 0
+        startedAt = try c.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
+        finishedAt = try c.decodeIfPresent(String.self, forKey: .finishedAt)
+    }
+}
+
+struct ScheduledAgentListResponseModel: Codable, Sendable {
+    let items: [ScheduledAgentTaskModel]
+    let runningIDs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case items
+        case runningIDs = "running_ids"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decodeIfPresent([ScheduledAgentTaskModel].self, forKey: .items) ?? []
+        runningIDs = try c.decodeIfPresent([String].self, forKey: .runningIDs) ?? []
+    }
+}
+
+struct ScheduledAgentRunListResponseModel: Codable, Sendable {
+    let items: [ScheduledAgentRunModel]
+}
+
+struct ScheduledAgentRunResponseModel: Codable, Sendable {
+    let task: ScheduledAgentTaskModel
+    let run: ScheduledAgentRunModel
+}
+
+struct EnsureSandboxCleanerResponseModel: Codable, Sendable {
+    let agent: AgentModel?
+    let task: ScheduledAgentTaskModel?
+    let conversation: ConversationModel?
+    let createdAgent: Bool
+    let createdTask: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case agent, task, conversation
+        case createdAgent = "created_agent"
+        case createdTask = "created_task"
+    }
+}
+
+struct CreateScheduledAgentTaskRequestModel: Encodable, Sendable {
+    let name: String
+    let description: String
+    let agentID: String
+    let taskKind: String
+    let enabled: Bool
+    let scheduleType: String
+    let intervalMinutes: Int
+    let dailyTime: String
+    let prompt: String
+    let sandboxConfig: SandboxCleanupTaskConfigModel?
+    let postToChat: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, enabled, prompt
+        case agentID = "agent_id"
+        case taskKind = "task_kind"
+        case scheduleType = "schedule_type"
+        case intervalMinutes = "interval_minutes"
+        case dailyTime = "daily_time"
+        case sandboxConfig = "sandbox_config"
+        case postToChat = "post_to_chat"
+    }
+}
+
+struct UpdateScheduledAgentTaskRequestModel: Encodable, Sendable {
+    var name: String?
+    var description: String?
+    var agentID: String?
+    var enabled: Bool?
+    var scheduleType: String?
+    var intervalMinutes: Int?
+    var dailyTime: String?
+    var prompt: String?
+    var sandboxConfig: SandboxCleanupTaskConfigModel?
+    var postToChat: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, enabled, prompt
+        case agentID = "agent_id"
+        case scheduleType = "schedule_type"
+        case intervalMinutes = "interval_minutes"
+        case dailyTime = "daily_time"
+        case sandboxConfig = "sandbox_config"
+        case postToChat = "post_to_chat"
     }
 }

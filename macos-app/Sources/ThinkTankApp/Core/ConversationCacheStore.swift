@@ -50,6 +50,8 @@ private actor ConversationDiskCacheActor {
     private let maxMessagesPerDiskSnapshot = 80
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    /// Latest generation written per conversation; older detached writes arriving late are dropped.
+    private var latestGeneration: [String: Int] = [:]
 
     init() {
         let baseCaches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -88,7 +90,12 @@ private actor ConversationDiskCacheActor {
         return entry
     }
 
-    func save(_ entry: ConversationCacheEntry) {
+    func save(_ entry: ConversationCacheEntry, generation: Int = 0) {
+        let convID = entry.conversation.id
+        if generation > 0 {
+            if generation < (latestGeneration[convID] ?? 0) { return }
+            latestGeneration[convID] = generation
+        }
         do {
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         } catch {
@@ -120,6 +127,43 @@ private actor ConversationDiskCacheActor {
     func remove(conversationID: String) {
         let url = fileURL(for: conversationID)
         try? FileManager.default.removeItem(at: url)
+    }
+
+    func stats() -> (path: String, fileCount: Int, totalBytes: Int64) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (cacheDir.path, 0, 0)
+        }
+        var total: Int64 = 0
+        for file in files {
+            if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(size)
+            }
+        }
+        return (cacheDir.path, files.count, total)
+    }
+
+    func removeAll() -> (removedFiles: Int, bytesFreed: Int64) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+        var removed = 0
+        var freed: Int64 = 0
+        for file in files {
+            let size = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            if (try? FileManager.default.removeItem(at: file)) != nil {
+                removed += 1
+                freed += size
+            }
+        }
+        return (removed, freed)
     }
 
     private func pruneIfNeeded() {
@@ -157,6 +201,7 @@ final class ConversationCacheStore {
     private var entries: [String: ConversationCacheEntry] = [:]
     private let disk = ConversationDiskCacheActor()
     private var pendingDiskWriteTasks: [String: Task<Void, Never>] = [:]
+    private var diskWriteGenerationByConversationID: [String: Int] = [:]
 
     init(
         maxMemoryConversations: Int = 40,
@@ -252,6 +297,10 @@ final class ConversationCacheStore {
         }
     }
 
+    func markNeedsRevalidation(conversationID: String) {
+        entries[conversationID]?.needsRevalidation = true
+    }
+
     func remove(conversationID: String) {
         pendingDiskWriteTasks[conversationID]?.cancel()
         pendingDiskWriteTasks.removeValue(forKey: conversationID)
@@ -259,6 +308,30 @@ final class ConversationCacheStore {
         Task.detached(priority: .utility) { [disk] in
             await disk.remove(conversationID: conversationID)
         }
+    }
+
+    func clientCacheStats() async -> LocalClientCacheStats {
+        let memCount = entries.count
+        let diskStats = await disk.stats()
+        return LocalClientCacheStats(
+            cacheDirPath: diskStats.path,
+            diskFileCount: diskStats.fileCount,
+            diskBytes: diskStats.totalBytes,
+            memoryConversationCount: memCount
+        )
+    }
+
+    func clearAll(keepingConversationID activeID: String?) async -> (removedFiles: Int, bytesFreed: Int64) {
+        for (_, task) in pendingDiskWriteTasks {
+            task.cancel()
+        }
+        pendingDiskWriteTasks.removeAll()
+        if let activeID, let kept = entries[activeID] {
+            entries = [activeID: kept]
+        } else {
+            entries.removeAll()
+        }
+        return await disk.removeAll()
     }
 
     /// Applies coalesced text deltas directly into a cached conversation without allocating an envelope
@@ -326,11 +399,13 @@ final class ConversationCacheStore {
             ? (entry.latestTailMessages ?? [])
             : entry.messages
 
+        let isPendingStatusTrigger = env.event == "message.status" && env.data?.status == "pending"
         let isCreateTrigger = env.event == "message.start"
             || env.event == "message.delta"
             || env.event == "harness.tool_event"
             || env.event == "qa.finding"
             || env.event == "qa.governance"
+            || isPendingStatusTrigger
 
         var idx = targetList.firstIndex(where: { $0.id == msgID })
         if idx == nil && isCreateTrigger {
@@ -339,7 +414,7 @@ final class ConversationCacheStore {
                 conversationID: convID,
                 senderType: "agent",
                 senderAgentID: env.agentID,
-                status: "streaming"
+                status: isPendingStatusTrigger ? "pending" : "streaming"
             )
             targetList.append(dynamicMsg)
             entry.totalMessageCount = max(entry.totalMessageCount + 1, targetList.count)
@@ -397,6 +472,27 @@ final class ConversationCacheStore {
         }
     }
 
+    /// Appends a completed message (e.g. from a scheduled background agent run) directly into a cached conversation.
+    func appendBackgroundCompletedMessage(_ msg: MessageModel) {
+        let convID = msg.conversationID
+        guard var entry = entries[convID] else { return }
+        var targetList = entry.isDetachedHistoryWindow
+            ? (entry.latestTailMessages ?? [])
+            : entry.messages
+        if !targetList.contains(where: { $0.id == msg.id }) {
+            targetList.append(msg)
+            entry.totalMessageCount = max(entry.totalMessageCount + 1, targetList.count)
+        }
+        if entry.isDetachedHistoryWindow {
+            entry.latestTailMessages = targetList
+        } else {
+            entry.messages = targetList
+        }
+        entry.lastSyncedAt = Date()
+        entries[convID] = entry
+        scheduleDiskWrite(for: convID)
+    }
+
     /// Merges newly fetched messages (from `after_id` or `latest`) into a cached entry without losing
     /// already-loaded older history or clobbering newer in-flight local deltas.
     static func mergeTailSync(
@@ -447,8 +543,10 @@ final class ConversationCacheStore {
             guard !Task.isCancelled, let self, let snapshot = self.entries[conversationID] else { return }
             self.pendingDiskWriteTasks.removeValue(forKey: conversationID)
             let diskActor = self.disk
+            let generation = (self.diskWriteGenerationByConversationID[conversationID] ?? 0) + 1
+            self.diskWriteGenerationByConversationID[conversationID] = generation
             Task.detached(priority: .utility) {
-                await diskActor.save(snapshot)
+                await diskActor.save(snapshot, generation: generation)
             }
         }
     }

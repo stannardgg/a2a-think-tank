@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -38,22 +40,41 @@ func NewWithHTTPClient(hc *http.Client) *Client {
 	}
 }
 
+// authRoundTripper attaches the agent credential only to requests targeting the agent's own
+// origin (scheme + host + port), so redirects or cross-origin URLs never receive the header.
 type authRoundTripper struct {
 	base       http.RoundTripper
 	authHeader string
+	origin     string
+}
+
+func requestOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	return scheme + "://" + host
 }
 
 func (rt *authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	if rt.authHeader != "" {
+	if rt.authHeader != "" && requestOrigin(req.URL) == rt.origin {
 		clone.Header.Set("Authorization", rt.authHeader)
+	} else {
+		clone.Header.Del("Authorization")
 	}
 	return rt.base.RoundTrip(clone)
 }
 
-func (c *Client) httpClientWithAuth(authHeader string) *http.Client {
-	if strings.TrimSpace(authHeader) == "" {
+func (c *Client) httpClientWithAuth(authHeader, endpointURL string) *http.Client {
+	auth := strings.TrimSpace(authHeader)
+	if auth == "" {
 		return c.httpClient
+	}
+	origin := ""
+	if parsed, err := url.Parse(strings.TrimSpace(endpointURL)); err == nil {
+		origin = requestOrigin(parsed)
 	}
 	base := c.httpClient.Transport
 	if base == nil {
@@ -63,7 +84,8 @@ func (c *Client) httpClientWithAuth(authHeader string) *http.Client {
 		Timeout: c.httpClient.Timeout,
 		Transport: &authRoundTripper{
 			base:       base,
-			authHeader: strings.TrimSpace(authHeader),
+			authHeader: auth,
+			origin:     origin,
 		},
 	}
 }
@@ -78,7 +100,7 @@ func (c *Client) buildA2AClient(ctx context.Context, agent *domain.Agent, authHe
 			Transport: a2a.TransportProtocolJSONRPC,
 		},
 	}
-	return a2aclient.NewFromEndpoints(ctx, endpoints, a2aclient.WithJSONRPCTransport(c.httpClientWithAuth(authHeader)))
+	return a2aclient.NewFromEndpoints(ctx, endpoints, a2aclient.WithJSONRPCTransport(c.httpClientWithAuth(authHeader, agent.EndpointURL)))
 }
 
 // StreamEvent carries normalized A2A stream updates back to ChatService.
@@ -207,8 +229,19 @@ func (c *Client) CancelTask(ctx context.Context, agent *domain.Agent, authHeader
 	return err
 }
 
+// maxDiscoverCardBytes caps the Agent Card response body read during discovery.
+const maxDiscoverCardBytes = 2 << 20
+
+// discoverCardTimeout bounds discovery so an unresponsive endpoint cannot pin a handler goroutine.
+const discoverCardTimeout = 15 * time.Second
+
 // DiscoverCard fetches a remote agent's well-known AgentCard JSON.
 func (c *Client) DiscoverCard(ctx context.Context, baseURL string, authHeader string) (*a2a.AgentCard, string, error) {
+	if err := security.ValidateRemoteURL(baseURL); err != nil {
+		return nil, "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, discoverCardTimeout)
+	defer cancel()
 	base := strings.TrimRight(baseURL, "/")
 	candidates := []string{
 		base + "/.well-known/agent.json",
@@ -231,7 +264,7 @@ func (c *Client) DiscoverCard(ctx context.Context, baseURL string, authHeader st
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			var card a2a.AgentCard
-			decErr := json.NewDecoder(resp.Body).Decode(&card)
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoverCardBytes)).Decode(&card)
 			_ = resp.Body.Close()
 			if decErr != nil {
 				lastErr = decErr

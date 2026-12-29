@@ -58,6 +58,7 @@ final class AgentFormState: ObservableObject {
     @Published var toolGroupGUI: Bool
     @Published var toolGroupA2A: Bool
     @Published var toolGroupQA: Bool
+    @Published var toolGroupMaintenance: Bool
 
     @Published var isProbing: Bool = false
     @Published var probeStatus: String?
@@ -109,6 +110,7 @@ final class AgentFormState: ObservableObject {
         self.toolGroupGUI = groupSet.contains("gui")
         self.toolGroupA2A = groupSet.contains("a2a")
         self.toolGroupQA = groupSet.contains("qa")
+        self.toolGroupMaintenance = groupSet.contains("maintenance")
     }
 
     func addSkill() {
@@ -174,6 +176,7 @@ final class AgentFormState: ObservableObject {
         if toolGroupGUI { groups.append("gui") }
         if toolGroupA2A { groups.append("a2a") }
         if toolGroupQA { groups.append("qa") }
+        if toolGroupMaintenance { groups.append("maintenance") }
         if groups.isEmpty {
             groups = ["shell", "filesystem", "macos", "gui"]
         }
@@ -458,6 +461,7 @@ struct AgentFormView: View {
                             .foregroundStyle(.secondary)
                         Toggle("A2A 多 Agent 编排与协议校验", isOn: $form.toolGroupA2A)
                         Toggle("QA 证据链缺陷上报（确定性核验）", isOn: $form.toolGroupQA)
+                        Toggle("沙箱缓存巡检与安全清理（maintenance）", isOn: $form.toolGroupMaintenance)
                         Toggle("终端 Shell 命令（run_shell）", isOn: $form.toolGroupShell)
                         Toggle("本地文件读写与搜索", isOn: $form.toolGroupFilesystem)
                         Toggle("macOS 应用与 AppleScript 控制", isOn: $form.toolGroupMacOS)

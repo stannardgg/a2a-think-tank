@@ -28,8 +28,10 @@ type Dependencies struct {
 	FileSvc       *service.FileService
 	MemorySvc     *service.MemoryService
 	HarnessRunner *harness.Runner
-	QAGovernance  *service.QAGovernanceService
-	TokenUsageSvc *service.TokenUsageService
+	QAGovernance      *service.QAGovernanceService
+	StorageGCSvc      *service.StorageGCService
+	ScheduledAgentSvc *service.ScheduledAgentService
+	TokenUsageSvc     *service.TokenUsageService
 	SettingRepo   *repository.SettingRepo
 	SecretBox     *security.SecretBox
 	AuthToken     string
@@ -44,7 +46,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	}
 
 	r := gin.New()
-	r.Use(requestContextMiddleware(), gin.Recovery(), corsMiddleware())
+	r.Use(requestContextMiddleware(), gin.Recovery(), corsMiddleware(), bodyLimitMiddleware(defaultJSONBodyLimit))
 
 	v1 := r.Group("/api/v1")
 	v1.Use(authMiddleware(deps.AuthToken))
@@ -56,6 +58,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	registerMemory(v1, deps)
 	registerHarness(v1, deps)
 	registerQA(v1, deps)
+	registerStorageGC(v1, deps)
+	registerScheduler(v1, deps)
 	registerUsage(v1, deps)
 	registerSettings(v1, deps)
 
@@ -103,6 +107,21 @@ func writeServiceErr(c *gin.Context, err error) {
 		msg = appErr.Error()
 	}
 	c.JSON(kind.HTTPStatus(), gin.H{"error": msg})
+}
+
+// defaultJSONBodyLimit bounds JSON API request bodies; attachment uploads enforce their own
+// (larger) streaming limit inside the attachments handler.
+const defaultJSONBodyLimit = 8 << 20
+
+// bodyLimitMiddleware wraps non-multipart request bodies with http.MaxBytesReader so oversized
+// payloads cannot exhaust memory before binding/validation runs.
+func bodyLimitMiddleware(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil && !strings.HasPrefix(strings.ToLower(c.GetHeader("Content-Type")), "multipart/") {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
 }
 
 // requestContextMiddleware assigns a request correlation ID, stores it on the request context

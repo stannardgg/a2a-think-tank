@@ -435,8 +435,14 @@ func execSearchFiles(ctx context.Context, argsJSON string, execCtx ExecContext) 
 	var matches []string
 	skipDirs := map[string]bool{
 		".git": true, "node_modules": true, ".build": true, ".venv": true,
-		"venv": true, "Library": false, "DerivedData": true,
+		"venv": true, "DerivedData": true,
 	}
+	homeLibrary := ""
+	if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
+		homeLibrary = filepath.Clean(filepath.Join(home, "Library"))
+	}
+	// Reuse one scanner buffer for every file instead of allocating 64KB per candidate.
+	scanBuf := make([]byte, 64*1024, 256*1024)
 
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -447,6 +453,10 @@ func execSearchFiles(ctx context.Context, argsJSON string, execCtx ExecContext) 
 		}
 		if d.IsDir() {
 			if p != root && skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			// Never descend into ~/Library (caches, application support, logs) when scanning the home tree.
+			if homeLibrary != "" && filepath.Clean(p) == homeLibrary {
 				return filepath.SkipDir
 			}
 			return nil
@@ -475,10 +485,9 @@ func execSearchFiles(ctx context.Context, argsJSON string, execCtx ExecContext) 
 		if err != nil {
 			return nil
 		}
-		defer f.Close()
 
 		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
+		scanner.Buffer(scanBuf[:0], 256*1024)
 		lineNum := 0
 		for scanner.Scan() {
 			lineNum++
@@ -486,10 +495,14 @@ func execSearchFiles(ctx context.Context, argsJSON string, execCtx ExecContext) 
 			if strings.Contains(strings.ToLower(line), queryLower) {
 				matches = append(matches, fmt.Sprintf("%s:%d: %s", p, lineNum, truncateMiddle(strings.TrimSpace(line), 140)))
 				if len(matches) >= maxRes {
+					_ = f.Close()
 					return filepath.SkipAll
 				}
 			}
 		}
+		// Close per file rather than deferring inside the walk callback (defers would accumulate
+		// one open file descriptor per visited file until the whole walk finishes).
+		_ = f.Close()
 		return nil
 	})
 	if err != nil && !errors.Is(err, filepath.SkipAll) && !errors.Is(err, context.Canceled) {

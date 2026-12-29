@@ -230,6 +230,14 @@ func (c *ConversationCache) PopulateTail(conv *domain.Conversation, tailMsgs []d
 	entry.lastAccessNano.Store(time.Now().UnixNano())
 }
 
+// HasTailLoaded reports whether the conversation's tail window is already resident in memory.
+func (c *ConversationCache) HasTailLoaded(conversationID string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.entries[conversationID]
+	return ok && entry.tailLoaded
+}
+
 // GetLatestWindow serves the latest `limit` messages from RAM when the cached tail covers it.
 func (c *ConversationCache) GetLatestWindow(conversationID string, limit int) (*MessagePage, bool) {
 	c.mu.RLock()

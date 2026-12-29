@@ -101,7 +101,11 @@ func (s *AgentService) DiscoverRemote(ctx context.Context, rawURL, authHeader st
 		return nil, domain.NewValidationError("探测远程 Agent Card 失败: %v", err)
 	}
 	endpoint := strings.TrimSpace(card.URL)
-	if endpoint == "" {
+	if endpoint != "" {
+		if err := security.ValidateRemoteURL(endpoint); err != nil {
+			return nil, domain.NewValidationError("Agent Card 声明的端点 URL 不安全: %v", err)
+		}
+	} else {
 		endpoint = strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	}
 	return &DiscoverResult{

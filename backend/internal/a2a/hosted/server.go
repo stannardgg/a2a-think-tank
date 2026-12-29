@@ -61,6 +61,7 @@ type Server struct {
 	historyCache    map[string]hostedHistoryCacheEntry // short-TTL read cache keyed by agent/context/turn
 	historyCacheTTL time.Duration
 	activeCancels   map[a2a.TaskID]hostedActiveTask
+	taskStore       *boundedTaskStore
 }
 
 func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRunner ...*harness.Runner) *Server {
@@ -77,6 +78,7 @@ func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRu
 		historyCache:    make(map[string]hostedHistoryCacheEntry),
 		historyCacheTTL: defaultHostedHistoryCacheTTL,
 		activeCancels:   make(map[a2a.TaskID]hostedActiveTask),
+		taskStore:       newBoundedTaskStore(hostedTaskStoreMaxEntries, hostedTaskStoreTTL),
 	}
 }
 
@@ -198,7 +200,7 @@ func (s *Server) getOrCreateHandler(agentID string) http.Handler {
 		agentID: agentID,
 		server:  s,
 	}
-	reqHandler := a2asrv.NewHandler(exec)
+	reqHandler := a2asrv.NewHandler(exec, a2asrv.WithTaskStore(s.taskStore))
 	rpcHandler := a2asrv.NewJSONRPCHandler(reqHandler)
 	s.handlers[agentID] = rpcHandler
 	s.handlersAccess[agentID] = now
@@ -418,13 +420,27 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 	}
 
 	systemPrompt := agent.SystemPrompt
+	implicitPrep := false
 	if reqCtx.Metadata != nil {
+		if v, ok := reqCtx.Metadata["implicit_prep"].(bool); ok {
+			implicitPrep = v
+		}
 		if extra, ok := reqCtx.Metadata["memory_context"].(string); ok && strings.TrimSpace(extra) != "" {
 			if systemPrompt != "" {
 				systemPrompt += "\n\n"
 			}
 			systemPrompt += extra
 		}
+	}
+	if implicitPrep {
+		if systemPrompt != "" {
+			systemPrompt += "\n\n"
+		}
+		systemPrompt += `[后台隐式预研阶段（等待前序成员发言期间）]
+你正处于群聊轮流辩论模式的排队等待阶段，前序成员仍在发言。请先基于用户问题与自身专业视角（及允许的只读查证工具），提前完成独立的信息收集、事实核验与初步核心观点草稿。
+要求：
+1. 聚焦提炼可复用的事实依据、关键论点与初步结论，简明扼要，切勿编造或假设前序成员尚未发表的观点。
+2. 严禁执行写入、修改或需要人工确认的操作；相关待办留待正式发言阶段再执行。`
 	}
 
 	userParts := convertFromA2AParts(reqCtx.Message)
@@ -451,6 +467,27 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 			ev = a2a.NewArtifactUpdateEvent(reqCtx, artifactID, part)
 		}
 		return queue.Write(execCtx, ev)
+	}
+	// Coalesce incremental text deltas into ~35ms batches so slow consumers are not flooded
+	// with one artifact event per token.
+	const textFlushInterval = 35 * time.Millisecond
+	var pendingText strings.Builder
+	lastTextFlush := time.Now()
+	flushPendingText := func() error {
+		if pendingText.Len() == 0 {
+			return nil
+		}
+		batch := pendingText.String()
+		pendingText.Reset()
+		lastTextFlush = time.Now()
+		return writeArtifactPart(a2a.TextPart{Text: batch})
+	}
+	appendTextDelta := func(delta string) error {
+		pendingText.WriteString(delta)
+		if pendingText.Len() >= 512 || time.Since(lastTextFlush) >= textFlushInterval {
+			return flushPendingText()
+		}
+		return nil
 	}
 
 	disableHarness, _ := reqCtx.Metadata["disable_harness"].(bool)
@@ -520,19 +557,27 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 				Messages:               callMsgs,
 				SupportsImages:         strings.Contains(strings.ToLower(agent.AgentCardJSON), "image/"),
 				DelegationDepth:        delegationDepth,
+				ImplicitPrep:           implicitPrep,
 				TestContext:            testContext,
 			}, harness.Callbacks{
 				OnTextDelta: func(delta string) error {
 					fullText.WriteString(delta)
-					return writeArtifactPart(a2a.TextPart{Text: delta})
+					return appendTextDelta(delta)
 				},
 				OnToolEvent: func(ev harness.ToolEvent) error {
 					return writeArtifactPart(a2a.DataPart{Data: normalizeDataPartMap(ev.ToMap())})
 				},
 				OnDataPart: func(data map[string]any) error {
+					// Flush buffered text before emitting a data part so ordering is preserved.
+					if err := flushPendingText(); err != nil {
+						return err
+					}
 					return writeArtifactPart(a2a.DataPart{Data: normalizeDataPartMap(data)})
 				},
 			})
+			if flushErr := flushPendingText(); runErr == nil {
+				runErr = flushErr
+			}
 			if runErr != nil {
 				if errors.Is(runErr, context.Canceled) {
 					ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCanceled, nil)
@@ -554,37 +599,64 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 			}
 			systemPrompt += "[当前对话本地操作空间]\n- 目录路径: " + convWorkingDir
 		}
+		usageSource := "chat"
+		usageMsgID := msgID
+		if implicitPrep {
+			usageSource = "round_robin_prep"
+			usageMsgID = ""
+		}
 		chatAttrCtx := domain.WithTokenUsageAttribution(execCtx, domain.TokenUsageAttribution{
 			ConversationID: convID,
-			MessageID:      msgID,
+			MessageID:      usageMsgID,
 			TaskRunID:      taskRunID,
 			AgentID:        agent.ID,
-			Source:         "chat",
+			Source:         usageSource,
 		})
 		streamCh, err := e.server.llm.StreamChat(chatAttrCtx, llmCfg, systemPrompt, callMsgs)
 		if err != nil {
 			return e.writeFailure(execCtx, reqCtx, queue, err)
 		}
 
-		for chunk := range streamCh {
-			if chunk.Err != nil {
-				if errors.Is(chunk.Err, context.Canceled) {
-					ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCanceled, nil)
-					ev.Final = true
-					_ = queue.Write(context.Background(), ev)
-					return nil
+		flushTicker := time.NewTicker(textFlushInterval)
+		streamDone := false
+		for !streamDone {
+			select {
+			case chunk, ok := <-streamCh:
+				if !ok {
+					streamDone = true
+					break
 				}
-				return e.writeFailure(execCtx, reqCtx, queue, chunk.Err)
-			}
-			if chunk.Delta != "" {
-				fullText.WriteString(chunk.Delta)
-				if err := writeArtifactPart(a2a.TextPart{Text: chunk.Delta}); err != nil {
+				if chunk.Err != nil {
+					flushTicker.Stop()
+					_ = flushPendingText()
+					if errors.Is(chunk.Err, context.Canceled) {
+						ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCanceled, nil)
+						ev.Final = true
+						_ = queue.Write(context.Background(), ev)
+						return nil
+					}
+					return e.writeFailure(execCtx, reqCtx, queue, chunk.Err)
+				}
+				if chunk.Delta != "" {
+					fullText.WriteString(chunk.Delta)
+					if err := appendTextDelta(chunk.Delta); err != nil {
+						flushTicker.Stop()
+						return fmt.Errorf("write artifact update: %w", err)
+					}
+				}
+				if chunk.Done {
+					streamDone = true
+				}
+			case <-flushTicker.C:
+				if err := flushPendingText(); err != nil {
+					flushTicker.Stop()
 					return fmt.Errorf("write artifact update: %w", err)
 				}
 			}
-			if chunk.Done {
-				break
-			}
+		}
+		flushTicker.Stop()
+		if err := flushPendingText(); err != nil {
+			return fmt.Errorf("write artifact update: %w", err)
 		}
 	}
 
@@ -687,19 +759,74 @@ func metadataInt(meta map[string]any, key string) int {
 	}
 }
 
+// normalizeDataPartMap returns a JSON-safe copy of in without paying a marshal/unmarshal
+// round-trip on every streamed data part. Primitive values are copied directly; only values the
+// JSON codec would rewrite (nested structs, maps with non-string keys, etc.) fall back to encoding.
 func normalizeDataPartMap(in map[string]any) map[string]any {
 	if len(in) == 0 {
 		return map[string]any{}
 	}
-	b, err := json.Marshal(in)
-	if err != nil {
-		return in
-	}
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil {
-		return in
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		if nv, ok := normalizeJSONValue(v); ok {
+			out[k] = nv
+		} else {
+			b, err := json.Marshal(in)
+			if err != nil {
+				return in
+			}
+			var fallback map[string]any
+			if err := json.Unmarshal(b, &fallback); err != nil {
+				return in
+			}
+			return fallback
+		}
 	}
 	return out
+}
+
+// normalizeJSONValue copies JSON-native composites in place; returns false for unknown types.
+func normalizeJSONValue(v any) (any, bool) {
+	switch val := v.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return val, true
+	case json.Number:
+		return val, true
+	case []string:
+		out := make([]any, len(val))
+		for i, s := range val {
+			out[i] = s
+		}
+		return out, true
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			nv, ok := normalizeJSONValue(item)
+			if !ok {
+				return nil, false
+			}
+			out[i] = nv
+		}
+		return out, true
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			nv, ok := normalizeJSONValue(item)
+			if !ok {
+				return nil, false
+			}
+			out[k] = nv
+		}
+		return out, true
+	case map[string]string:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = item
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func metadataTestContext(meta map[string]any) *domain.TestContext {

@@ -30,6 +30,7 @@ type ConversationRepository interface {
 	Delete(ctx context.Context, id string) error
 	AddMember(ctx context.Context, member *ConversationMember) error
 	RemoveMember(ctx context.Context, conversationID, agentID string) error
+	UpdateMemberContextID(ctx context.Context, memberID, contextID string) error
 	WithTx(tx *gorm.DB) ConversationRepository
 	Transaction(ctx context.Context, fn func(tx *gorm.DB) error) error
 	SetObserver(fn func(event string, conversationID string, conv *Conversation))
@@ -51,6 +52,7 @@ type MessageRepository interface {
 	Search(ctx context.Context, query string, conversationID string, limit, offset int) ([]MessageSearchHit, int64, error)
 	ListProcessingByConversation(ctx context.Context, conversationID string) ([]Message, error)
 	RecoverStaleProcessing(ctx context.Context) (int64, error)
+	DeleteByConversation(ctx context.Context, conversationID string) (int64, error)
 	WithTx(tx *gorm.DB) MessageRepository
 	SetObserver(onCreated func(msg *Message), onUpdated func(id string, status MessageStatus, partsJSON, errMsg string), onInvalidated func())
 }
@@ -83,6 +85,7 @@ type TaskRunRepository interface {
 	CancelProcessingByConversation(ctx context.Context, conversationID string) error
 	RecoverStaleProcessing(ctx context.Context) (int64, error)
 	ListByConversation(ctx context.Context, conversationID string, limit int) ([]TaskRun, error)
+	DeleteByConversation(ctx context.Context, conversationID string) error
 	WithTx(tx *gorm.DB) TaskRunRepository
 }
 
@@ -93,7 +96,9 @@ type AttachmentRepository interface {
 	GetByIDs(ctx context.Context, ids []string) ([]Attachment, error)
 	BindToMessage(ctx context.Context, attachmentIDs []string, messageID string) error
 	ListUnboundBefore(ctx context.Context, cutoff time.Time, limit int) ([]Attachment, error)
+	CountUnbound(ctx context.Context) (int64, error)
 	ListOfDeletedConversations(ctx context.Context, limit int) ([]Attachment, error)
+	CountOfDeletedConversations(ctx context.Context) (int64, error)
 	DeleteByIDs(ctx context.Context, ids []string) error
 	WithTx(tx *gorm.DB) AttachmentRepository
 }

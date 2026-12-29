@@ -15,6 +15,41 @@ struct ChatScrollMetrics: Equatable, Sendable {
 @MainActor
 final class ChatScrollController {
     weak var scrollView: NSScrollView?
+    var attachedConversationID: String?
+
+    /// Returns true if the document currently overflows the scroll viewport vertically, or nil if not attached/laid out yet.
+    func contentOverflowsViewport() -> Bool? {
+        guard let scrollView, let docView = scrollView.documentView else { return nil }
+        let docHeight = docView.bounds.height
+        let visibleHeight = scrollView.contentView.bounds.height
+        guard docHeight > 1, visibleHeight > 1 else { return nil }
+        return docHeight > visibleHeight + 2
+    }
+
+    /// Ensures `clipView` scroll origin stays strictly within valid document bounds and wakes up
+    /// lazy scroll layout when switching from a tall conversation to a shorter one.
+    func clampScrollOriginIfNeeded() {
+        guard let scrollView, let docView = scrollView.documentView else { return }
+        let clipView = scrollView.contentView
+        let docBounds = docView.bounds
+        let visibleHeight = clipView.bounds.height
+        guard visibleHeight > 1 else { return }
+
+        let currentY = clipView.bounds.origin.y
+        let targetY: CGFloat
+        if docBounds.height <= visibleHeight {
+            targetY = docBounds.minY
+        } else {
+            let minY = docBounds.minY
+            let maxY = docBounds.maxY - visibleHeight
+            targetY = min(max(currentY, minY), maxY)
+        }
+
+        if abs(targetY - currentY) > 0.5 {
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
+    }
 
     /// Restores a saved `distanceFromBottom` directly on the backing `NSScrollView` clipView.
     func restoreDistanceFromBottom(_ distanceFromBottom: CGFloat) {
@@ -22,7 +57,15 @@ final class ChatScrollController {
         let clipView = scrollView.contentView
         let docBounds = docView.bounds
         let visibleHeight = clipView.bounds.height
-        guard docBounds.height > visibleHeight else { return }
+        guard visibleHeight > 1 else { return }
+
+        guard docBounds.height > visibleHeight else {
+            if abs(clipView.bounds.origin.y - docBounds.minY) > 0.5 {
+                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: docBounds.minY))
+            }
+            scrollView.reflectScrolledClipView(clipView)
+            return
+        }
 
         let maxScrollY = docBounds.height - visibleHeight
         let clampedDist = min(max(0, distanceFromBottom), maxScrollY)
@@ -53,13 +96,15 @@ final class ChatScrollController {
 /// `NSScrollView` on macOS. Provides pixel-accurate bottom/top proximity, instant user scroll-up detection
 /// (eliminating scroll-fighting during agent streaming), and exact scroll offset restoration.
 struct ChatScrollObserver: NSViewRepresentable {
+    let conversationID: String
     let controller: ChatScrollController
-    let onMetricsChange: (ChatScrollMetrics) -> Void
-    let onUserLiveScrollStart: () -> Void
-    let onUserLiveScrollEnd: (ChatScrollMetrics) -> Void
+    let onMetricsChange: (String, ChatScrollMetrics) -> Void
+    let onUserLiveScrollStart: (String) -> Void
+    let onUserLiveScrollEnd: (String, ChatScrollMetrics) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            conversationID: conversationID,
             controller: controller,
             onMetricsChange: onMetricsChange,
             onUserLiveScrollStart: onUserLiveScrollStart,
@@ -76,6 +121,7 @@ struct ChatScrollObserver: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ObserverHostView, context: Context) {
+        context.coordinator.conversationID = conversationID
         context.coordinator.onMetricsChange = onMetricsChange
         context.coordinator.onUserLiveScrollStart = onUserLiveScrollStart
         context.coordinator.onUserLiveScrollEnd = onUserLiveScrollEnd
@@ -109,10 +155,11 @@ struct ChatScrollObserver: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject {
+        var conversationID: String
         var controller: ChatScrollController
-        var onMetricsChange: (ChatScrollMetrics) -> Void
-        var onUserLiveScrollStart: () -> Void
-        var onUserLiveScrollEnd: (ChatScrollMetrics) -> Void
+        var onMetricsChange: (String, ChatScrollMetrics) -> Void
+        var onUserLiveScrollStart: (String) -> Void
+        var onUserLiveScrollEnd: (String, ChatScrollMetrics) -> Void
 
         private weak var observedScrollView: NSScrollView?
         private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
@@ -121,11 +168,13 @@ struct ChatScrollObserver: NSViewRepresentable {
         private var lastDistanceFromBottom: CGFloat = 0
 
         init(
+            conversationID: String,
             controller: ChatScrollController,
-            onMetricsChange: @escaping (ChatScrollMetrics) -> Void,
-            onUserLiveScrollStart: @escaping () -> Void,
-            onUserLiveScrollEnd: @escaping (ChatScrollMetrics) -> Void
+            onMetricsChange: @escaping (String, ChatScrollMetrics) -> Void,
+            onUserLiveScrollStart: @escaping (String) -> Void,
+            onUserLiveScrollEnd: @escaping (String, ChatScrollMetrics) -> Void
         ) {
+            self.conversationID = conversationID
             self.controller = controller
             self.onMetricsChange = onMetricsChange
             self.onUserLiveScrollStart = onUserLiveScrollStart
@@ -141,9 +190,12 @@ struct ChatScrollObserver: NSViewRepresentable {
 
         func attach(to scrollView: NSScrollView) {
             controller.scrollView = scrollView
+            controller.attachedConversationID = conversationID
             guard observedScrollView !== scrollView else { return }
             detach()
             observedScrollView = scrollView
+            controller.scrollView = scrollView
+            controller.attachedConversationID = conversationID
 
             let clipView = scrollView.contentView
             clipView.postsBoundsChangedNotifications = true
@@ -165,7 +217,8 @@ struct ChatScrollObserver: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.onUserLiveScrollStart()
+                    guard let self else { return }
+                    self.onUserLiveScrollStart(self.conversationID)
                 }
             }
 
@@ -188,6 +241,10 @@ struct ChatScrollObserver: NSViewRepresentable {
             boundsObserver = nil
             liveStartObserver = nil
             liveEndObserver = nil
+            if let sv = observedScrollView, controller.scrollView === sv {
+                controller.scrollView = nil
+                controller.attachedConversationID = nil
+            }
             observedScrollView = nil
         }
 
@@ -220,9 +277,9 @@ struct ChatScrollObserver: NSViewRepresentable {
 
         private func emitMetrics(isEndEvent: Bool) {
             guard let metrics = computeMetrics() else { return }
-            onMetricsChange(metrics)
+            onMetricsChange(conversationID, metrics)
             if isEndEvent {
-                onUserLiveScrollEnd(metrics)
+                onUserLiveScrollEnd(conversationID, metrics)
             }
         }
     }

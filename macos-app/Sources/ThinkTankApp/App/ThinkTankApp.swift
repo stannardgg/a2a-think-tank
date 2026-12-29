@@ -1,31 +1,64 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
+    var openMainWindow: (() -> Void)?
+    let menuBarController = MenuBarStatusController()
+    private var reopenObserver: NSObjectProtocol?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        reopenObserver = NotificationCenter.default.addObserver(
+            forName: .thinkTankRequestOpenMainWindow,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.openMainWindow?()
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openMainWindow?()
+        }
+        return true
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
+        menuBarController.stop()
         onTerminate?()
     }
+}
+
+extension Notification.Name {
+    static let thinkTankRequestOpenMainWindow = Notification.Name("ThinkTank.RequestOpenMainWindow")
 }
 
 @main
 struct ThinkTankApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var sidecar = SidecarManager()
     @StateObject private var wsClient = WebSocketClient()
     @StateObject private var vm = ThinkTankViewModel()
 
     var body: some Scene {
-        WindowGroup("A2A Agents 智囊团") {
+        WindowGroup("A2A Agents 智囊团", id: "main") {
             MainContentView(sidecar: sidecar, wsClient: wsClient, vm: vm)
                 .frame(minWidth: 780, minHeight: 560)
                 .onAppear {
                     let manager = sidecar
+                    appDelegate.openMainWindow = {
+                        openWindow(id: "main")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                     appDelegate.onTerminate = {
-                        Task { @MainActor in
-                            manager.stop()
-                        }
+                        // Must be synchronous: async work scheduled here may never run before exit,
+                        // which would orphan the Go sidecar process after Cmd+Q.
+                        manager.stop()
                     }
                     let viewModel = vm
                     wsClient.onEvent = { env in
@@ -34,6 +67,10 @@ struct ThinkTankApp: App {
                     wsClient.onReconnect = {
                         viewModel.handleWebSocketReconnected()
                     }
+                    wsClient.onResync = { convID in
+                        viewModel.handleWebSocketResync(conversationID: convID)
+                    }
+                    appDelegate.menuBarController.start(vm: vm, sidecar: sidecar, wsClient: wsClient)
                     sidecar.start()
                 }
                 .onChange(of: sidecar.port) { _, newPort in
@@ -47,6 +84,12 @@ struct ThinkTankApp: App {
         .defaultSize(width: 1120, height: 740)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("打开主窗口") {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
                 Button("新建 Agent") {
                     vm.openCreateAgent()
                 }
@@ -78,6 +121,13 @@ struct ThinkTankApp: App {
                 }
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(!vm.isStreaming)
+
+                Divider()
+
+                Button("自定义聊天背景…") {
+                    vm.openBackgroundPicker()
+                }
+                .disabled(vm.currentConversation == nil)
             }
         }
 
@@ -154,6 +204,13 @@ struct MainContentView: View {
                         .help("QA 专家套件、环境隔离、证据链门禁、Scope 白名单与 5xx 熔断")
 
                         Button {
+                            vm.openScheduledAgentsManager()
+                        } label: {
+                            Label("定时 Agent", systemImage: "clock.arrow.circlepath")
+                        }
+                        .help("管理定时 Agent（含定时清理沙箱缓存计划与执行记录）")
+
+                        Button {
                             vm.openHarnessInspector()
                         } label: {
                             Label("本机控制", systemImage: "laptopcomputer.and.arrow.down")
@@ -177,9 +234,9 @@ struct MainContentView: View {
                         Button {
                             vm.openSettings()
                         } label: {
-                            Label("模型设置", systemImage: "gearshape")
+                            Label("全局设置", systemImage: "gearshape")
                         }
-                        .help("配置模型供应商、API Key 与上下文策略 (⌘,)")
+                        .help("配置模型供应商、API Key、上下文策略与缓存清理 (⌘,)")
                     }
                 }
         }
@@ -267,6 +324,9 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $vm.showQASuiteManager) {
             QASuiteView(vm: vm)
+        }
+        .sheet(isPresented: $vm.showScheduledAgentsSheet) {
+            ScheduledAgentsView(vm: vm)
         }
         .sheet(isPresented: $vm.showTokenUsageSheet) {
             TokenUsageDashboardView(vm: vm)
@@ -403,6 +463,11 @@ struct MainContentView: View {
                             Task { await vm.createMacOperatorPreset() }
                         } label: {
                             Label("一键创建 Mac 操作助手", systemImage: "laptopcomputer")
+                        }
+                        Button {
+                            Task { _ = await vm.ensureSandboxCleanerScheduledAgent() }
+                        } label: {
+                            Label("一键创建沙箱清理定时 Agent", systemImage: "clock.arrow.circlepath")
                         }
                     } label: {
                         Label("新建 Agent", systemImage: "plus")
@@ -593,7 +658,7 @@ struct MainContentView: View {
                 }
             }
 
-            Text("快捷键：⌘K 全局搜索 · ⌘N 新建 Agent · ⌘, 模型设置")
+            Text("快捷键：⌘K 全局搜索 · ⌘N 新建 Agent · ⌘, 全局设置")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
@@ -624,6 +689,14 @@ struct MainContentView: View {
                             .padding(.vertical, 1)
                             .background(tint.opacity(0.16), in: Capsule())
                             .foregroundStyle(tint)
+                    } else if vm.hasActiveScheduledTask(forAgentID: agent.id) {
+                        Text("定时")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.teal.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.teal)
+                            .help("该 Agent 已绑定运行中的定时任务")
                     } else if agent.isHarnessEnabled {
                         Image(systemName: agent.hasA2AToolsEnabled ? "antenna.radiowaves.left.and.right" : "laptopcomputer")
                             .font(.caption2)

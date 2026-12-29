@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/llm"
@@ -275,9 +276,16 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 
 	policy := s.EffectiveContextPolicy(ctx)
 
+	// Parse PartsJSON exactly once per message; rune counts and transcript text reuse the result.
+	texts := make([]string, len(uncompressed))
+	runeCounts := make([]int, len(uncompressed))
 	totalRunes := 0
-	for _, m := range uncompressed {
-		totalRunes += len([]rune(extractPartsText(m.PartsJSON)))
+	for i, m := range uncompressed {
+		text := extractPartsText(m.PartsJSON)
+		texts[i] = text
+		n := utf8.RuneCountInString(text)
+		runeCounts[i] = n
+		totalRunes += n
 	}
 
 	exceedsCount := policy.SummaryThreshold > 0 && len(uncompressed) >= policy.SummaryThreshold
@@ -299,14 +307,16 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 	}
 	// When triggered by character length, shrink kept window further if recent messages alone still exceed budget.
 	if (exceedsChars || force) && policy.SummaryCharThreshold > 0 {
+		// Sliding suffix sum: shrinking keep by one only subtracts the dropped message's rune count.
+		recentRunes := 0
+		for i := len(uncompressed) - keep; i < len(uncompressed); i++ {
+			recentRunes += runeCounts[i]
+		}
 		for keep > 2 {
-			recentRunes := 0
-			for _, m := range uncompressed[len(uncompressed)-keep:] {
-				recentRunes += len([]rune(extractPartsText(m.PartsJSON)))
-			}
 			if recentRunes <= policy.SummaryCharThreshold*2/3 {
 				break
 			}
+			recentRunes -= runeCounts[len(uncompressed)-keep]
 			keep--
 		}
 	}
@@ -323,14 +333,14 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 
 	beforeRunes := 0
 	var transcript strings.Builder
-	for _, m := range toCompress {
+	for i, m := range toCompress {
 		role := "用户"
 		if m.SenderType == domain.SenderTypeAgent {
 			role = "Agent"
 		}
-		text := extractPartsText(m.PartsJSON)
+		text := texts[i]
 		if text != "" {
-			beforeRunes += len([]rune(text))
+			beforeRunes += runeCounts[i]
 			transcript.WriteString(fmt.Sprintf("%s: %s\n", role, truncateRunes(text, 1600)))
 		}
 	}

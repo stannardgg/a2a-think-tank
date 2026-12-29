@@ -49,41 +49,105 @@ func (r *AttachmentRepo) BindToMessage(ctx context.Context, attachmentIDs []stri
 	if len(attachmentIDs) == 0 {
 		return nil
 	}
-	return r.db.WithContext(ctx).
+	// Only attach still-unbound uploads: re-binding an attachment that belongs to another
+	// message would silently move evidence between messages.
+	res := r.db.WithContext(ctx).
 		Model(&domain.Attachment{}).
 		Where("id IN ?", attachmentIDs).
-		Update("message_id", messageID).Error
+		Where("(message_id IS NULL OR message_id = '')").
+		Update("message_id", messageID)
+	if res.Error != nil {
+		return res.Error
+	}
+	if int(res.RowsAffected) < len(attachmentIDs) {
+		// Idempotent when already bound to this same message; reject cross-message re-binding.
+		var foreign int64
+		if err := r.db.WithContext(ctx).
+			Model(&domain.Attachment{}).
+			Where("id IN ?", attachmentIDs).
+			Where("message_id IS NOT NULL AND message_id <> '' AND message_id <> ?", messageID).
+			Count(&foreign).Error; err != nil {
+			return err
+		}
+		if foreign > 0 {
+			return domain.NewConflictError("附件已绑定到其他消息，无法重复绑定")
+		}
+	}
+	return nil
 }
 
-// ListUnboundBefore returns uploaded attachments that were never bound to a message and are
-// older than the cutoff (candidates for orphan garbage collection).
+const unboundAttachmentWhere = `(attachments.message_id IS NULL OR attachments.message_id = '')
+AND NOT EXISTS (
+	SELECT 1 FROM tool_executions te
+	JOIN conversations c ON c.id = te.conversation_id
+	WHERE te.attachment_id = attachments.id
+)`
+
+// ListUnboundBefore returns uploaded attachments that were never bound to a message (nor
+// referenced by an active conversation's tool execution) and are older than the cutoff.
 func (r *AttachmentRepo) ListUnboundBefore(ctx context.Context, cutoff time.Time, limit int) ([]domain.Attachment, error) {
 	if limit <= 0 {
 		limit = 200
 	}
 	var items []domain.Attachment
 	err := r.db.WithContext(ctx).
-		Where("(message_id IS NULL OR message_id = '') AND created_at < ?", cutoff).
-		Order("created_at ASC").
+		Where(unboundAttachmentWhere+" AND attachments.created_at < ?", cutoff).
+		Order("attachments.created_at ASC").
 		Limit(limit).
 		Find(&items).Error
 	return items, err
 }
 
-// ListOfDeletedConversations returns attachments referenced by messages belonging to
-// soft-deleted conversations.
+// CountUnbound returns the total number of attachments currently unbound to any message
+// or active tool execution.
+func (r *AttachmentRepo) CountUnbound(ctx context.Context) (int64, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&domain.Attachment{}).
+		Where(unboundAttachmentWhere).
+		Count(&count).Error
+	return count, err
+}
+
+const deletedConversationAttachmentWhere = `(
+	EXISTS (
+		SELECT 1 FROM messages m
+		JOIN conversations c ON c.id = m.conversation_id
+		WHERE m.id = attachments.message_id AND c.deleted_at IS NOT NULL
+	)
+	OR (
+		(attachments.message_id IS NULL OR attachments.message_id = '')
+		AND EXISTS (
+			SELECT 1 FROM tool_executions te
+			JOIN conversations c ON c.id = te.conversation_id
+			WHERE te.attachment_id = attachments.id AND c.deleted_at IS NOT NULL
+		)
+	)
+)`
+
+// ListOfDeletedConversations returns attachments referenced by messages or tool executions
+// belonging to soft-deleted conversations.
 func (r *AttachmentRepo) ListOfDeletedConversations(ctx context.Context, limit int) ([]domain.Attachment, error) {
 	if limit <= 0 {
 		limit = 200
 	}
 	var items []domain.Attachment
 	err := r.db.WithContext(ctx).
-		Joins("JOIN messages m ON m.id = attachments.message_id").
-		Joins("JOIN conversations c ON c.id = m.conversation_id").
-		Where("c.deleted_at IS NOT NULL").
+		Where(deletedConversationAttachmentWhere).
+		Order("attachments.created_at ASC").
 		Limit(limit).
 		Find(&items).Error
 	return items, err
+}
+
+// CountOfDeletedConversations returns the count of attachments belonging to soft-deleted conversations.
+func (r *AttachmentRepo) CountOfDeletedConversations(ctx context.Context) (int64, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&domain.Attachment{}).
+		Where(deletedConversationAttachmentWhere).
+		Count(&count).Error
+	return count, err
 }
 
 // DeleteByIDs removes attachment rows by primary key.

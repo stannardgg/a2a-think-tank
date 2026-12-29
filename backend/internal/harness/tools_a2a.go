@@ -66,7 +66,7 @@ func a2aTools() []*ToolSpec {
 			Name:        "delegate_a2a_task",
 			DisplayName: "A2A 派发专家子任务",
 			Group:       ToolGroupA2A,
-			BaseRisk:    RiskRead,
+			BaseRisk:    RiskExec,
 			Description: "通过标准 A2A 协议向指定专家 Agent 派发一项子任务并等待其完成返回结果。适合串行依赖步骤（例如先执行代码变更回归分析，再将受影响接口交给功能或安全专家验证）。",
 			Params: map[string]*schema.ParameterInfo{
 				"agent": {
@@ -102,7 +102,7 @@ func a2aTools() []*ToolSpec {
 			Name:        "delegate_a2a_tasks_parallel",
 			DisplayName: "A2A 并行调度多专家",
 			Group:       ToolGroupA2A,
-			BaseRisk:    RiskRead,
+			BaseRisk:    RiskExec,
 			Description: "通过标准 A2A 协议同时向多位专家 Agent 并发派发子任务（最多 6 个），单个专家失败不影响其他专家，全部完成后汇总返回所有专家的原始报告与 Artifact。",
 			Params: map[string]*schema.ParameterInfo{
 				"tasks": {
@@ -154,7 +154,7 @@ func a2aTools() []*ToolSpec {
 			Name:        "run_staged_qa_plan",
 			DisplayName: "分阶段隔离测试编排",
 			Group:       ToolGroupA2A,
-			BaseRisk:    RiskRead,
+			BaseRisk:    RiskExec,
 			Description: "以最高治理级别编排多专家测试：1) 强制分阶段执行（Stage 1 变更/基线分析 -> Stage 2 只读/轻量并行如 UI 与功能 -> Stage 3 破坏性/高负载如安全扫描与性能压测严格串行隔离），并为每位专家分配独立 TestContext（专属租户/测试账号/数据前缀/独立沙箱目录）；2) 确定性证据链门禁，校验所有专家缺陷证据并区分「确认缺陷 (confirmed_defect)」与「疑似告警 (suspected_alert)」；3) 强制校验 Scope 白名单与实时 5xx 全局熔断（超阈值自动向所有在途专家发送 A2A Task Cancel）。",
 			Params: map[string]*schema.ParameterInfo{
 				"target_url": {

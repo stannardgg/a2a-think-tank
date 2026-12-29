@@ -137,6 +137,24 @@ func (g *QAGovernanceService) GetRun(ctx context.Context, runID string) (*domain
 	return g.qaRunRepo.GetByID(ctx, runID)
 }
 
+// ActiveRunIDs returns a snapshot set of QA run IDs currently executing so storage GC never
+// removes an in-flight sandbox directory.
+func (g *QAGovernanceService) ActiveRunIDs() map[string]bool {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.activeRuns) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(g.activeRuns))
+	for id := range g.activeRuns {
+		out[id] = true
+	}
+	return out
+}
+
 // RunStagedQAPlan executes a full governed multi-specialist QA plan with:
 // - Scope Whitelist pre-validation & narrowing protection
 // - Staged isolation (Stage 1 analysis -> Stage 2 readonly/light parallel -> Stage 3 intrusive/heavy sequential)
@@ -180,7 +198,9 @@ func (g *QAGovernanceService) RunStagedQAPlanAsync(req harness.StagedQAPlanReque
 			}
 		}()
 		run, err := g.runStagedQAPlanWithHooks(context.Background(), req, nil, nil, nil, func(run *domain.QARunRecord) {
-			signal(readyResult{run: run})
+			// Hand the HTTP layer a detached snapshot: the background goroutine keeps mutating
+			// the live record (stages/findings/status) while the response is being serialized.
+			signal(readyResult{run: cloneQARunRecordSnapshot(run)})
 		})
 		signal(readyResult{run: run, err: err})
 	}()
@@ -191,6 +211,23 @@ func (g *QAGovernanceService) RunStagedQAPlanAsync(req harness.StagedQAPlanReque
 	case <-time.After(15 * time.Second):
 		return nil, domain.NewInternalError(errors.New("QA 任务入队超时，请稍后重试"))
 	}
+}
+
+// cloneQARunRecordSnapshot deep-copies a QA run record at a single point in time so callers
+// (HTTP JSON serialization) never race with background mutations of the live pointer.
+func cloneQARunRecordSnapshot(run *domain.QARunRecord) *domain.QARunRecord {
+	if run == nil {
+		return nil
+	}
+	raw, err := json.Marshal(run)
+	if err == nil {
+		var out domain.QARunRecord
+		if unmarshalErr := json.Unmarshal(raw, &out); unmarshalErr == nil {
+			return &out
+		}
+	}
+	cp := *run
+	return &cp
 }
 
 func (g *QAGovernanceService) runStagedQAPlanWithHooks(
@@ -330,7 +367,7 @@ func (g *QAGovernanceService) runStagedQAPlanWithHooks(
 		onReady(runRecord)
 	}
 
-	active := newActiveQARun(ctx, req, runID, breakerCfg, g.client, func(st domain.CircuitBreakerState) {
+	active := newActiveQARun(ctx, req, runID, breakerCfg, effectiveScope, g.client, func(st domain.CircuitBreakerState) {
 		emitGov("circuit_breaker_tripped", map[string]any{
 			"status":          "aborted_circuit_breaker",
 			"reason":          st.Reason,

@@ -242,3 +242,220 @@ func buildHarnessSystemPrompt(basePrompt, workDir string, cfg domain.HarnessConf
 
 	return b.String()
 }
+
+// buildMaxStepsSummaryMessages flattens the multi-step ReAct trajectory into a provider-agnostic
+// plain-text message sequence (with no tool_calls / tool role messages) so a tool-free final
+// synthesis turn works reliably across OpenAI, DeepSeek, Qwen, Doubao, and native Gemini APIs.
+func buildMaxStepsSummaryMessages(convoMsgs []*schema.Message, stepExecs []domain.ToolExecution) []*schema.Message {
+	const summaryTranscriptBudget = 24000
+
+	out := make([]*schema.Message, 0, 6)
+	var sysBuf strings.Builder
+	var initialUserParts []string
+	var traceBuf strings.Builder
+
+	// Collect leading system prompt(s) and original conversation turns up to the first tool-calling assistant turn.
+	firstToolTurnIdx := len(convoMsgs)
+	for i, m := range convoMsgs {
+		if m == nil {
+			continue
+		}
+		if m.Role == schema.Assistant && len(m.ToolCalls) > 0 {
+			firstToolTurnIdx = i
+			break
+		}
+		if m.Role == schema.Tool {
+			firstToolTurnIdx = i
+			break
+		}
+	}
+
+	for i := 0; i < firstToolTurnIdx; i++ {
+		m := convoMsgs[i]
+		if m == nil {
+			continue
+		}
+		switch m.Role {
+		case schema.System:
+			if txt := strings.TrimSpace(m.Content); txt != "" {
+				if sysBuf.Len() > 0 {
+					sysBuf.WriteString("\n\n")
+				}
+				sysBuf.WriteString(txt)
+			}
+		case schema.Assistant:
+			if txt := strings.TrimSpace(m.Content); txt != "" {
+				out = append(out, schema.AssistantMessage(txt, nil))
+			}
+		default:
+			txt := extractEinoPlainText(m)
+			if txt != "" {
+				initialUserParts = append(initialUserParts, txt)
+				out = append(out, schema.UserMessage(txt))
+			}
+		}
+	}
+
+	// Flatten all tool-calling steps & observations into a structured chronological digest.
+	for i := firstToolTurnIdx; i < len(convoMsgs); i++ {
+		m := convoMsgs[i]
+		if m == nil {
+			continue
+		}
+		switch m.Role {
+		case schema.Assistant:
+			if txt := strings.TrimSpace(m.Content); txt != "" {
+				traceBuf.WriteString("[中间分析]\n")
+				traceBuf.WriteString(truncateMiddle(txt, 1600))
+				traceBuf.WriteString("\n")
+			}
+			for _, tc := range m.ToolCalls {
+				name := strings.TrimSpace(tc.Function.Name)
+				args := truncateMiddle(strings.TrimSpace(tc.Function.Arguments), 260)
+				traceBuf.WriteString(fmt.Sprintf("[调用工具] %s(%s)\n", name, args))
+			}
+		case schema.Tool:
+			name := strings.TrimSpace(m.ToolName)
+			if name == "" {
+				name = "tool"
+			}
+			obsText := truncateMiddle(strings.TrimSpace(m.Content), 1800)
+			traceBuf.WriteString(fmt.Sprintf("[工具结果 %s]\n%s\n\n", name, obsText))
+		default:
+			if txt := extractEinoPlainText(m); txt != "" {
+				traceBuf.WriteString("[补充观察]\n")
+				traceBuf.WriteString(truncateMiddle(txt, 800))
+				traceBuf.WriteString("\n")
+			}
+		}
+	}
+
+	// If stepExecs carries structured details not captured in convoMsgs, append concise highlights.
+	if traceBuf.Len() == 0 && len(stepExecs) > 0 {
+		for _, ex := range stepExecs {
+			traceBuf.WriteString(fmt.Sprintf("- 步骤 #%d %s (%s): %s\n", ex.StepIndex, ex.ToolName, ex.Status, truncateMiddle(ex.Summary, 160)))
+			if strings.TrimSpace(ex.Output) != "" {
+				traceBuf.WriteString("  输出: " + truncateMiddle(strings.TrimSpace(ex.Output), 900) + "\n")
+			} else if strings.TrimSpace(ex.ErrorMessage) != "" {
+				traceBuf.WriteString("  错误: " + truncateMiddle(strings.TrimSpace(ex.ErrorMessage), 300) + "\n")
+			}
+		}
+	}
+
+	transcript := strings.TrimSpace(traceBuf.String())
+	if runes := []rune(transcript); len(runes) > summaryTranscriptBudget {
+		head := summaryTranscriptBudget / 3
+		tail := summaryTranscriptBudget - head
+		transcript = string(runes[:head]) + "\n\n…[中间较早工具轨迹已折叠]…\n\n" + string(runes[len(runes)-tail:])
+	}
+
+	finalPrompt := strings.Builder{}
+	finalPrompt.WriteString("你已完成本轮多步信息收集与工具执行，现进入最终总结输出阶段。\n")
+	if transcript != "" {
+		finalPrompt.WriteString("\n以下是本轮已执行的工具轨迹与收集到的全部中间结果：\n")
+		finalPrompt.WriteString(transcript)
+		finalPrompt.WriteString("\n\n")
+	}
+	finalPrompt.WriteString("要求：\n")
+	finalPrompt.WriteString("1. 不要再请求调用任何工具，也不要输出“已达到步数上限”“达到限制”“已自动停止”等限制性报错文案。\n")
+	finalPrompt.WriteString("2. 请直接基于已获取的事实、工具输出与中间分析，向用户给出完整、清晰、结构化的最终总结回答（包含核心结论、关键依据/数据，以及如有尚未覆盖的细节时的简要下一步建议）。\n")
+	finalPrompt.WriteString("3. 只陈述真实核查到的信息，不要编造未获取的数据。")
+
+	result := make([]*schema.Message, 0, len(out)+2)
+	if sysBuf.Len() > 0 {
+		result = append(result, schema.SystemMessage(sysBuf.String()))
+	}
+	if len(out) == 0 && len(initialUserParts) == 0 {
+		result = append(result, schema.UserMessage(finalPrompt.String()))
+	} else {
+		result = append(result, out...)
+		result = append(result, schema.UserMessage(finalPrompt.String()))
+	}
+	return result
+}
+
+func extractEinoPlainText(m *schema.Message) string {
+	if m == nil {
+		return ""
+	}
+	if len(m.UserInputMultiContent) == 0 {
+		return strings.TrimSpace(m.Content)
+	}
+	var b strings.Builder
+	for _, p := range m.UserInputMultiContent {
+		if p.Type == schema.ChatMessagePartTypeText && strings.TrimSpace(p.Text) != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(strings.TrimSpace(p.Text))
+		}
+	}
+	return b.String()
+}
+
+// buildDeterministicFallbackSummary generates a clean, user-friendly Markdown summary from
+// executed tool records whenever the final LLM synthesis pass cannot produce output.
+func buildDeterministicFallbackSummary(stepExecs []domain.ToolExecution, existingText string) string {
+	if len(stepExecs) == 0 {
+		if strings.TrimSpace(existingText) != "" {
+			return ""
+		}
+		return "已完成当前阶段的信息核查与分析，以上为目前已整理的阶段性结论；如需针对某一具体方向继续深入，请直接告知。"
+	}
+
+	var completed, failed int
+	for _, ex := range stepExecs {
+		if ex.Status == "completed" {
+			completed++
+		} else {
+			failed++
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("### 执行结果总结\n\n")
+	b.WriteString(fmt.Sprintf("本轮共执行 **%d** 项操作（成功 %d 项", len(stepExecs), completed))
+	if failed > 0 {
+		b.WriteString(fmt.Sprintf("，异常/跳过 %d 项", failed))
+	}
+	b.WriteString("），核心结果汇总如下：\n\n")
+
+	// Include up to the most recent 8 tool executions with concise key outputs.
+	start := 0
+	if len(stepExecs) > 8 {
+		start = len(stepExecs) - 8
+		b.WriteString(fmt.Sprintf("- （已省略更早的 %d 步记录，以下展示最近 %d 步关键结果）\n", start, len(stepExecs)-start))
+	}
+	for _, ex := range stepExecs[start:] {
+		label := ex.ToolName
+		if strings.TrimSpace(ex.Summary) != "" {
+			label = fmt.Sprintf("`%s`（%s）", ex.ToolName, truncateMiddle(strings.TrimSpace(ex.Summary), 90))
+		} else {
+			label = fmt.Sprintf("`%s`", ex.ToolName)
+		}
+		statusLabel := "已完成"
+		switch ex.Status {
+		case "failed":
+			statusLabel = "执行失败"
+		case "blocked":
+			statusLabel = "已拦截"
+		case "rejected":
+			statusLabel = "未批准"
+		case "canceled":
+			statusLabel = "已取消"
+		}
+		b.WriteString(fmt.Sprintf("- **步骤 #%d** %s — %s", ex.StepIndex, label, statusLabel))
+		if ex.Status == "completed" {
+			snippet := strings.TrimSpace(ex.Output)
+			snippet = strings.ReplaceAll(snippet, "\r\n", "\n")
+			if snippet != "" && snippet != "(无输出)" && snippet != "(工具执行完成，无输出)" {
+				b.WriteString("\n  > " + strings.ReplaceAll(truncateMiddle(snippet, 260), "\n", "\n  > "))
+			}
+		} else if strings.TrimSpace(ex.ErrorMessage) != "" {
+			b.WriteString("：" + truncateMiddle(strings.TrimSpace(ex.ErrorMessage), 160))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n如需基于上述结果继续排查或执行后续步骤，请直接说明下一步目标。")
+	return b.String()
+}

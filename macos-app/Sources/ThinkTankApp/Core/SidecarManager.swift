@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 
@@ -56,10 +57,19 @@ final class SidecarManager: ObservableObject {
 
         proc.terminationHandler = { [weak self] terminated in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if case .running = self.state {
+                guard let self, self.process === terminated else { return }
+                switch self.state {
+                case .running:
                     self.state = .failed("后端进程意外退出 (code: \(terminated.terminationStatus))")
+                case .starting:
+                    // Crash during startup must not leave the UI stuck in `.starting`.
+                    self.state = .failed("后端进程启动失败并退出 (code: \(terminated.terminationStatus))")
+                case .stopped, .failed:
+                    break
                 }
+                self.process = nil
+                self.outputPipe = nil
+                self.port = nil
             }
         }
 
@@ -70,11 +80,25 @@ final class SidecarManager: ObservableObject {
         }
     }
 
+    /// Synchronously stops the bundled Go server so application termination cannot orphan it.
+    /// Sends SIGTERM first and escalates to SIGKILL if the process does not exit promptly.
     func stop() {
         outputPipe?.fileHandleForReading.readabilityHandler = nil
-        if let proc = process, proc.isRunning {
-            proc.terminate()
-            proc.waitUntilExit()
+        if let proc = process {
+            proc.terminationHandler = nil
+            if proc.isRunning {
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(2.0)
+                while proc.isRunning && Date() < deadline {
+                    usleep(50_000)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                    proc.waitUntilExit()
+                } else {
+                    proc.waitUntilExit()
+                }
+            }
         }
         process = nil
         outputPipe = nil
@@ -84,7 +108,7 @@ final class SidecarManager: ObservableObject {
     }
 
     private func handleReady(port: Int) async {
-        guard self.port == nil else { return }
+        guard self.port == nil, case .starting = self.state else { return }
         self.port = port
         let client = APIClient(port: port, authToken: authToken)
         do {

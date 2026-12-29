@@ -116,6 +116,20 @@ func TestQASuiteOrchestratorSpecialistsAndConformanceEndToEnd(t *testing.T) {
 		t.Fatalf("expected default QA group in moderator mode with orchestrator as moderator, got %+v", suiteRes.Group)
 	}
 
+	// Delegation / staged-QA orchestration tools carry exec risk and require approval under the
+	// default ask_writes policy. This end-to-end suite has no interactive approver, so switch the
+	// orchestrator and all specialists to auto approval before exercising real A2A delegation.
+	for _, a := range append([]domain.Agent{*suiteRes.Orchestrator}, suiteRes.Specialists...) {
+		hc := domain.DefaultHarnessConfig()
+		if a.HarnessConfig != nil {
+			hc = *a.HarnessConfig
+		}
+		hc.ApprovalPolicy = domain.HarnessApprovalAuto
+		putJSON(t, srv.URL+"/api/v1/agents/"+a.ID, map[string]any{
+			"harness_config": hc,
+		}, http.StatusOK)
+	}
+
 	// 3. Verify every specialist publishes its exact declared Skills in /.well-known/agent.json
 	expectedSkills := map[string][]string{
 		service.PresetKeyQAFunctionalContract: {"api_contract_test", "business_flow_test"},

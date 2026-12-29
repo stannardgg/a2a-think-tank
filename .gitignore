@@ -33,6 +33,7 @@ xcuserdata/
 /qa_sandbox_sec/
 /qa_sandbox_funccontract/
 /qa-sandbox/
+/qa-sandbox-codegen/
 
 # Local workspace memory / assistant working records
 /.workbuddy/

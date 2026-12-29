@@ -172,6 +172,13 @@ func extractGeminiTokenUsage(resp *geminiGenerateResponse) *domain.TokenUsage {
 }
 
 func extractGeminiResponseMessage(resp *geminiGenerateResponse) (*schema.Message, error) {
+	return extractGeminiResponseMessageWithIndexBase(resp, 0)
+}
+
+// extractGeminiResponseMessageWithIndexBase converts a Gemini response/chunk into an Eino
+// message. indexBase offsets ToolCall.Index so streamed chunks accumulate monotonically within
+// a single stream instead of restarting at zero for every chunk.
+func extractGeminiResponseMessageWithIndexBase(resp *geminiGenerateResponse, indexBase int) (*schema.Message, error) {
 	if resp == nil {
 		return nil, nil
 	}
@@ -212,7 +219,7 @@ func extractGeminiResponseMessage(resp *geminiGenerateResponse) (*schema.Message
 			if err != nil || len(argsBytes) == 0 || string(argsBytes) == "null" {
 				argsBytes = []byte("{}")
 			}
-			idx := len(toolCalls)
+			idx := indexBase + len(toolCalls)
 			toolCalls = append(toolCalls, schema.ToolCall{
 				Index: &idx,
 				ID:    callID,

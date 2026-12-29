@@ -98,6 +98,9 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 		agentMsgs = make([]*domain.Message, 0, len(targets))
 		for i, t := range targets {
 			agentMsg, run := buildAgentPlaceholder(conv.ID, t.agent, t.member.A2AContextID, time.Duration(i+1)*time.Millisecond)
+			if conv.GroupMode == domain.GroupModeRoundRobin && i > 0 {
+				agentMsg.Status = domain.MessageStatusPending
+			}
 			agentMsgs = append(agentMsgs, agentMsg)
 			runs = append(runs, run)
 			refs = append(refs, AgentRunRef{Message: agentMsg, TaskRunID: run.ID})
@@ -283,12 +286,30 @@ func (s *ChatService) runAgentStream(
 		s.mu.Unlock()
 	}()
 
+	// Transition queued (pending) round-robin placeholders into active streaming right as their
+	// visible turn begins, and anchor run.StartedAt to the turn start so elapsed latency is accurate.
+	nowStart := time.Now()
+	run.StartedAt = nowStart
+	run.Status = string(domain.MessageStatusStreaming)
+	if err := s.runRepo.Update(bgCtx, run); err != nil {
+		logger.Warn("persist streaming task run start failed", "error", err)
+	}
+	if agentMsg.Status == domain.MessageStatusPending {
+		agentMsg.Status = domain.MessageStatusStreaming
+		if err := s.msgRepo.UpdateStatus(bgCtx, agentMsg.ID, domain.MessageStatusStreaming, "", ""); err != nil {
+			logger.Warn("persist streaming message status transition failed", "message_id", agentMsg.ID, "error", err)
+		}
+	}
+
 	s.publish(conversationID, domain.StreamEnvelope{
 		Event:          "message.start",
 		ConversationID: conversationID,
 		MessageID:      agentMsg.ID,
 		AgentID:        agent.ID,
 		TaskRunID:      run.ID,
+		Data: map[string]any{
+			"started_at_ms": run.StartedAt.UnixMilli(),
+		},
 	})
 
 	reqMeta := make(map[string]any, len(metadata)+4)
@@ -657,7 +678,10 @@ streamDone:
 			MessageID:      agentMsg.ID,
 			AgentID:        agent.ID,
 			TaskRunID:      run.ID,
-			Data:           map[string]any{"error": finalErr},
+			Data: map[string]any{
+				"error":      finalErr,
+				"latency_ms": run.LatencyMS,
+			},
 		})
 		return
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/harness"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -59,6 +60,7 @@ type activeQARun struct {
 	callerAgentID  string
 	taskRunID      string
 	cfg            domain.CircuitBreakerConfig
+	scope          domain.ScopePolicy
 	client         domain.A2AClient
 	runCtx         context.Context
 	runCancel      context.CancelFunc
@@ -74,6 +76,7 @@ func newActiveQARun(
 	req harness.StagedQAPlanRequest,
 	runID string,
 	cfg domain.CircuitBreakerConfig,
+	scope domain.ScopePolicy,
 	client domain.A2AClient,
 	onTrip func(state domain.CircuitBreakerState),
 ) *activeQARun {
@@ -85,6 +88,7 @@ func newActiveQARun(
 		callerAgentID:  req.CallerAgentID,
 		taskRunID:      req.TaskRunID,
 		cfg:            cfg,
+		scope:          scope,
 		client:         client,
 		runCtx:         runCtx,
 		runCancel:      runCancel,
@@ -251,8 +255,53 @@ func (a *activeQARun) StartHealthProbe(probeURL string) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return
 	}
+	// Every probe connection and redirect hop is checked against the run's Scope policy:
+	// string-level URL validation first, then the actually resolved IP via CheckResolvedIP.
+	scope := a.scope
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		var lastErr error
+		for _, ip := range ips {
+			if scope.EnforceScope {
+				if ipErr := scope.CheckResolvedIP(ip.IP); ipErr != nil {
+					lastErr = ipErr
+					continue
+				}
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("健康探测无法解析目标主机 %q", host)
+	}
 	probeClient := &http.Client{
-		Timeout: time.Duration(a.cfg.ProbeTimeoutSec) * time.Second,
+		Timeout:   time.Duration(a.cfg.ProbeTimeoutSec) * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects during health probe")
+			}
+			if scope.EnforceScope {
+				if err := scope.ValidateURLWithDNS(req.Context(), req.URL.String()); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	}
 
 	probeOnce := func() {

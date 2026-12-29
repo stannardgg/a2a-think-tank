@@ -7,6 +7,7 @@ import (
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/llm"
 	"github.com/a2a-think-tank/backend/internal/repository"
+	einoModel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"io"
 	"os"
@@ -28,6 +29,7 @@ type RunRequest struct {
 	Messages               []domain.LLMMessage
 	SupportsImages         bool
 	DelegationDepth        int
+	ImplicitPrep           bool
 	TestContext            *domain.TestContext
 }
 
@@ -46,6 +48,10 @@ type Runner struct {
 	llmProvider    *llm.EinoProvider
 	saveAttachment AttachmentSaver
 	a2aBridge      A2ABridge
+	sandboxCleaner SandboxCleaner
+
+	// newToolModelFn allows deterministic in-process tests without opening TCP sockets.
+	newToolModelFn func(ctx context.Context, cfg domain.LLMConfig, tools []*schema.ToolInfo) (einoModel.ToolCallingChatModel, string, error)
 }
 
 func NewRunner(
@@ -69,6 +75,21 @@ func (r *Runner) SetA2ABridge(bridge A2ABridge) {
 	r.a2aBridge = bridge
 }
 
+// SetSandboxCleaner wires the sandbox cache inspection/cleanup bridge into maintenance tools.
+func (r *Runner) SetSandboxCleaner(cleaner SandboxCleaner) {
+	r.sandboxCleaner = cleaner
+}
+
+func (r *Runner) createToolCallingModel(ctx context.Context, cfg domain.LLMConfig, tools []*schema.ToolInfo) (einoModel.ToolCallingChatModel, string, error) {
+	if r.newToolModelFn != nil {
+		return r.newToolModelFn(ctx, cfg, tools)
+	}
+	if r.llmProvider == nil {
+		return nil, "", errors.New("llm provider not initialized")
+	}
+	return r.llmProvider.NewToolCallingModel(ctx, cfg, tools)
+}
+
 func (r *Runner) Registry() *Registry {
 	return r.registry
 }
@@ -87,6 +108,9 @@ func (r *Runner) ListExecutions(ctx context.Context, conversationID string, limi
 // Run executes the agent harness loop and returns the final assistant reply text.
 func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string, error) {
 	cfg := req.HarnessConfig.Normalize()
+	if req.ImplicitPrep && cfg.MaxSteps > 6 {
+		cfg.MaxSteps = 6
+	}
 	isQAAgent := req.TestContext != nil || strings.HasPrefix(req.Agent.PresetKey, "qa_")
 	// Always make deterministic QA finding reporting available when running inside a QA TestContext or QA preset agent.
 	if isQAAgent {
@@ -157,10 +181,12 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		ConversationWorkingDir: convWorkDir,
 		CommandTimeoutS:        cfg.CommandTimeoutSec,
 		DelegationDepth:        req.DelegationDepth,
+		ImplicitPrep:           req.ImplicitPrep,
 		TestContext:            effectiveTestCtx,
 		EnvVars:                effectiveTestCtx.EnvMap(),
 		SaveAttachment:         r.saveAttachment,
 		A2A:                    r.a2aBridge,
+		SandboxCleaner:         r.sandboxCleaner,
 		NotifyToolEvent: func(ev ToolEvent) {
 			if cb.OnToolEvent != nil {
 				cbMu.Lock()
@@ -190,21 +216,34 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 			}
 		},
 		ExecutedTools: func() []domain.ToolExecution {
+			stepExecMu.Lock()
+			defer stepExecMu.Unlock()
 			cp := make([]domain.ToolExecution, len(stepExecs))
 			copy(cp, stepExecs)
 			return cp
 		},
 	}
 
-	toolModel, provider, err := r.llmProvider.NewToolCallingModel(ctx, req.LLMConfig, toolInfos)
+	toolModel, provider, err := r.createToolCallingModel(ctx, req.LLMConfig, toolInfos)
 	if err != nil {
 		return "", err
 	}
-	_, _, _, resolvedModel := r.llmProvider.ResolveConfig(ctx, req.LLMConfig)
-	usageRecorder := r.llmProvider.UsageRecorder()
+	resolvedModel := req.LLMConfig.Model
+	var usageRecorder domain.TokenUsageRecorder
+	if r.llmProvider != nil {
+		_, _, _, resolvedModel = r.llmProvider.ResolveConfig(ctx, req.LLMConfig)
+		usageRecorder = r.llmProvider.UsageRecorder()
+	}
 
 	if strings.EqualFold(provider, "mock") {
 		return r.runMockHarness(ctx, req, cfg, execCtx, cb, recordExec)
+	}
+
+	usageSource := "harness"
+	usageMsgID := req.MessageID
+	if req.ImplicitPrep {
+		usageSource = "round_robin_prep"
+		usageMsgID = ""
 	}
 
 	convoMsgs := llm.BuildEinoMessages(augmentedPrompt, req.Messages)
@@ -228,10 +267,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		stepCallID := fmt.Sprintf("hstep_%d_%s", step, strings.TrimPrefix(domain.NewID(""), "-"))
 		stepAttr := domain.TokenUsageAttribution{
 			ConversationID: req.ConversationID,
-			MessageID:      req.MessageID,
+			MessageID:      usageMsgID,
 			TaskRunID:      req.TaskRunID,
 			AgentID:        req.Agent.ID,
-			Source:         "harness",
+			Source:         usageSource,
 			CallID:         stepCallID,
 		}
 		estInput := llm.EstimateEinoMessagesInputTokens(convoMsgs)
@@ -451,12 +490,198 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		}
 	}
 
-	limitNote := fmt.Sprintf("\n\n⚠️ 已达到单轮最大连续执行步数上限（%d 步），已自动停止。如需继续，请发消息指示下一步。", cfg.MaxSteps)
-	fullAssistantText.WriteString(limitNote)
-	if cb.OnTextDelta != nil {
-		_ = cb.OnTextDelta(limitNote)
+	if ctx.Err() != nil {
+		return fullAssistantText.String(), ctx.Err()
+	}
+
+	// Max steps reached while the model still requested tools: run a tool-free fallback synthesis
+	// turn so the user always gets a coherent summary of gathered results instead of a limit error.
+	stepExecMu.Lock()
+	execSnapshot := make([]domain.ToolExecution, len(stepExecs))
+	copy(execSnapshot, stepExecs)
+	stepExecMu.Unlock()
+
+	if err := r.synthesizeMaxStepsFallback(
+		ctx,
+		req,
+		convoMsgs,
+		execSnapshot,
+		provider,
+		resolvedModel,
+		usageSource,
+		usageMsgID,
+		usageRecorder,
+		&fullAssistantText,
+		cb,
+	); err != nil {
+		return fullAssistantText.String(), err
 	}
 	return fullAssistantText.String(), nil
+}
+
+// synthesizeMaxStepsFallback performs a tool-free final summary turn over the gathered trajectory,
+// falling back deterministically to structured execution highlights if the summary LLM call fails
+// or produces empty output.
+func (r *Runner) synthesizeMaxStepsFallback(
+	ctx context.Context,
+	req RunRequest,
+	convoMsgs []*schema.Message,
+	stepExecs []domain.ToolExecution,
+	provider string,
+	resolvedModel string,
+	usageSource string,
+	usageMsgID string,
+	usageRecorder domain.TokenUsageRecorder,
+	fullAssistantText *strings.Builder,
+	cb Callbacks,
+) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	emitSeparatorIfNeeded := func() error {
+		if fullAssistantText.Len() == 0 {
+			return nil
+		}
+		cur := fullAssistantText.String()
+		if strings.HasSuffix(cur, "\n\n") {
+			return nil
+		}
+		sep := "\n\n"
+		if strings.HasSuffix(cur, "\n") {
+			sep = "\n"
+		}
+		fullAssistantText.WriteString(sep)
+		if cb.OnTextDelta != nil {
+			return cb.OnTextDelta(sep)
+		}
+		return nil
+	}
+
+	summaryMsgs := buildMaxStepsSummaryMessages(convoMsgs, stepExecs)
+	summaryModel, _, modelErr := r.createToolCallingModel(ctx, req.LLMConfig, nil)
+
+	var summaryText strings.Builder
+	streamedOK := false
+
+	if modelErr == nil && summaryModel != nil {
+		sumCallID := fmt.Sprintf("hsummary_%s", strings.TrimPrefix(domain.NewID(""), "-"))
+		sumAttr := domain.TokenUsageAttribution{
+			ConversationID: req.ConversationID,
+			MessageID:      usageMsgID,
+			TaskRunID:      req.TaskRunID,
+			AgentID:        req.Agent.ID,
+			Source:         usageSource,
+			CallID:         sumCallID,
+		}
+		estInput := llm.EstimateEinoMessagesInputTokens(summaryMsgs)
+		if usageRecorder != nil && estInput > 0 {
+			usageRecorder.PublishLiveUsage(sumAttr, sumCallID, provider, resolvedModel, llm.NormalizeTokenUsage(estInput, 0, estInput, true))
+		}
+
+		streamReader, streamErr := summaryModel.Stream(ctx, summaryMsgs)
+		if streamErr == nil {
+			var stepUsage *domain.TokenUsage
+			lastLivePush := time.Now()
+			sepEmitted := false
+
+			recordSummaryUsage := func() {
+				if usageRecorder == nil {
+					return
+				}
+				var final domain.TokenUsage
+				if stepUsage != nil && stepUsage.TotalTokens > 0 {
+					final = *stepUsage
+				} else {
+					estOut := llm.EstimateTextTokens(summaryText.String())
+					if estInput == 0 && estOut == 0 {
+						return
+					}
+					final = llm.NormalizeTokenUsage(estInput, estOut, 0, true)
+				}
+				usageRecorder.RecordUsage(ctx, sumAttr, provider, resolvedModel, final)
+			}
+
+			for {
+				chunk, recvErr := streamReader.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					streamedOK = true
+					break
+				}
+				if recvErr != nil {
+					streamReader.Close()
+					if summaryText.Len() > 0 || stepUsage != nil {
+						recordSummaryUsage()
+					}
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					streamedOK = false
+					break
+				}
+				if chunk == nil {
+					continue
+				}
+				if chunk.ResponseMeta != nil && chunk.ResponseMeta.Usage != nil {
+					if u := llm.TokenUsageFromEino(chunk.ResponseMeta.Usage); u != nil {
+						stepUsage = u
+					}
+				}
+				if chunk.Content != "" {
+					if !sepEmitted {
+						if err := emitSeparatorIfNeeded(); err != nil {
+							streamReader.Close()
+							recordSummaryUsage()
+							return err
+						}
+						sepEmitted = true
+					}
+					summaryText.WriteString(chunk.Content)
+					fullAssistantText.WriteString(chunk.Content)
+					if cb.OnTextDelta != nil {
+						if err := cb.OnTextDelta(chunk.Content); err != nil {
+							streamReader.Close()
+							recordSummaryUsage()
+							return err
+						}
+					}
+				}
+				if usageRecorder != nil && time.Since(lastLivePush) >= 220*time.Millisecond {
+					lastLivePush = time.Now()
+					if stepUsage != nil {
+						usageRecorder.PublishLiveUsage(sumAttr, sumCallID, provider, resolvedModel, *stepUsage)
+					} else if estOut := llm.EstimateTextTokens(summaryText.String()); estInput > 0 || estOut > 0 {
+						usageRecorder.PublishLiveUsage(sumAttr, sumCallID, provider, resolvedModel, llm.NormalizeTokenUsage(estInput, estOut, 0, true))
+					}
+				}
+			}
+			streamReader.Close()
+			if streamedOK {
+				recordSummaryUsage()
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// Deterministic fallback if the summary LLM call failed or returned empty text.
+	if !streamedOK || strings.TrimSpace(summaryText.String()) == "" {
+		fallback := buildDeterministicFallbackSummary(stepExecs, fullAssistantText.String())
+		if strings.TrimSpace(fallback) != "" {
+			if err := emitSeparatorIfNeeded(); err != nil {
+				return err
+			}
+			fullAssistantText.WriteString(fallback)
+			if cb.OnTextDelta != nil {
+				if err := cb.OnTextDelta(fallback); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // maxParallelToolCalls bounds concurrent read-only tool fan-out per step.

@@ -181,15 +181,6 @@ final class APIClient: Sendable {
         self.authToken = authToken
     }
 
-    func attachmentContentURL(id: String) -> URL {
-        let base = baseURL.appendingPathComponent("attachments/\(id)/content")
-        guard !authToken.isEmpty, var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
-            return base
-        }
-        comps.queryItems = [URLQueryItem(name: "token", value: authToken)]
-        return comps.url ?? base
-    }
-
     private func makeRequest(url: URL, method: String = "GET") -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -500,6 +491,24 @@ final class APIClient: Sendable {
         )
     }
 
+    func clearConversationMessages(id: String) async throws -> ConversationModel {
+        try await request(
+            "DELETE",
+            path: "conversations/\(id)/messages",
+            body: Optional<String>.none
+        )
+    }
+
+    func listTaskRuns(conversationID: String, limit: Int = 60) async throws -> [TaskRunModel] {
+        let resp: TaskRunListResponse = try await request(
+            "GET",
+            path: "conversations/\(conversationID)/runs",
+            queryItems: [URLQueryItem(name: "limit", value: String(limit))],
+            body: Optional<String>.none
+        )
+        return resp.items
+    }
+
     static let maxAttachmentSizeBytes: Int64 = 20 * 1024 * 1024
 
     func uploadAttachment(fileURL: URL) async throws -> AttachmentModel {
@@ -734,6 +743,60 @@ final class APIClient: Sendable {
 
     func clearConversationSummary(id: String) async throws -> ConversationModel {
         try await request("DELETE", path: "conversations/\(id)/summary", body: Optional<String>.none)
+    }
+
+    // MARK: - Storage GC Policy & Manual Cleanup
+
+    func getStorageGCStatus() async throws -> StorageGCStatusModel {
+        try await request("GET", path: "storage/gc/status", body: Optional<String>.none)
+    }
+
+    func updateStorageGCPolicy(_ policy: StorageGCPolicyModel) async throws -> StorageGCPolicyModel {
+        try await request("PUT", path: "storage/gc/policy", body: policy)
+    }
+
+    func runStorageGC(_ payload: StorageGCRunRequestModel) async throws -> StorageGCRunResponseModel {
+        try await request("POST", path: "storage/gc/run", body: payload)
+    }
+
+    // MARK: - Scheduled Agents (定时 Agent)
+
+    func listScheduledAgentTasks() async throws -> ScheduledAgentListResponseModel {
+        try await request("GET", path: "scheduled-agents", body: Optional<String>.none)
+    }
+
+    func ensureSandboxCleanerScheduledAgent() async throws -> EnsureSandboxCleanerResponseModel {
+        try await request("POST", path: "scheduled-agents/ensure-sandbox-cleaner", body: Optional<String>.none)
+    }
+
+    func createScheduledAgentTask(_ payload: CreateScheduledAgentTaskRequestModel) async throws -> ScheduledAgentTaskModel {
+        try await request("POST", path: "scheduled-agents", body: payload)
+    }
+
+    func updateScheduledAgentTask(id: String, _ payload: UpdateScheduledAgentTaskRequestModel) async throws -> ScheduledAgentTaskModel {
+        try await request("PUT", path: "scheduled-agents/\(id)", body: payload)
+    }
+
+    func deleteScheduledAgentTask(id: String) async throws {
+        try await requestNoContent("DELETE", path: "scheduled-agents/\(id)")
+    }
+
+    func runScheduledAgentTaskNow(id: String) async throws -> ScheduledAgentRunResponseModel {
+        try await request("POST", path: "scheduled-agents/\(id)/run", body: Optional<String>.none)
+    }
+
+    func listScheduledAgentRuns(taskID: String? = nil, limit: Int = 40) async throws -> [ScheduledAgentRunModel] {
+        var queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let taskID, !taskID.isEmpty {
+            queryItems.append(URLQueryItem(name: "task_id", value: taskID))
+        }
+        let resp: ScheduledAgentRunListResponseModel = try await request(
+            "GET",
+            path: "scheduled-agents/runs",
+            queryItems: queryItems,
+            body: Optional<String>.none
+        )
+        return resp.items
     }
 
     // MARK: - Token Usage Analytics

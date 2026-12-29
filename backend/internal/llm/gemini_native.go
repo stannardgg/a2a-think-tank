@@ -166,7 +166,7 @@ func (p *EinoProvider) streamGeminiPayload(
 		if r.StatusCode < http.StatusOK || r.StatusCode >= http.StatusBadRequest {
 			errBody, _ := io.ReadAll(io.LimitReader(r.Body, 64*1024))
 			_ = r.Body.Close()
-			return formatGeminiHTTPError(r.StatusCode, errBody)
+			return withRetryAfter(r, formatGeminiHTTPError(r.StatusCode, errBody))
 		}
 		resp = r
 		return nil
@@ -186,6 +186,7 @@ func (p *EinoProvider) streamGeminiPayload(
 		reader := bufio.NewReader(resp.Body)
 		var dataLines []string
 		var fullText strings.Builder
+		var outTokens TokenEstimator
 		var lastUsage *domain.TokenUsage
 		lastLivePush := time.Now()
 		recorded := false
@@ -199,7 +200,7 @@ func (p *EinoProvider) streamGeminiPayload(
 			if lastUsage != nil && lastUsage.TotalTokens > 0 {
 				final = *lastUsage
 			} else {
-				estOut := EstimateTextTokens(fullText.String())
+				estOut := outTokens.Estimate()
 				if estInput == 0 && estOut == 0 {
 					return nil
 				}
@@ -233,6 +234,7 @@ func (p *EinoProvider) streamGeminiPayload(
 			}
 			if delta != "" {
 				fullText.WriteString(delta)
+				outTokens.Add(delta)
 				select {
 				case out <- domain.LLMChunk{Delta: delta}:
 				case <-ctx.Done():
@@ -245,7 +247,7 @@ func (p *EinoProvider) streamGeminiPayload(
 				lastLivePush = time.Now()
 				if lastUsage != nil {
 					p.publishLiveUsage(attr, provider, model, *lastUsage)
-				} else if estOut := EstimateTextTokens(fullText.String()); estInput > 0 || estOut > 0 {
+				} else if estOut := outTokens.Estimate(); estInput > 0 || estOut > 0 {
 					p.publishLiveUsage(attr, provider, model, NormalizeTokenUsage(estInput, estOut, 0, true))
 				}
 			}

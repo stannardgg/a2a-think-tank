@@ -98,13 +98,29 @@ func (r *Runner) executeOneToolCall(
 
 	// 1. Hard-blocked or unknown/disabled tool
 	if !decision.Allowed {
+		if execCtx.ImplicitPrep {
+			return &ToolResult{Output: "后台隐式预研阶段未执行受限操作：" + decision.Reason, IsError: true}, nil
+		}
 		now := time.Now()
 		audit.Status = "blocked"
 		audit.ErrorMessage = decision.Reason
 		audit.FinishedAt = &now
 		r.saveAuditCreate(audit)
+		if recordExec != nil {
+			recordExec(*audit)
+		}
 		emit("tool_result", "blocked", "", "", decision.Reason, "", 0)
 		return &ToolResult{Output: "操作被安全护栏拦截：" + decision.Reason, IsError: true}, nil
+	}
+
+	// 1.5 Implicit background pre-processing (round-robin waiting): never prompt for approval
+	// or execute write/exec/GUI/QA-report side effects while the UI shows "等待上一成员回答中".
+	implicitPrepForbidden := spec != nil && (spec.Group == ToolGroupQA || spec.Group == ToolGroupGUI ||
+		spec.Name == "delegate_a2a_task" || spec.Name == "delegate_a2a_tasks_parallel" || spec.Name == "run_staged_qa_plan")
+	if execCtx.ImplicitPrep && (decision.RequiresApproval || decision.EffectiveRisk != RiskRead || implicitPrepForbidden) {
+		return &ToolResult{
+			Output: "当前处于后台隐式预研阶段，仅自动执行只读查证工具；写入、确认或正式上报操作已延后至正式发言阶段，请基于已收集的只读信息完成当前预研结论。",
+		}, nil
 	}
 
 	// 2. Human-in-the-Loop approval gate
@@ -157,6 +173,9 @@ func (r *Runner) executeOneToolCall(
 			audit.ErrorMessage = reason
 			audit.FinishedAt = &now
 			r.saveAuditUpdate(audit)
+			if recordExec != nil {
+				recordExec(*audit)
+			}
 			emit("tool_result", "rejected", approvalID, "", reason, "", 0)
 			return &ToolResult{Output: "用户拒绝了此操作：" + reason, IsError: true}, nil
 		}
@@ -164,7 +183,7 @@ func (r *Runner) executeOneToolCall(
 		// Approved! Transition to running.
 		audit.Status = "running"
 		r.saveAuditUpdate(audit)
-	} else {
+	} else if !execCtx.ImplicitPrep {
 		r.saveAuditCreate(audit)
 	}
 
@@ -182,13 +201,17 @@ func (r *Runner) executeOneToolCall(
 		if errors.Is(execErr, context.Canceled) || ctx.Err() == context.Canceled {
 			audit.Status = "canceled"
 			audit.ErrorMessage = "任务已取消"
-			r.saveAuditUpdate(audit)
+			if !execCtx.ImplicitPrep {
+				r.saveAuditUpdate(audit)
+			}
 			emit("tool_result", "canceled", audit.ApprovalID, "", "任务已取消", "", durMS)
 			return nil, context.Canceled
 		}
 		audit.Status = "failed"
 		audit.ErrorMessage = execErr.Error()
-		r.saveAuditUpdate(audit)
+		if !execCtx.ImplicitPrep {
+			r.saveAuditUpdate(audit)
+		}
 		emit("tool_result", "failed", audit.ApprovalID, "", execErr.Error(), "", durMS)
 		return &ToolResult{Output: "工具执行出错：" + execErr.Error(), IsError: true}, nil
 	}
@@ -208,7 +231,9 @@ func (r *Runner) executeOneToolCall(
 	} else {
 		audit.Status = "completed"
 	}
-	r.saveAuditUpdate(audit)
+	if !execCtx.ImplicitPrep {
+		r.saveAuditUpdate(audit)
+	}
 	if recordExec != nil {
 		recordExec(*audit)
 	}
@@ -264,12 +289,26 @@ func (r *Runner) runMockHarness(
 
 	var lastExecID string
 	var replies []string
+	var mockExecs []domain.ToolExecution
 	sandboxDir := ""
 	if execCtx.TestContext != nil {
 		sandboxDir = execCtx.TestContext.SandboxDir
 	}
 
-	for i, mc := range calls {
+	reachedStepCap := len(calls) > cfg.MaxSteps
+	execLimit := len(calls)
+	if reachedStepCap {
+		execLimit = cfg.MaxSteps
+	}
+	localRecord := func(a domain.ToolExecution) {
+		mockExecs = append(mockExecs, a)
+		if recordExec != nil {
+			recordExec(a)
+		}
+	}
+
+	for i := 0; i < execLimit; i++ {
+		mc := calls[i]
 		args := strings.ReplaceAll(mc.argsJSON, "{{LAST_EXEC_ID}}", lastExecID)
 		if sandboxDir != "" {
 			args = strings.ReplaceAll(args, "{{SANDBOX_DIR}}", sandboxDir)
@@ -282,7 +321,7 @@ func (r *Runner) runMockHarness(
 				Arguments: args,
 			},
 		}
-		res, err := r.executeOneToolCall(ctx, i+1, tc, cfg, execCtx, cb, recordExec)
+		res, err := r.executeOneToolCall(ctx, i+1, tc, cfg, execCtx, cb, localRecord)
 		if err != nil {
 			return strings.Join(replies, "\n"), err
 		}
@@ -295,18 +334,34 @@ func (r *Runner) runMockHarness(
 	}
 
 	reply := strings.Join(replies, "\n\n")
-	if usageRecorder := r.llmProvider.UsageRecorder(); usageRecorder != nil {
-		estIn := llm.EstimateMessagesInputTokens(req.SystemPrompt, req.Messages)
-		estOut := llm.EstimateTextTokens(reply)
-		if estIn > 0 || estOut > 0 {
-			usageRecorder.RecordUsage(ctx, domain.TokenUsageAttribution{
-				ConversationID: req.ConversationID,
-				MessageID:      req.MessageID,
-				TaskRunID:      req.TaskRunID,
-				AgentID:        req.Agent.ID,
-				Source:         "harness",
-				CallID:         domain.NewID("hmock_"),
-			}, "mock", "mock", llm.NormalizeTokenUsage(estIn, estOut, 0, true))
+	if reachedStepCap {
+		if fallback := buildDeterministicFallbackSummary(mockExecs, reply); fallback != "" {
+			if reply != "" {
+				reply += "\n\n"
+			}
+			reply += fallback
+		}
+	}
+	if r.llmProvider != nil {
+		if usageRecorder := r.llmProvider.UsageRecorder(); usageRecorder != nil {
+			estIn := llm.EstimateMessagesInputTokens(req.SystemPrompt, req.Messages)
+			estOut := llm.EstimateTextTokens(reply)
+			if estIn > 0 || estOut > 0 {
+				source := "harness"
+				msgID := req.MessageID
+				if req.ImplicitPrep {
+					source = "round_robin_prep"
+					msgID = ""
+				}
+				usageRecorder.RecordUsage(ctx, domain.TokenUsageAttribution{
+					ConversationID: req.ConversationID,
+					MessageID:      msgID,
+					TaskRunID:      req.TaskRunID,
+					AgentID:        req.Agent.ID,
+					Source:         source,
+					CallID:         domain.NewID("hmock_"),
+				}, "mock", "mock", llm.NormalizeTokenUsage(estIn, estOut, 0, true))
+			}
 		}
 	}
 	if cb.OnTextDelta != nil {

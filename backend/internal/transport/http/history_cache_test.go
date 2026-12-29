@@ -130,3 +130,102 @@ func TestCursorHistoryPaginationHTTPContract(t *testing.T) {
 		t.Fatalf("unknown before_id expected 404, got %d (%s)", w.Code, w.Body.String())
 	}
 }
+
+func TestClearConversationContextHTTPContract(t *testing.T) {
+	env := setupValidationEnv(t)
+	ctx := context.Background()
+
+	agent, err := env.agentSvc.Create(ctx, service.CreateAgentInput{
+		Name:         "上下文清理测试专家",
+		Type:         domain.AgentTypeHosted,
+		SystemPrompt: "test",
+	})
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	conv, err := env.chatSvc.GetOrCreateDirectConversation(ctx, agent.ID)
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+	if len(conv.Members) == 0 {
+		t.Fatalf("expected conversation member")
+	}
+	origContextID := conv.Members[0].A2AContextID
+
+	msgID := "msg_clear_target_1"
+	if err := env.msgRepo.Create(ctx, &domain.Message{
+		ID:             msgID,
+		ConversationID: conv.ID,
+		SenderType:     domain.SenderTypeUser,
+		PartsJSON:      `[{"kind":"text","text":"uniqueclearcontextneedle hello"}]`,
+		Status:         domain.MessageStatusCompleted,
+		CreatedAt:      time.Now(),
+	}); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	conv.RollingSummary = "historical summary"
+	conv.SummaryUptoMsgID = &msgID
+	if err := env.convRepo.Update(ctx, conv); err != nil {
+		t.Fatalf("update summary: %v", err)
+	}
+
+	// Warm message cache & verify search sees the message before clearing
+	w := doReq(env.router, http.MethodGet, "/api/v1/conversations/"+conv.ID+"/messages?latest=true&limit=20", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("pre-clear list messages failed: %d", w.Code)
+	}
+	w = doReq(env.router, http.MethodGet, "/api/v1/messages/search?q=uniqueclearcontextneedle&conversation_id="+conv.ID, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("pre-clear search failed: %d", w.Code)
+	}
+
+	// Clear conversation context
+	w = doReq(env.router, http.MethodDelete, "/api/v1/conversations/"+conv.ID+"/messages", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear context expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var updated domain.Conversation
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode cleared conversation: %v", err)
+	}
+	if updated.RollingSummary != "" || updated.SummaryUptoMsgID != nil {
+		t.Fatalf("expected cleared summary, got summary=%q upto=%v", updated.RollingSummary, updated.SummaryUptoMsgID)
+	}
+	if len(updated.Members) == 0 || updated.Members[0].A2AContextID == origContextID {
+		t.Fatalf("expected rotated A2A context ID, still %q", origContextID)
+	}
+
+	// Messages list should now be empty (and cache invalidated)
+	w = doReq(env.router, http.MethodGet, "/api/v1/conversations/"+conv.ID+"/messages?latest=true&limit=20", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("post-clear list messages failed: %d", w.Code)
+	}
+	var page struct {
+		Items []domain.Message `json:"items"`
+		Total int64            `json:"total"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &page)
+	if len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("expected 0 messages after clear, got items=%d total=%d", len(page.Items), page.Total)
+	}
+
+	// Search should also find 0 hits (FTS cleaned)
+	w = doReq(env.router, http.MethodGet, "/api/v1/messages/search?q=uniqueclearcontextneedle&conversation_id="+conv.ID, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("post-clear search failed: %d", w.Code)
+	}
+	var searchResp struct {
+		Items []domain.MessageSearchHit `json:"items"`
+		Total int64                     `json:"total"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &searchResp)
+	if searchResp.Total != 0 || len(searchResp.Items) != 0 {
+		t.Fatalf("expected 0 search hits after clear, got total=%d", searchResp.Total)
+	}
+
+	// Non-existent conversation returns 404
+	w = doReq(env.router, http.MethodDelete, "/api/v1/conversations/conv_missing/messages", nil)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown conversation expected 404, got %d", w.Code)
+	}
+}

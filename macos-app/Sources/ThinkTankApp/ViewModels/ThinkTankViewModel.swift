@@ -24,12 +24,20 @@ struct ConversationDraft {
 
 @MainActor
 final class ThinkTankViewModel: ObservableObject {
-    @Published var agents: [AgentModel] = []
+    @Published var agents: [AgentModel] = [] {
+        didSet {
+            agentsByID = Dictionary(agents.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        }
+    }
+    private var agentsByID: [String: AgentModel] = [:]
     @Published var groupConversations: [ConversationModel] = []
     @Published var branchedConversations: [ConversationModel] = []
     @Published var selection: SidebarSelection?
     @Published var currentConversation: ConversationModel?
     @Published var messages: [MessageModel] = []
+    /// Monotonic revision bumped on any visible change to `messages` (any message, not just the last).
+    /// Used by auto-scroll and context-metrics caches so parallel group streams stay correct.
+    @Published private(set) var messagesRevision: Int = 0
     @Published var isLoadingConversation: Bool = false
     @Published var conversationLoadToken: Int = 0
     @Published var hasMoreOlderMessages: Bool = false
@@ -38,7 +46,7 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var isLoadingNewerMessages: Bool = false
     @Published var totalConversationMessages: Int = 0
     @Published var historyPrependNonce: Int = 0
-    @Published var pendingRestoreScrollSnapshot: ConversationScrollSnapshot?
+    var pendingRestoreScrollSnapshot: ConversationScrollSnapshot?
     @Published var draftText: String = ""
     @Published var replyingToMessage: MessageModel?
     @Published var copiedMessageID: String?
@@ -101,9 +109,21 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var showHarnessInspector: Bool = false
     @Published var isCreatingMacOperator: Bool = false
     @Published var showQASuiteManager: Bool = false
+    @Published var showScheduledAgentsSheet: Bool = false
     @Published var showTokenUsageSheet: Bool = false
+    @Published var showBackgroundPicker: Bool = false
+    @Published var isClearingContext: Bool = false
     @Published var inspectingCardAgent: AgentModel?
     @Published var profileAgent: AgentModel?
+
+    // Chat background customization & system task notifications
+    let backgroundStore = ChatBackgroundStore()
+    let notificationService = TaskNotificationService()
+
+    // Real-time per-agent task processing times & global progress monitor
+    @Published var taskTimingsByConversationID: [String: [AgentTaskTimingRecord]] = [:]
+    @Published var latestCompletionFlash: TaskCompletionSummary?
+    var onGlobalTaskProgressDidChange: (@MainActor () -> Void)?
 
     // Real-time token usage statistics (per-conversation & daily consumption)
     @Published var tokenUsageOverview: TokenUsageOverviewModel = .empty()
@@ -142,6 +162,23 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var hasLoadedSettings: Bool = false
     @Published var dismissedAPIKeyBanner: Bool = false
 
+    // Storage GC & client cache state
+    @Published var storageGCStatus: StorageGCStatusModel?
+    @Published var storageGCPolicy: StorageGCPolicyModel = .defaultPolicy
+    @Published var localClientCacheStats: LocalClientCacheStats?
+    @Published var isLoadingStorageGC: Bool = false
+    @Published var isSavingStorageGCPolicy: Bool = false
+    @Published var isRunningStorageGC: Bool = false
+    @Published var lastStorageGCMessage: String?
+    @Published var lastStorageGCIsError: Bool = false
+
+    // Scheduled agents (定时 Agent) state
+    @Published var scheduledAgentTasks: [ScheduledAgentTaskModel] = []
+    @Published var scheduledAgentRuns: [ScheduledAgentRunModel] = []
+    @Published var runningScheduledTaskIDs: Set<String> = []
+    @Published var isLoadingScheduledAgents: Bool = false
+    @Published var isSavingScheduledTask: Bool = false
+
     private var api: APIClient?
     private let conversationCache = ConversationCacheStore()
     private let initialPageSize: Int = 50
@@ -155,11 +192,16 @@ final class ThinkTankViewModel: ObservableObject {
     private var inChatSearchTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
+    private var completionFlashClearTask: Task<Void, Never>?
+    private var runsHydrationTask: Task<Void, Never>?
     private var decodeTasksByMessageID: [String: Task<Void, Never>] = [:]
     private var toastUndoHandler: (@MainActor () async -> Void)?
     private var allConversationsByID: [String: ConversationModel] = [:]
     private var directConversationIDByAgentID: [String: String] = [:]
     private var draftsByConversationID: [String: ConversationDraft] = [:]
+    private var activeRoundIDByConversationID: [String: String] = [:]
+    private var notifiedRoundIDs: Set<String> = []
+    private var hasConfiguredNotificationHooks: Bool = false
 
     // Coalesced streaming delta & live token usage batching to keep UI scrolling 60-120fps during execution
     private struct PendingDeltaChunk {
@@ -170,6 +212,10 @@ final class ThinkTankViewModel: ObservableObject {
     }
     private var pendingDeltasByKey: [String: PendingDeltaChunk] = [:]
     private var pendingLiveTokenCalls: [String: LiveTokenCallModel] = [:]
+    private var pendingLiveTokenUpdatedAt: [String: Date] = [:]
+    private let staleLiveTokenCallTTL: TimeInterval = 120
+    private var bufferedDeltaCharsByMessageID: [String: Int] = [:]
+    private var lastDeltaCharsPublishByMessageID: [String: Date] = [:]
     private var deltaFlushTask: Task<Void, Never>?
     private var isUserBrowsingHistory: Bool = false
 
@@ -223,13 +269,20 @@ final class ThinkTankViewModel: ObservableObject {
             convID = directConversationIDByAgentID[agentID]
         }
         guard let convID else { return .idle }
-        if awaitingApprovalConversationIDs.contains(convID) {
+        if awaitingApprovalConversationIDs.contains(convID) || conversationHasAwaitingApproval(convID) {
             return .awaitingApproval
         }
         if streamingConversationIDs.contains(convID) {
             return .streaming
         }
         return .idle
+    }
+
+    /// Derives pending-approval state from task timings so the sidebar badge cannot drift if a
+    /// WebSocket approval event was missed.
+    func conversationHasAwaitingApproval(_ convID: String) -> Bool {
+        guard let records = taskTimingsByConversationID[convID] else { return false }
+        return records.contains { $0.status == .awaitingApproval }
     }
 
     func hasUnsavedDraft(for item: SidebarSelection) -> Bool {
@@ -247,7 +300,7 @@ final class ThinkTankViewModel: ObservableObject {
 
     func agentIsOrchestrator(for id: String?) -> Bool {
         guard let id else { return false }
-        return agents.first(where: { $0.id == id })?.isOrchestrator ?? false
+        return agentsByID[id]?.isOrchestrator ?? false
     }
 
     var selectedAgentID: String? {
@@ -257,7 +310,7 @@ final class ThinkTankViewModel: ObservableObject {
 
     var selectedAgent: AgentModel? {
         guard let id = selectedAgentID else { return nil }
-        return agents.first { $0.id == id }
+        return agentsByID[id]
     }
 
     var orchestratorAgents: [AgentModel] {
@@ -271,34 +324,57 @@ final class ThinkTankViewModel: ObservableObject {
     var activeGroupMembers: [AgentModel] {
         guard let conv = currentConversation, conv.isGroup else { return [] }
         let ids = conv.memberAgentIDs
-        return ids.compactMap { id in agents.first { $0.id == id } }
+        return ids.compactMap { agentsByID[$0] }
     }
 
     func moderatorAgentName(for conv: ConversationModel) -> String? {
         guard let modID = conv.moderatorAgentID, !modID.isEmpty else { return nil }
-        return agents.first(where: { $0.id == modID })?.name
+        return agentsByID[modID]?.name
     }
 
     func agentName(for id: String?) -> String {
         guard let id else { return "Agent" }
-        return agents.first(where: { $0.id == id })?.name ?? id
+        return agentsByID[id]?.name ?? id
     }
 
     func agentAvatar(for id: String?) -> String {
-        guard let id, let av = agents.first(where: { $0.id == id })?.avatar, !av.isEmpty else {
+        guard let id, let av = agentsByID[id]?.avatar, !av.isEmpty else {
             return "brain.head.profile"
         }
         return av
     }
 
-    func attachmentURL(for id: String) -> URL? {
-        api?.attachmentContentURL(id: id)
-    }
-
     func bind(port: Int, authToken: String = "") {
         self.api = APIClient(port: port, authToken: authToken)
+        if let api {
+            AttachmentImageService.shared.configure(baseURL: api.baseURL, authToken: authToken)
+        }
+        configureNotificationHooksIfNeeded()
         Task {
             await loadInitialData()
+        }
+    }
+
+    func configureNotificationHooksIfNeeded() {
+        guard !hasConfiguredNotificationHooks else { return }
+        hasConfiguredNotificationHooks = true
+        notificationService.prepareNotifications()
+        notificationService.onOpenConversation = { [weak self] convID, convType in
+            self?.jumpToConversation(conversationID: convID, type: convType)
+        }
+        notificationService.onCompletionVisualFallback = { [weak self] summary in
+            guard let self else { return }
+            let isOtherConv = self.currentConversation?.id != summary.conversationID
+            let lacksSystemBanner = !self.notificationService.isRunningInAppBundle || self.notificationService.authorizationStatus == .denied
+            guard isOtherConv || lacksSystemBanner else { return }
+            self.showToast(
+                style: summary.succeeded ? .success : .error,
+                message: "\(summary.headlineTitle)（\(summary.subtitleText)）",
+                undoTitle: isOtherConv ? "查看" : nil,
+                durationSeconds: 5.0
+            ) { [weak self] in
+                self?.jumpToConversation(conversationID: summary.conversationID, type: summary.conversationType)
+            }
         }
     }
 
@@ -307,6 +383,7 @@ final class ThinkTankViewModel: ObservableObject {
         await refreshGroups()
         await loadSettings()
         await refreshTokenUsageOverview()
+        await refreshScheduledAgents()
         if let existingSelection = selection {
             if currentConversation == nil {
                 await applySelection(existingSelection)
@@ -393,6 +470,64 @@ final class ThinkTankViewModel: ObservableObject {
         conversationCache.markAllNeedsRevalidation()
         if let conv = currentConversation {
             scheduleSilentRevalidation(for: conv)
+        }
+        // Every conversation that was actively running while the socket was down must be re-synced.
+        var targets = streamingConversationIDs
+        targets.formUnion(awaitingApprovalConversationIDs)
+        // Task timings survive missed WebSocket events; include any conversation still marked active there.
+        for (convID, records) in taskTimingsByConversationID {
+            if records.contains(where: { $0.status == .pending || $0.status == .running || $0.status == .awaitingApproval }) {
+                targets.insert(convID)
+            }
+        }
+        if let currentID = currentConversation?.id {
+            targets.remove(currentID)
+        }
+        for convID in targets {
+            resyncBackgroundConversationTail(convID)
+        }
+    }
+
+    /// Handles a per-conversation resync signal (sequence gap or server `resync_required`).
+    func handleWebSocketResync(conversationID: String) {
+        if let conv = currentConversation, conv.id == conversationID {
+            conversationCache.markNeedsRevalidation(conversationID: conversationID)
+            scheduleSilentRevalidation(for: conv)
+            return
+        }
+        conversationCache.markNeedsRevalidation(conversationID: conversationID)
+        resyncBackgroundConversationTail(conversationID)
+    }
+
+    /// Re-fetches the latest message window for a non-active conversation and merges it into its cache entry.
+    private func resyncBackgroundConversationTail(_ convID: String) {
+        guard let api, conversationCache.memoryEntry(for: convID) != nil else { return }
+        let pageSize = initialPageSize
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let page = try await api.listMessagesPage(conversationID: convID, limit: pageSize, latest: true)
+                // Skip if the user switched to this conversation meanwhile; the active path handles it.
+                guard !Task.isCancelled, self.currentConversation?.id != convID,
+                      var entry = self.conversationCache.memoryEntry(for: convID) else { return }
+                if entry.isDetachedHistoryWindow {
+                    entry.latestTailMessages = ConversationCacheStore.mergeTailSync(
+                        existing: entry.latestTailMessages ?? [],
+                        fetchedTail: page.items
+                    )
+                } else {
+                    entry.messages = ConversationCacheStore.mergeTailSync(
+                        existing: entry.messages,
+                        fetchedTail: page.items
+                    )
+                }
+                entry.totalMessageCount = max(page.total, entry.totalMessageCount)
+                entry.lastSyncedAt = Date()
+                entry.needsRevalidation = false
+                self.conversationCache.upsert(entry, protecting: self.currentConversation?.id, persistToDisk: true)
+            } catch {
+                // Silent failure: the entry stays marked for revalidation on the next load.
+            }
         }
     }
 
@@ -518,6 +653,7 @@ final class ThinkTankViewModel: ObservableObject {
         }
         conversationLoadToken &+= 1
         syncStreamingState()
+        scheduleTaskRunsHydration(for: cached.conversation.id)
     }
 
     private func scheduleSilentRevalidation(for conv: ConversationModel) {
@@ -773,6 +909,15 @@ final class ThinkTankViewModel: ObservableObject {
                 return
             }
 
+            if currentConversation?.id != conv.id {
+                cancelAllDecodeTasks()
+                messages = []
+                hasMoreOlderMessages = false
+                hasMoreNewerMessages = false
+                totalConversationMessages = 0
+                bypassAutoCompressMessageIDs.removeAll()
+                pendingRestoreScrollSnapshot = nil
+            }
             currentConversation = conv
             allConversationsByID[conv.id] = conv
             restoreDraft(for: conv.id)
@@ -824,6 +969,7 @@ final class ThinkTankViewModel: ObservableObject {
 
             conversationLoadToken &+= 1
             syncStreamingState()
+            scheduleTaskRunsHydration(for: conv.id)
 
             let entry = ConversationCacheEntry(
                 conversation: conv,
@@ -974,6 +1120,7 @@ final class ThinkTankViewModel: ObservableObject {
             pendingRestoreScrollSnapshot = ConversationScrollSnapshot(wasAtBottom: true)
             conversationLoadToken &+= 1
             syncStreamingState()
+            scheduleTaskRunsHydration(for: conv.id)
             persistCurrentConversationToCache(persistToDisk: true)
             scheduleSilentRevalidation(for: conv)
             return
@@ -992,9 +1139,12 @@ final class ThinkTankViewModel: ObservableObject {
             pendingRestoreScrollSnapshot = ConversationScrollSnapshot(wasAtBottom: true)
             conversationLoadToken &+= 1
             syncStreamingState()
+            scheduleTaskRunsHydration(for: conv.id)
             persistCurrentConversationToCache(persistToDisk: true)
         } catch {
-            errorMessage = "返回最新对话失败: \(error.localizedDescription)"
+            if currentConversation?.id == conv.id {
+                errorMessage = "返回最新对话失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1013,7 +1163,7 @@ final class ThinkTankViewModel: ObservableObject {
     }
 
     func openAgentProfile(agentID: String) {
-        if let agent = agents.first(where: { $0.id == agentID }) {
+        if let agent = agentsByID[agentID] {
             profileAgent = agent
         }
     }
@@ -1117,6 +1267,8 @@ final class ThinkTankViewModel: ObservableObject {
                 draftsByConversationID.removeValue(forKey: convID)
                 streamingConversationIDs.remove(convID)
                 awaitingApprovalConversationIDs.remove(convID)
+                clearTimingsForConversation(convID)
+                backgroundStore.removeConversationOverride(for: convID)
             }
             if selection == .agent(agent.id) {
                 selection = nil
@@ -1180,14 +1332,19 @@ final class ThinkTankViewModel: ObservableObject {
 
     func switchGroupMode(_ newMode: String) async {
         guard let conv = currentConversation, conv.isGroup, let api else { return }
+        let targetConvID = conv.id
         do {
             let updated = try await api.updateGroup(id: conv.id, groupMode: newMode)
-            currentConversation = updated
+            if currentConversation?.id == targetConvID {
+                currentConversation = updated
+            }
             allConversationsByID[updated.id] = updated
             conversationCache.updateConversationMetadata(updated)
             await refreshGroups()
         } catch {
-            errorMessage = "切换群聊模式失败: \(error.localizedDescription)"
+            if currentConversation?.id == targetConvID {
+                errorMessage = "切换群聊模式失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1223,6 +1380,8 @@ final class ThinkTankViewModel: ObservableObject {
             draftsByConversationID.removeValue(forKey: group.id)
             streamingConversationIDs.remove(group.id)
             awaitingApprovalConversationIDs.remove(group.id)
+            clearTimingsForConversation(group.id)
+            backgroundStore.removeConversationOverride(for: group.id)
             if selection == .group(group.id) {
                 selection = nil
                 currentConversation = nil
@@ -1251,6 +1410,8 @@ final class ThinkTankViewModel: ObservableObject {
             draftsByConversationID.removeValue(forKey: conv.id)
             streamingConversationIDs.remove(conv.id)
             awaitingApprovalConversationIDs.remove(conv.id)
+            clearTimingsForConversation(conv.id)
+            backgroundStore.removeConversationOverride(for: conv.id)
             if selection == .branch(conv.id) {
                 selection = nil
                 currentConversation = nil
@@ -1289,9 +1450,13 @@ final class ThinkTankViewModel: ObservableObject {
             if !branchedConversations.contains(where: { $0.id == branched.id }) {
                 branchedConversations.insert(branched, at: 0)
             }
+            // Only auto-navigate if the user is still viewing the source conversation.
+            guard currentConversation?.id == conv.id else { return }
             await applySelection(.branch(branched.id))
         } catch {
-            errorMessage = "创建分支对话失败: \(error.localizedDescription)"
+            if currentConversation?.id == conv.id {
+                errorMessage = "创建分支对话失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1440,7 +1605,9 @@ final class ThinkTankViewModel: ObservableObject {
         decodeTasksByMessageID[msgID]?.cancel()
         decodeTasksByMessageID.removeValue(forKey: msgID)
 
-        let totalBlocks = max(1, MarkdownBlockParser.parse(message.displayText).count)
+        let text = message.displayText
+        let cacheKey = "\(message.id)#\(message.contentVersion)#\(text.utf8.count)"
+        let totalBlocks = max(1, MessageRenderCache.shared.markdownBlocks(for: text, cacheKey: cacheKey).count)
         decodingVisibleBlocksByMessageID[msgID] = 1
         decodeScrollNonce &+= 1
 
@@ -1532,47 +1699,70 @@ final class ThinkTankViewModel: ObservableObject {
         errorMessage = nil
         uploadingAttachmentCount += items.count
         var failures: [String] = []
-
-        for item in items {
-            defer { uploadingAttachmentCount = max(0, uploadingAttachmentCount - 1) }
-            switch item {
-            case .fileURL(let url, let deleteAfterUpload):
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer {
-                    if accessing { url.stopAccessingSecurityScopedResource() }
-                    if deleteAfterUpload {
-                        let parentDir = url.deletingLastPathComponent()
-                        try? FileManager.default.removeItem(at: url)
-                        if parentDir.lastPathComponent.hasPrefix("ThinkTankDrops-") {
-                            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: parentDir.path)) ?? []
-                            if remaining.isEmpty {
-                                try? FileManager.default.removeItem(at: parentDir)
-                            }
-                        }
-                    }
+        let maxConcurrent = 3
+        var cursor = 0
+        while cursor < items.count {
+            let end = min(cursor + maxConcurrent, items.count)
+            let batch = Array(items[cursor..<end])
+            cursor = end
+            let results = await withTaskGroup(of: (AttachmentModel?, String?).self) { group -> [(AttachmentModel?, String?)] in
+                for item in batch {
+                    group.addTask { await Self.performUpload(item, api: api) }
                 }
-                do {
-                    let att = try await api.uploadAttachment(fileURL: url)
-                    if currentConversation?.id == targetConversationID {
-                        pendingAttachments.append(att)
-                    }
-                } catch {
-                    failures.append(error.localizedDescription)
+                var collected: [(AttachmentModel?, String?)] = []
+                for await result in group {
+                    collected.append(result)
                 }
-            case .data(let data, let fileName, let mimeType):
-                do {
-                    let att = try await api.uploadAttachment(data: data, fileName: fileName, mimeType: mimeType)
-                    if currentConversation?.id == targetConversationID {
-                        pendingAttachments.append(att)
-                    }
-                } catch {
-                    failures.append(error.localizedDescription)
+                return collected
+            }
+            for (attachment, failure) in results {
+                uploadingAttachmentCount = max(0, uploadingAttachmentCount - 1)
+                if let attachment, currentConversation?.id == targetConversationID {
+                    pendingAttachments.append(attachment)
+                }
+                if let failure {
+                    failures.append(failure)
                 }
             }
         }
 
         if !failures.isEmpty && currentConversation?.id == targetConversationID {
             errorMessage = "上传附件失败: \(failures.joined(separator: "；"))"
+        }
+    }
+
+    /// Performs a single attachment upload off the main actor (called at most 3 at a time).
+    nonisolated private static func performUpload(
+        _ item: DroppedAttachment,
+        api: APIClient
+    ) async -> (AttachmentModel?, String?) {
+        switch item {
+        case .fileURL(let url, let deleteAfterUpload):
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessing { url.stopAccessingSecurityScopedResource() }
+                if deleteAfterUpload {
+                    let parentDir = url.deletingLastPathComponent()
+                    try? FileManager.default.removeItem(at: url)
+                    if parentDir.lastPathComponent.hasPrefix("ThinkTankDrops-") {
+                        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: parentDir.path)) ?? []
+                        if remaining.isEmpty {
+                            try? FileManager.default.removeItem(at: parentDir)
+                        }
+                    }
+                }
+            }
+            do {
+                return (try await api.uploadAttachment(fileURL: url), nil)
+            } catch {
+                return (nil, error.localizedDescription)
+            }
+        case .data(let data, let fileName, let mimeType):
+            do {
+                return (try await api.uploadAttachment(data: data, fileName: fileName, mimeType: mimeType), nil)
+            } catch {
+                return (nil, error.localizedDescription)
+            }
         }
     }
 
@@ -1606,6 +1796,7 @@ final class ThinkTankViewModel: ObservableObject {
         }
 
         let savedAttachments = pendingAttachments
+        let targetConvID = conv.id
         draftText = ""
         replyingToMessage = nil
         pendingAttachments = []
@@ -1618,58 +1809,108 @@ final class ThinkTankViewModel: ObservableObject {
             }
             flushPendingDeltas(onlyForConversationID: conv.id)
             let result = try await api.sendMessage(conversationID: conv.id, text: outgoingText, attachmentIDs: attIDs)
-            // Guard against WebSocket events arriving before the HTTP response:
-            // insert userMessage ahead of any already-created agent message and skip duplicates.
-            let agentIDs = Set(result.agentMessages.map(\.message.id))
-            var addedCount = 0
-            if !messages.contains(where: { $0.id == result.userMessage.id }) {
-                if let earliestAgentIdx = messages.firstIndex(where: { agentIDs.contains($0.id) }) {
-                    messages.insert(result.userMessage, at: earliestAgentIdx)
-                } else {
-                    messages.append(result.userMessage)
-                }
-                addedCount += 1
-            }
-            for ref in result.agentMessages {
-                if !messages.contains(where: { $0.id == ref.message.id }) {
-                    messages.append(ref.message)
+            recordTasksEnqueued(conversation: conv, refs: result.agentMessages)
+            if currentConversation?.id == targetConvID {
+                // Guard against WebSocket events arriving before the HTTP response:
+                // insert userMessage ahead of any already-created agent message and skip duplicates.
+                let agentIDs = Set(result.agentMessages.map(\.message.id))
+                var addedCount = 0
+                if !messages.contains(where: { $0.id == result.userMessage.id }) {
+                    if let earliestAgentIdx = messages.firstIndex(where: { agentIDs.contains($0.id) }) {
+                        messages.insert(result.userMessage, at: earliestAgentIdx)
+                    } else {
+                        messages.append(result.userMessage)
+                    }
                     addedCount += 1
                 }
+                for ref in result.agentMessages {
+                    if !messages.contains(where: { $0.id == ref.message.id }) {
+                        messages.append(ref.message)
+                        addedCount += 1
+                    }
+                }
+                totalConversationMessages = max(totalConversationMessages + addedCount, messages.count)
+                lastRecalledMemories = result.recalledMemories ?? []
+                syncStreamingState()
+                persistCurrentConversationToCache(persistToDisk: true)
+            } else {
+                // User switched conversations while the request was in flight: update the cache entry
+                // of the original conversation instead of the newly selected one.
+                mergeSendResultIntoCache(
+                    conversationID: targetConvID,
+                    userMessage: result.userMessage,
+                    agentMessages: result.agentMessages.map(\.message)
+                )
             }
-            totalConversationMessages = max(totalConversationMessages + addedCount, messages.count)
-            lastRecalledMemories = result.recalledMemories ?? []
-            syncStreamingState()
-            persistCurrentConversationToCache(persistToDisk: true)
         } catch {
-            draftText = rawText
-            replyingToMessage = savedReply
-            pendingAttachments = savedAttachments
-            errorMessage = error.localizedDescription
+            if currentConversation?.id == targetConvID {
+                draftText = rawText
+                replyingToMessage = savedReply
+                pendingAttachments = savedAttachments
+                errorMessage = error.localizedDescription
+            } else {
+                draftsByConversationID[targetConvID] = ConversationDraft(
+                    text: rawText,
+                    attachments: savedAttachments,
+                    replyingTo: savedReply
+                )
+            }
         }
     }
 
+    private func mergeSendResultIntoCache(conversationID: String, userMessage: MessageModel, agentMessages: [MessageModel]) {
+        guard var entry = conversationCache.memoryEntry(for: conversationID) else { return }
+        let incoming = [userMessage] + agentMessages
+        if entry.isDetachedHistoryWindow {
+            entry.latestTailMessages = ConversationCacheStore.mergeTailSync(
+                existing: entry.latestTailMessages ?? [],
+                fetchedTail: incoming
+            )
+        } else {
+            entry.messages = ConversationCacheStore.mergeTailSync(existing: entry.messages, fetchedTail: incoming)
+        }
+        entry.totalMessageCount = max(entry.totalMessageCount, entry.messages.count)
+        entry.lastSyncedAt = Date()
+        conversationCache.upsert(entry, protecting: currentConversation?.id, persistToDisk: true)
+    }
+
     func stopStreaming() async {
-        guard let conv = currentConversation, let api else { return }
-        flushPendingDeltas(onlyForConversationID: conv.id)
+        guard let conv = currentConversation else { return }
+        await stopStreaming(conversationID: conv.id)
+    }
+
+    func stopStreaming(conversationID targetConvID: String) async {
+        guard let api else { return }
+        flushPendingDeltas(onlyForConversationID: targetConvID)
         do {
-            try await api.cancelAll(conversationID: conv.id)
-            var toDecode: [MessageModel] = []
-            for idx in messages.indices where messages[idx].isProcessing {
-                let wasAutoCompressed = isMessageAutoCompressed(messages[idx])
-                messages[idx].status = "canceled"
-                messages[idx].cancelActiveToolEvents()
-                bypassAutoCompressMessageIDs.remove(messages[idx].id)
-                if !isUserBrowsingHistory && wasAutoCompressed && messages[idx].messageSummary.hasSubstantiveContent {
-                    toDecode.append(messages[idx])
+            try await api.cancelAll(conversationID: targetConvID)
+            markConversationTasksCanceled(conversationID: targetConvID)
+            streamingConversationIDs.remove(targetConvID)
+            awaitingApprovalConversationIDs.remove(targetConvID)
+            clearLiveTokenCalls(conversationID: targetConvID)
+            if currentConversation?.id == targetConvID {
+                var toDecode: [MessageModel] = []
+                for idx in messages.indices where messages[idx].isProcessing {
+                    let wasAutoCompressed = isMessageAutoCompressed(messages[idx])
+                    messages[idx].status = "canceled"
+                    messages[idx].cancelActiveToolEvents()
+                    bypassAutoCompressMessageIDs.remove(messages[idx].id)
+                    if !isUserBrowsingHistory && wasAutoCompressed && messages[idx].messageSummary.hasSubstantiveContent {
+                        toDecode.append(messages[idx])
+                    }
+                }
+                syncStreamingState()
+                messagesRevision &+= 1
+                persistCurrentConversationToCache(persistToDisk: true)
+                for msg in toDecode {
+                    startDecodeReveal(for: msg)
                 }
             }
-            syncStreamingState()
-            persistCurrentConversationToCache(persistToDisk: true)
-            for msg in toDecode {
-                startDecodeReveal(for: msg)
-            }
+            notifyGlobalTaskProgressChanged()
         } catch {
-            errorMessage = "停止生成失败: \(error.localizedDescription)"
+            if currentConversation?.id == targetConvID {
+                errorMessage = "停止生成失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1693,14 +1934,31 @@ final class ThinkTankViewModel: ObservableObject {
         }
 
         // Flush coalesced live token call stats in a single @Published batch.
-        if filterConvID == nil && !pendingLiveTokenCalls.isEmpty {
-            let batched = pendingLiveTokenCalls
-            pendingLiveTokenCalls.removeAll(keepingCapacity: true)
-            var next = liveTokenCallsByID
-            for (k, v) in batched {
-                next[k] = v
+        if !pendingLiveTokenCalls.isEmpty {
+            let now = Date()
+            var moved: [String: LiveTokenCallModel] = [:]
+            for (callID, call) in pendingLiveTokenCalls {
+                if let filterConvID, call.conversationID != filterConvID {
+                    continue
+                }
+                let updatedAt = pendingLiveTokenUpdatedAt[callID] ?? now
+                if filterConvID == nil && now.timeIntervalSince(updatedAt) > staleLiveTokenCallTTL {
+                    // Drop stale uncommitted calls so the live overlay never leaks indefinitely.
+                    pendingLiveTokenCalls.removeValue(forKey: callID)
+                    pendingLiveTokenUpdatedAt.removeValue(forKey: callID)
+                    continue
+                }
+                pendingLiveTokenCalls.removeValue(forKey: callID)
+                pendingLiveTokenUpdatedAt.removeValue(forKey: callID)
+                moved[callID] = call
             }
-            liveTokenCallsByID = next
+            if !moved.isEmpty {
+                var next = liveTokenCallsByID
+                for (k, v) in moved {
+                    next[k] = v
+                }
+                liveTokenCallsByID = next
+            }
         }
 
         guard !pendingDeltasByKey.isEmpty else { return }
@@ -1730,6 +1988,12 @@ final class ThinkTankViewModel: ObservableObject {
                 agentID: chunk.agentID,
                 delta: chunk.text
             )
+            recordTaskDeltaChars(
+                conversationID: chunk.conversationID,
+                messageID: chunk.messageID,
+                agentID: chunk.agentID,
+                addedChars: chunk.text.count
+            )
         }
 
         // 2. Active conversation deltas apply in a SINGLE array mutation (1 SwiftUI diff pass).
@@ -1737,6 +2001,12 @@ final class ThinkTankViewModel: ObservableObject {
             var updated = messages
             var anyProcessing = false
             for chunk in activeChunks {
+                recordTaskDeltaChars(
+                    conversationID: chunk.conversationID,
+                    messageID: chunk.messageID,
+                    agentID: chunk.agentID,
+                    addedChars: chunk.text.count
+                )
                 if let idx = updated.firstIndex(where: { $0.id == chunk.messageID }) {
                     updated[idx].appendDelta(chunk.text)
                     if updated[idx].isProcessing {
@@ -1757,6 +2027,7 @@ final class ThinkTankViewModel: ObservableObject {
             }
             messages = updated
             totalConversationMessages = max(totalConversationMessages, updated.count)
+            messagesRevision &+= 1
             if anyProcessing && !isStreaming {
                 isStreaming = true
             }
@@ -1772,6 +2043,10 @@ final class ThinkTankViewModel: ObservableObject {
         }
         if env.event == "token.usage_live" {
             handleLiveTokenUsageEvent(env)
+            return
+        }
+        if env.event == "scheduler.run_completed" {
+            handleScheduledAgentRunCompleted(env)
             return
         }
 
@@ -1801,37 +2076,123 @@ final class ThinkTankViewModel: ObservableObject {
         // Flush any buffered deltas for this conversation before processing structural/terminal events
         // so text ordering is 100% lossless and deterministic.
         flushPendingDeltas(onlyForConversationID: convID)
+        if convID == currentConversation?.id && !hasMoreNewerMessages {
+            messagesRevision &+= 1
+        }
 
-        // Track background activity across ALL conversations so sidebar badges stay live
+        // Track background activity & real-time agent processing timings across ALL conversations
         switch env.event {
         case "round.done":
             streamingConversationIDs.remove(convID)
             awaitingApprovalConversationIDs.remove(convID)
             clearLiveTokenCalls(conversationID: convID)
-        case "message.start", "message.delta", "qa.finding", "qa.governance":
+            recordRoundDone(conversationID: convID, canceled: env.data?.canceled ?? false)
+        case "message.start":
             if !streamingConversationIDs.contains(convID) {
                 streamingConversationIDs.insert(convID)
+            }
+            if let msgID = env.messageID, !msgID.isEmpty {
+                let startedDate: Date
+                if let startedMS = env.data?.startedAtMS, startedMS > 0 {
+                    startedDate = Date(timeIntervalSince1970: Double(startedMS) / 1000.0)
+                } else {
+                    startedDate = Date()
+                }
+                recordTaskStart(
+                    conversationID: convID,
+                    messageID: msgID,
+                    agentID: env.agentID,
+                    taskRunID: env.taskRunID,
+                    startedAt: startedDate
+                )
+            }
+        case "message.delta", "qa.finding":
+            if !streamingConversationIDs.contains(convID) {
+                streamingConversationIDs.insert(convID)
+            }
+        case "qa.governance":
+            if !streamingConversationIDs.contains(convID) {
+                streamingConversationIDs.insert(convID)
+            }
+            if let msgID = env.messageID, !msgID.isEmpty, let gov = env.data?.asQAGovernanceEvent() {
+                recordTaskGovernanceEvent(conversationID: convID, messageID: msgID, agentID: env.agentID, event: gov)
             }
         case "harness.tool_event":
             let st = env.data?.status ?? ""
             if (st == "running" || st == "awaiting_approval") && !streamingConversationIDs.contains(convID) {
                 streamingConversationIDs.insert(convID)
             }
+            if let msgID = env.messageID, !msgID.isEmpty, let toolEv = env.data?.asHarnessToolEvent() {
+                recordTaskToolEvent(conversationID: convID, messageID: msgID, agentID: env.agentID, event: toolEv)
+            }
             if st == "awaiting_approval" {
                 awaitingApprovalConversationIDs.insert(convID)
                 let toolLabel = env.data?.displayName ?? env.data?.toolName ?? "本机操作"
                 AccessibilityAnnouncer.announce("工具 \(toolLabel) 等待您的批准确认")
+                notificationService.notifyApprovalRequired(
+                    conversationID: convID,
+                    conversationTitle: conversationTitle(for: convID),
+                    conversationType: conversationTypeString(for: convID),
+                    agentName: agentName(for: env.agentID),
+                    toolDisplayName: toolLabel
+                )
             } else if convID != currentConversation?.id,
                       !st.isEmpty,
                       st != "awaiting_approval" {
                 awaitingApprovalConversationIDs.remove(convID)
             }
-        case "message.done", "message.error":
+        case "message.status":
+            if let msgID = env.messageID, !msgID.isEmpty, let st = env.data?.status {
+                let parsed = AgentTaskStatus.fromBackendStatus(st)
+                if parsed == .pending {
+                    recordTaskPending(
+                        conversationID: convID,
+                        messageID: msgID,
+                        agentID: env.agentID,
+                        taskRunID: env.taskRunID
+                    )
+                } else {
+                    recordTaskStatusUpdate(conversationID: convID, messageID: msgID, status: parsed)
+                }
+            }
+        case "message.done":
             if let msgID = env.messageID, !msgID.isEmpty {
                 clearLiveTokenCalls(messageID: msgID)
+                let finalStatus = AgentTaskStatus.fromBackendStatus(env.data?.status ?? "completed")
+                recordTaskFinished(
+                    conversationID: convID,
+                    messageID: msgID,
+                    agentID: env.agentID,
+                    status: finalStatus,
+                    latencyMS: env.data?.latencyMS,
+                    errorMessage: nil
+                )
             }
             if convID != currentConversation?.id {
                 awaitingApprovalConversationIDs.remove(convID)
+            }
+        case "message.error":
+            if let msgID = env.messageID, !msgID.isEmpty {
+                clearLiveTokenCalls(messageID: msgID)
+                recordTaskFinished(
+                    conversationID: convID,
+                    messageID: msgID,
+                    agentID: env.agentID,
+                    status: .failed,
+                    latencyMS: env.data?.latencyMS,
+                    errorMessage: env.data?.error ?? "执行失败"
+                )
+            }
+            if convID != currentConversation?.id {
+                awaitingApprovalConversationIDs.remove(convID)
+            }
+        case "context.cleared":
+            clearTimingsForConversation(convID)
+            streamingConversationIDs.remove(convID)
+            awaitingApprovalConversationIDs.remove(convID)
+            clearLiveTokenCalls(conversationID: convID)
+            if convID != currentConversation?.id {
+                conversationCache.remove(conversationID: convID)
             }
         default:
             break
@@ -1882,13 +2243,14 @@ final class ThinkTankViewModel: ObservableObject {
         guard let msgID = env.messageID else { return }
 
         var idx = messages.firstIndex(where: { $0.id == msgID })
-        if idx == nil && (env.event == "message.start" || env.event == "message.delta" || env.event == "harness.tool_event" || env.event == "qa.finding" || env.event == "qa.governance") {
+        let isPendingStatusEvent = env.event == "message.status" && env.data?.status == "pending"
+        if idx == nil && (env.event == "message.start" || env.event == "message.delta" || env.event == "harness.tool_event" || env.event == "qa.finding" || env.event == "qa.governance" || isPendingStatusEvent) {
             let dynamicMsg = MessageModel(
                 id: msgID,
                 conversationID: convID,
                 senderType: "agent",
                 senderAgentID: env.agentID,
-                status: "streaming"
+                status: isPendingStatusEvent ? "pending" : "streaming"
             )
             messages.append(dynamicMsg)
             totalConversationMessages = max(totalConversationMessages + 1, messages.count)
@@ -1966,6 +2328,9 @@ final class ThinkTankViewModel: ObservableObject {
             finishDecoding(messageID: msgID)
             messages[messageIdx].status = "failed"
             messages[messageIdx].errorMessage = env.data?.error ?? "执行失败"
+            if let ms = env.data?.latencyMS, ms > 0 {
+                messages[messageIdx].latencyMS = ms
+            }
             bypassAutoCompressMessageIDs.remove(msgID)
             syncStreamingState()
             persistCurrentConversationToCache(persistToDisk: true)
@@ -2130,12 +2495,18 @@ final class ThinkTankViewModel: ObservableObject {
 
     func respondApproval(approvalID: String, decision: String, reason: String = "") async {
         guard let api else { return }
+        let targetConvID = currentConversation?.id
         resolvingApprovalIDs.insert(approvalID)
         defer { resolvingApprovalIDs.remove(approvalID) }
         do {
             try await api.respondHarnessApproval(id: approvalID, decision: decision, reason: reason)
             if decision == "approve_session" {
-                sessionAutoApprove = true
+                if let targetConvID, currentConversation?.id == targetConvID {
+                    sessionAutoApprove = true
+                }
+                if let targetConvID {
+                    conversationCache.updateSessionAutoApprove(for: targetConvID, autoApprove: true)
+                }
             }
             errorMessage = nil
         } catch {
@@ -2147,9 +2518,15 @@ final class ThinkTankViewModel: ObservableObject {
         guard let api, let convID = currentConversation?.id else { return }
         let target = !sessionAutoApprove
         do {
-            sessionAutoApprove = try await api.setSessionHarnessMode(conversationID: convID, autoApprove: target)
+            let updated = try await api.setSessionHarnessMode(conversationID: convID, autoApprove: target)
+            conversationCache.updateSessionAutoApprove(for: convID, autoApprove: updated)
+            if currentConversation?.id == convID {
+                sessionAutoApprove = updated
+            }
         } catch {
-            errorMessage = "切换会话自动允许模式失败: \(error.localizedDescription)"
+            if currentConversation?.id == convID {
+                errorMessage = "切换会话自动允许模式失败: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -2243,8 +2620,7 @@ final class ThinkTankViewModel: ObservableObject {
     // MARK: - Settings
 
     var currentContextMetrics: ConversationContextMetrics {
-        let lastVersion = messages.last?.contentVersion ?? 0
-        let sig = "\(currentConversation?.id ?? "")|\(messages.count)|\(lastVersion)|\(currentConversation?.summaryUptoMsgID ?? "")|\(currentConversation?.rollingSummary?.count ?? 0)|\(contextSummaryThreshold)|\(contextCharThreshold)|\(contextKeepRecentWindow)"
+        let sig = "\(currentConversation?.id ?? "")|\(messages.count)|\(messagesRevision)|\(currentConversation?.summaryUptoMsgID ?? "")|\(currentConversation?.rollingSummary?.count ?? 0)|\(contextSummaryThreshold)|\(contextCharThreshold)|\(contextKeepRecentWindow)"
         let base: ConversationContextMetrics
         if sig == cachedMetricsSignature, let cached = cachedBaseMetrics {
             base = cached
@@ -2293,6 +2669,7 @@ final class ThinkTankViewModel: ObservableObject {
 
     func compactCurrentConversation() async {
         guard let api, let conv = currentConversation, !isCompactingContext else { return }
+        let targetConvID = conv.id
         isCompactingContext = true
         defer { isCompactingContext = false }
         do {
@@ -2302,9 +2679,10 @@ final class ThinkTankViewModel: ObservableObject {
                     rollingSummary: res.rollingSummary,
                     summaryUptoMsgID: res.summaryUptoMsgID
                 )
-                currentConversation = updatedConv
                 allConversationsByID[updatedConv.id] = updatedConv
                 conversationCache.updateConversationMetadata(updatedConv)
+                guard currentConversation?.id == targetConvID else { return }
+                currentConversation = updatedConv
                 let saved = max(0, res.beforeRunes - res.afterRunes)
                 if saved > 0 {
                     contextCompressedNotice = "已手动压缩较早的 \(res.compressedCount) 条消息（约释放 \(saved) 字上下文）"
@@ -2312,26 +2690,106 @@ final class ThinkTankViewModel: ObservableObject {
                     contextCompressedNotice = "已手动压缩较早的 \(res.compressedCount) 条消息并更新摘要"
                 }
                 await refreshGroups()
-            } else {
+            } else if currentConversation?.id == targetConvID {
                 contextCompressedNotice = "当前未压缩消息较少（≤ 2 条），暂无需压缩"
             }
         } catch {
-            errorMessage = "手动压缩上下文失败: \(error.localizedDescription)"
+            if currentConversation?.id == targetConvID {
+                errorMessage = "手动压缩上下文失败: \(error.localizedDescription)"
+            }
         }
     }
 
     func clearCurrentRollingSummary() async {
         guard let api, let conv = currentConversation else { return }
+        let targetConvID = conv.id
         do {
             let updated = try await api.clearConversationSummary(id: conv.id)
-            currentConversation = updated
             allConversationsByID[updated.id] = updated
             conversationCache.updateConversationMetadata(updated)
+            guard currentConversation?.id == targetConvID else { return }
+            currentConversation = updated
             contextCompressedNotice = "已清空当前会话的早期摘要，上下文统计已重置"
             await refreshGroups()
         } catch {
-            errorMessage = "清空早期摘要失败: \(error.localizedDescription)"
+            if currentConversation?.id == targetConvID {
+                errorMessage = "清空早期摘要失败: \(error.localizedDescription)"
+            }
         }
+    }
+
+    func clearCurrentConversationContext() async {
+        guard let api, let conv = currentConversation, !isClearingContext else { return }
+        isClearingContext = true
+        defer { isClearingContext = false }
+        let targetConvID = conv.id
+        flushPendingDeltas(onlyForConversationID: targetConvID)
+        do {
+            let updated = try await api.clearConversationMessages(id: targetConvID)
+            clearTimingsForConversation(targetConvID)
+            streamingConversationIDs.remove(targetConvID)
+            awaitingApprovalConversationIDs.remove(targetConvID)
+            clearLiveTokenCalls(conversationID: targetConvID)
+            conversationCache.remove(conversationID: targetConvID)
+
+            allConversationsByID[updated.id] = updated
+            if currentConversation?.id == targetConvID {
+                cancelAllDecodeTasks()
+                MessageRenderCache.shared.clearAll()
+                currentConversation = updated
+                messages = []
+                hasMoreOlderMessages = false
+                hasMoreNewerMessages = false
+                totalConversationMessages = 0
+                replyingToMessage = nil
+                lastRecalledMemories = []
+                contextCompressedNotice = nil
+                errorMessage = nil
+                collapsedMessageIDs.removeAll()
+                expandedSummaryMessageIDs.removeAll()
+                bypassAutoCompressMessageIDs.removeAll()
+                closeInChatSearch(clearHighlight: true)
+                conversationLoadToken &+= 1
+                syncStreamingState()
+                persistCurrentConversationToCache(persistToDisk: true)
+            }
+            await refreshGroups()
+            showToast(style: .success, message: "已快速清理会话的上下文与对话记录")
+        } catch {
+            if currentConversation?.id == targetConvID {
+                errorMessage = "清理上下文记录失败: \(error.localizedDescription)"
+            }
+            showToast(style: .error, message: "清理上下文记录失败: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Chat Background Quick Actions
+
+    func openBackgroundPicker() {
+        showBackgroundPicker = true
+    }
+
+    func applyQuickBackgroundPreset(_ preset: ChatBackgroundPreset) {
+        let convID = currentConversation?.id
+        backgroundStore.setPreset(preset, for: convID, applyGlobally: false)
+        showToast(style: .success, message: "已切换聊天背景：\(preset.displayName)", durationSeconds: 2.2)
+    }
+
+    func applyCustomBackgroundImage(from url: URL) {
+        let convID = currentConversation?.id
+        do {
+            _ = try backgroundStore.applyCustomImage(from: url, for: convID, applyGlobally: false)
+            showToast(style: .success, message: "已应用自定义聊天背景图片", durationSeconds: 2.5)
+        } catch {
+            errorMessage = error.localizedDescription
+            showToast(style: .error, message: error.localizedDescription)
+        }
+    }
+
+    func resetCurrentConversationBackground() {
+        let convID = currentConversation?.id
+        backgroundStore.resetBackground(for: convID, resetGlobal: false)
+        showToast(style: .info, message: "已恢复默认聊天背景", durationSeconds: 2.2)
     }
 
     @discardableResult
@@ -2364,7 +2822,315 @@ final class ThinkTankViewModel: ObservableObject {
 
     func openSettings() {
         sheetErrorMessage = nil
+        lastStorageGCMessage = nil
         showSettings = true
+    }
+
+    // MARK: - Storage GC Policy & Cache Management
+
+    func loadStorageGCStatus() async {
+        isLoadingStorageGC = true
+        defer { isLoadingStorageGC = false }
+        localClientCacheStats = await conversationCache.clientCacheStats()
+        guard let api else { return }
+        do {
+            let status = try await api.getStorageGCStatus()
+            storageGCStatus = status
+            storageGCPolicy = status.policy
+        } catch {
+            sheetErrorMessage = "读取缓存与清理状态失败: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func saveStorageGCPolicy(_ policy: StorageGCPolicyModel) async -> Bool {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return false
+        }
+        isSavingStorageGCPolicy = true
+        sheetErrorMessage = nil
+        defer { isSavingStorageGCPolicy = false }
+        do {
+            let updated = try await api.updateStorageGCPolicy(policy)
+            storageGCPolicy = updated
+            await loadStorageGCStatus()
+            lastStorageGCIsError = false
+            lastStorageGCMessage = updated.enabled
+                ? "清理策略已生效：每 \(Self.formatIntervalMinutes(updated.intervalMinutes)) 巡检一次"
+                : "清理策略已保存（已暂停后台自动清理）"
+            showToast(style: .success, message: "缓存清理策略已保存")
+            return true
+        } catch {
+            lastStorageGCIsError = true
+            lastStorageGCMessage = "保存清理策略失败: \(error.localizedDescription)"
+            sheetErrorMessage = lastStorageGCMessage
+            return false
+        }
+    }
+
+    @discardableResult
+    func runStorageGC(request: StorageGCRunRequestModel) async -> StorageGCStatsModel? {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return nil
+        }
+        isRunningStorageGC = true
+        sheetErrorMessage = nil
+        defer { isRunningStorageGC = false }
+        do {
+            let resp = try await api.runStorageGC(request)
+            let stats = resp.stats
+            await loadStorageGCStatus()
+            let freedText = ByteCountFormatter.string(fromByteCount: stats.bytesFreed, countStyle: .file)
+            let summary: String
+            if stats.totalItemsRemoved == 0 && stats.emptyDirsRemoved == 0 {
+                summary = request.forceAll
+                    ? "清理完成：当前没有可释放的沙箱或冗余附件（运行中的 QA 沙箱已自动保护）"
+                    : "清理完成：当前没有超过保留期的沙箱或冗余附件"
+            } else {
+                var parts: [String] = []
+                if stats.sandboxDirsRemoved > 0 { parts.append("沙箱 \(stats.sandboxDirsRemoved) 个") }
+                if stats.unboundAttachments > 0 { parts.append("未绑定附件 \(stats.unboundAttachments) 个") }
+                if stats.deletedConversationAttachments > 0 { parts.append("已删会话附件 \(stats.deletedConversationAttachments) 个") }
+                if stats.orphanTempFilesRemoved > 0 { parts.append("临时残片 \(stats.orphanTempFilesRemoved) 个") }
+                if stats.emptyDirsRemoved > 0 { parts.append("空目录 \(stats.emptyDirsRemoved) 个") }
+                summary = "已清理 \(parts.joined(separator: "、"))，释放 \(freedText)"
+            }
+            lastStorageGCIsError = false
+            lastStorageGCMessage = summary
+            showToast(style: .success, message: summary)
+            return stats
+        } catch {
+            lastStorageGCIsError = true
+            lastStorageGCMessage = "手动清理失败: \(error.localizedDescription)"
+            sheetErrorMessage = lastStorageGCMessage
+            return nil
+        }
+    }
+
+    func clearLocalClientCache() async {
+        let activeID = currentConversation?.id
+        let result = await conversationCache.clearAll(keepingConversationID: activeID)
+        MessageRenderCache.shared.clearAll()
+        localClientCacheStats = await conversationCache.clientCacheStats()
+        let freedText = ByteCountFormatter.string(fromByteCount: result.bytesFreed, countStyle: .file)
+        let msg = result.removedFiles > 0
+            ? "已清空客户端本地缓存（删除 \(result.removedFiles) 个对话快照并重置内存渲染缓存，释放 \(freedText)）"
+            : "已重置客户端内存与渲染缓存（磁盘无残留快照）"
+        lastStorageGCIsError = false
+        lastStorageGCMessage = msg
+        showToast(style: .success, message: "客户端本地缓存已清空")
+    }
+
+    private static func formatIntervalMinutes(_ minutes: Int) -> String {
+        if minutes >= 60 && minutes % 60 == 0 {
+            return "\(minutes / 60) 小时"
+        }
+        return "\(minutes) 分钟"
+    }
+
+    // MARK: - Scheduled Agents (定时 Agent)
+
+    func hasActiveScheduledTask(forAgentID agentID: String) -> Bool {
+        scheduledAgentTasks.contains { $0.agentID == agentID && $0.enabled }
+    }
+
+    var builtInSandboxCleanupTask: ScheduledAgentTaskModel? {
+        scheduledAgentTasks.first(where: { $0.presetKey == "builtin_sandbox_cache_cleanup" || $0.isSandboxCleanup })
+    }
+
+    func openScheduledAgentsManager() {
+        sheetErrorMessage = nil
+        showScheduledAgentsSheet = true
+        Task {
+            await refreshScheduledAgents()
+            await refreshScheduledAgentRuns()
+        }
+    }
+
+    func refreshScheduledAgents() async {
+        guard let api else { return }
+        isLoadingScheduledAgents = true
+        defer { isLoadingScheduledAgents = false }
+        do {
+            let resp = try await api.listScheduledAgentTasks()
+            scheduledAgentTasks = resp.items
+            runningScheduledTaskIDs = Set(resp.runningIDs)
+        } catch {
+            if showScheduledAgentsSheet {
+                sheetErrorMessage = "加载定时 Agent 列表失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func refreshScheduledAgentRuns(taskID: String? = nil) async {
+        guard let api else { return }
+        do {
+            scheduledAgentRuns = try await api.listScheduledAgentRuns(taskID: taskID, limit: 50)
+        } catch {
+            if showScheduledAgentsSheet {
+                sheetErrorMessage = "加载定时任务执行记录失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @discardableResult
+    func ensureSandboxCleanerScheduledAgent() async -> Bool {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return false
+        }
+        isSavingScheduledTask = true
+        sheetErrorMessage = nil
+        defer { isSavingScheduledTask = false }
+        do {
+            let res = try await api.ensureSandboxCleanerScheduledAgent()
+            await refreshAgents()
+            await refreshGroups()
+            await refreshScheduledAgents()
+            let msg: String
+            if res.createdAgent || res.createdTask {
+                msg = "已就绪「沙箱清理定时 Agent」与定时清理任务"
+            } else {
+                msg = "「沙箱清理定时 Agent」已存在并运行中"
+            }
+            showToast(style: .success, message: msg)
+            return true
+        } catch {
+            sheetErrorMessage = "创建沙箱清理定时 Agent 失败: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func createScheduledAgentTask(_ req: CreateScheduledAgentTaskRequestModel) async -> Bool {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return false
+        }
+        isSavingScheduledTask = true
+        sheetErrorMessage = nil
+        defer { isSavingScheduledTask = false }
+        do {
+            _ = try await api.createScheduledAgentTask(req)
+            await refreshScheduledAgents()
+            showToast(style: .success, message: "定时任务「\(req.name)」已创建")
+            return true
+        } catch {
+            sheetErrorMessage = "创建定时任务失败: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func updateScheduledAgentTask(id: String, _ req: UpdateScheduledAgentTaskRequestModel) async -> Bool {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return false
+        }
+        isSavingScheduledTask = true
+        sheetErrorMessage = nil
+        defer { isSavingScheduledTask = false }
+        do {
+            let updated = try await api.updateScheduledAgentTask(id: id, req)
+            if let idx = scheduledAgentTasks.firstIndex(where: { $0.id == updated.id }) {
+                scheduledAgentTasks[idx] = updated
+            } else {
+                await refreshScheduledAgents()
+            }
+            showToast(style: .success, message: "定时任务「\(updated.name)」配置已更新")
+            return true
+        } catch {
+            sheetErrorMessage = "更新定时任务失败: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func toggleScheduledAgentTask(_ task: ScheduledAgentTaskModel, enabled: Bool) async {
+        _ = await updateScheduledAgentTask(
+            id: task.id,
+            UpdateScheduledAgentTaskRequestModel(enabled: enabled)
+        )
+    }
+
+    func deleteScheduledAgentTask(_ task: ScheduledAgentTaskModel) async {
+        guard let api else { return }
+        sheetErrorMessage = nil
+        do {
+            try await api.deleteScheduledAgentTask(id: task.id)
+            scheduledAgentTasks.removeAll { $0.id == task.id }
+            scheduledAgentRuns.removeAll { $0.taskID == task.id }
+            showToast(style: .info, message: "已删除定时任务「\(task.name)」")
+        } catch {
+            sheetErrorMessage = "删除定时任务失败: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func runScheduledAgentTaskNow(_ task: ScheduledAgentTaskModel) async -> ScheduledAgentRunModel? {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return nil
+        }
+        runningScheduledTaskIDs.insert(task.id)
+        sheetErrorMessage = nil
+        defer { runningScheduledTaskIDs.remove(task.id) }
+        do {
+            let resp = try await api.runScheduledAgentTaskNow(id: task.id)
+            if let idx = scheduledAgentTasks.firstIndex(where: { $0.id == resp.task.id }) {
+                scheduledAgentTasks[idx] = resp.task
+            } else {
+                scheduledAgentTasks.append(resp.task)
+            }
+            if !scheduledAgentRuns.contains(where: { $0.id == resp.run.id }) {
+                scheduledAgentRuns.insert(resp.run, at: 0)
+            }
+            if resp.task.isSandboxCleanup {
+                await loadStorageGCStatus()
+            }
+            showToast(
+                style: resp.run.status == "failed" ? .error : .success,
+                message: resp.run.summary.isEmpty ? "定时任务执行完成" : resp.run.summary
+            )
+            return resp.run
+        } catch {
+            sheetErrorMessage = "立即执行定时任务失败: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func handleScheduledAgentRunCompleted(_ env: StreamEnvelope) {
+        if let updatedTask = env.data?.scheduledTask {
+            runningScheduledTaskIDs.remove(updatedTask.id)
+            if let idx = scheduledAgentTasks.firstIndex(where: { $0.id == updatedTask.id }) {
+                scheduledAgentTasks[idx] = updatedTask
+            } else {
+                scheduledAgentTasks.append(updatedTask)
+            }
+        }
+        if let newRun = env.data?.scheduledRun {
+            if !scheduledAgentRuns.contains(where: { $0.id == newRun.id }) {
+                scheduledAgentRuns.insert(newRun, at: 0)
+                if scheduledAgentRuns.count > 80 {
+                    scheduledAgentRuns = Array(scheduledAgentRuns.prefix(80))
+                }
+            }
+        }
+        if let postedMsg = env.data?.scheduledMessage {
+            if currentConversation?.id == postedMsg.conversationID && !hasMoreNewerMessages {
+                if !messages.contains(where: { $0.id == postedMsg.id }) {
+                    messages.append(postedMsg)
+                    totalConversationMessages = max(totalConversationMessages + 1, messages.count)
+                    persistCurrentConversationToCache(persistToDisk: true)
+                }
+            } else {
+                conversationCache.appendBackgroundCompletedMessage(postedMsg)
+            }
+        }
+        if showSettings {
+            Task { await loadStorageGCStatus() }
+        }
     }
 
     func switchToMockProvider() async {
@@ -2867,12 +3633,15 @@ final class ThinkTankViewModel: ObservableObject {
             totalTokens: totTok,
             estimated: data.estimated ?? true
         )
+        pendingLiveTokenUpdatedAt[callID] = Date()
         scheduleDeltaFlush()
     }
 
     private func handleCommittedTokenUsageEvent(_ env: StreamEnvelope) {
         guard let data = env.data else { return }
         if let callID = data.callID, !callID.isEmpty {
+            pendingLiveTokenCalls.removeValue(forKey: callID)
+            pendingLiveTokenUpdatedAt.removeValue(forKey: callID)
             liveTokenCallsByID.removeValue(forKey: callID)
         } else if let msgID = env.messageID, !msgID.isEmpty {
             clearLiveTokenCalls(messageID: msgID)
@@ -2922,7 +3691,6 @@ final class ThinkTankViewModel: ObservableObject {
         if deltaTotal > 0 {
             let recID = data.recordID ?? "tok_\(UUID().uuidString.prefix(8))"
             if !recentTokenRecords.contains(where: { $0.id == recID }) {
-                let isoFormatter = ISO8601DateFormatter()
                 let rec = TokenUsageRecordModel(
                     id: recID,
                     conversationID: env.conversationID ?? "",
@@ -2937,7 +3705,7 @@ final class ThinkTankViewModel: ObservableObject {
                     totalTokens: deltaTotal,
                     estimated: data.estimated ?? false,
                     dayKey: data.dayKey ?? Self.localTodayKey(),
-                    createdAt: isoFormatter.string(from: Date())
+                    createdAt: Self.iso8601Formatter.string(from: Date())
                 )
                 recentTokenRecords.insert(rec, at: 0)
                 if recentTokenRecords.count > 100 {
@@ -2948,18 +3716,743 @@ final class ThinkTankViewModel: ObservableObject {
     }
 
     private func clearLiveTokenCalls(messageID: String) {
+        pendingLiveTokenCalls = pendingLiveTokenCalls.filter { $0.value.messageID != messageID }
+        pendingLiveTokenUpdatedAt = pendingLiveTokenUpdatedAt.filter { callID, _ in
+            pendingLiveTokenCalls[callID] != nil
+        }
         liveTokenCallsByID = liveTokenCallsByID.filter { $0.value.messageID != messageID }
     }
 
     private func clearLiveTokenCalls(conversationID: String) {
+        pendingLiveTokenCalls = pendingLiveTokenCalls.filter { $0.value.conversationID != conversationID }
+        pendingLiveTokenUpdatedAt = pendingLiveTokenUpdatedAt.filter { callID, _ in
+            pendingLiveTokenCalls[callID] != nil
+        }
         liveTokenCallsByID = liveTokenCallsByID.filter { $0.value.conversationID != conversationID }
     }
 
-    static func localTodayKey() -> String {
+    private static let iso8601Formatter = ISO8601DateFormatter()
+    private static let localDayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: Date())
+        return formatter
+    }()
+
+    static func localTodayKey() -> String {
+        localDayFormatter.string(from: Date())
+    }
+
+    // MARK: - Real-Time Per-Agent Processing Timings, Global Progress & Completion Alerts
+
+    func conversationTypeString(for conversationID: String) -> String {
+        if currentConversation?.id == conversationID, let conv = currentConversation {
+            return conv.type
+        }
+        if let conv = allConversationsByID[conversationID] {
+            return conv.type
+        }
+        if let stats = conversationUsageByID[conversationID], !stats.conversationType.isEmpty {
+            return stats.conversationType
+        }
+        return "direct"
+    }
+
+    private func isGroupConversation(_ conversationID: String) -> Bool {
+        conversationTypeString(for: conversationID) == "group"
+    }
+
+    private func currentOrNewRoundID(for conversationID: String) -> String {
+        if let existing = activeRoundIDByConversationID[conversationID], !existing.isEmpty {
+            return existing
+        }
+        let fresh = "round_\(UUID().uuidString.prefix(10))"
+        activeRoundIDByConversationID[conversationID] = fresh
+        return fresh
+    }
+
+    func scheduleTaskRunsHydration(for conversationID: String) {
+        guard let api else { return }
+        runsHydrationTask?.cancel()
+        runsHydrationTask = Task { [weak self] in
+            guard let self else { return }
+            guard let runs = try? await api.listTaskRuns(conversationID: conversationID, limit: 60) else { return }
+            guard !Task.isCancelled else { return }
+            self.mergeHistoricalTaskRuns(conversationID: conversationID, runs: runs)
+        }
+    }
+
+    private func mergeHistoricalTaskRuns(conversationID: String, runs: [TaskRunModel]) {
+        guard !runs.isEmpty else { return }
+        let convTitle = conversationTitle(for: conversationID)
+        let convType = conversationTypeString(for: conversationID)
+        var list = taskTimingsByConversationID[conversationID] ?? []
+        var byMsgID: [String: Int] = [:]
+        for (i, item) in list.enumerated() {
+            byMsgID[item.messageID] = i
+        }
+
+        var latencyByMsgID: [String: Int64] = [:]
+        // Backend returns runs sorted started_at DESC; iterate reversed so list stays chronological ASC.
+        for run in runs.reversed() {
+            guard !run.messageID.isEmpty, !run.agentID.isEmpty else { continue }
+            if run.latencyMS > 0 {
+                latencyByMsgID[run.messageID] = run.latencyMS
+            }
+            let status = AgentTaskStatus.fromBackendStatus(run.status)
+            let started = TaskDurationFormatter.parseISODate(run.startedAt) ?? Date()
+            let finished = TaskDurationFormatter.parseISODate(run.finishedAt)
+                ?? (status.isActive ? nil : started.addingTimeInterval(Double(max(0, run.latencyMS)) / 1000.0))
+
+            if let existingIdx = byMsgID[run.messageID] {
+                // Never overwrite an actively ticking live record with stale historical snapshot.
+                if list[existingIdx].status.isActive {
+                    continue
+                }
+                if list[existingIdx].reportedLatencyMS == nil && run.latencyMS > 0 {
+                    list[existingIdx].reportedLatencyMS = run.latencyMS
+                }
+                if list[existingIdx].finishedAt == nil {
+                    list[existingIdx].finishedAt = finished
+                }
+                continue
+            }
+
+            let record = AgentTaskTimingRecord(
+                id: run.messageID,
+                conversationID: conversationID,
+                conversationTitle: convTitle,
+                conversationType: convType,
+                messageID: run.messageID,
+                taskRunID: run.id,
+                agentID: run.agentID,
+                agentName: agentName(for: run.agentID),
+                agentAvatar: agentAvatar(for: run.agentID),
+                roundID: "hist_\(run.id)",
+                startedAt: started,
+                finishedAt: finished,
+                reportedLatencyMS: run.latencyMS > 0 ? run.latencyMS : nil,
+                status: status,
+                currentActivity: nil,
+                outputChars: 0,
+                toolStepCount: 0,
+                completedToolSteps: 0,
+                errorMessage: nil
+            )
+            byMsgID[run.messageID] = list.count
+            list.append(record)
+        }
+
+        if list.count > 120 {
+            list = Array(list.suffix(120))
+        }
+        if taskTimingsByConversationID[conversationID] != list {
+            taskTimingsByConversationID[conversationID] = list
+        }
+
+        // Backfill missing latencyMS on already-loaded messages of the active conversation.
+        if currentConversation?.id == conversationID && !latencyByMsgID.isEmpty {
+            var updatedMsgs = messages
+            var changed = false
+            for idx in updatedMsgs.indices {
+                if updatedMsgs[idx].latencyMS == nil,
+                   let ms = latencyByMsgID[updatedMsgs[idx].id], ms > 0 {
+                    updatedMsgs[idx].latencyMS = ms
+                    changed = true
+                }
+            }
+            if changed {
+                messages = updatedMsgs
+            }
+        }
+    }
+
+    private func recordTasksEnqueued(conversation: ConversationModel, refs: [AgentRunRef]) {
+        guard !refs.isEmpty else { return }
+        let convID = conversation.id
+        let roundID = currentOrNewRoundID(for: convID)
+        let now = Date()
+        var list = taskTimingsByConversationID[convID] ?? []
+
+        for ref in refs {
+            let msg = ref.message
+            let agentID = msg.senderAgentID ?? ""
+            guard !msg.id.isEmpty, !agentID.isEmpty else { continue }
+            if let idx = list.firstIndex(where: { $0.messageID == msg.id }) {
+                if list[idx].taskRunID == nil {
+                    list[idx].taskRunID = ref.taskRunID
+                }
+                list[idx].roundID = roundID
+            } else {
+                let initialStatus: AgentTaskStatus = (msg.status == "streaming") ? .running : .pending
+                let waitingLabel = (conversation.isGroup && conversation.groupMode == "round_robin")
+                    ? "等待上一成员回答中"
+                    : "排队等待…"
+                list.append(AgentTaskTimingRecord(
+                    id: msg.id,
+                    conversationID: convID,
+                    conversationTitle: conversation.title,
+                    conversationType: conversation.type,
+                    messageID: msg.id,
+                    taskRunID: ref.taskRunID,
+                    agentID: agentID,
+                    agentName: agentName(for: agentID),
+                    agentAvatar: agentAvatar(for: agentID),
+                    roundID: roundID,
+                    startedAt: now,
+                    finishedAt: nil,
+                    reportedLatencyMS: nil,
+                    status: initialStatus,
+                    currentActivity: initialStatus == .pending ? waitingLabel : "思考中…",
+                    outputChars: 0,
+                    toolStepCount: 0,
+                    completedToolSteps: 0,
+                    errorMessage: nil
+                ))
+            }
+        }
+        taskTimingsByConversationID[convID] = list
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordTaskStart(
+        conversationID: String,
+        messageID: String,
+        agentID: String?,
+        taskRunID: String?,
+        startedAt: Date
+    ) {
+        let resolvedAgentID = agentID ?? ""
+        let roundID = currentOrNewRoundID(for: conversationID)
+        var list = taskTimingsByConversationID[conversationID] ?? []
+        let now = Date()
+        // Clamp clock skew if backend timestamp differs slightly.
+        let safeStart = abs(now.timeIntervalSince(startedAt)) < 600 ? startedAt : now
+
+        if let idx = list.firstIndex(where: { $0.messageID == messageID }) {
+            list[idx].status = .running
+            list[idx].startedAt = safeStart
+            list[idx].finishedAt = nil
+            list[idx].reportedLatencyMS = nil
+            list[idx].currentActivity = "思考中…"
+            if let taskRunID, !taskRunID.isEmpty {
+                list[idx].taskRunID = taskRunID
+            }
+            if !resolvedAgentID.isEmpty {
+                list[idx].agentName = agentName(for: resolvedAgentID)
+                list[idx].agentAvatar = agentAvatar(for: resolvedAgentID)
+            }
+        } else {
+            list.append(AgentTaskTimingRecord(
+                id: messageID,
+                conversationID: conversationID,
+                conversationTitle: conversationTitle(for: conversationID),
+                conversationType: conversationTypeString(for: conversationID),
+                messageID: messageID,
+                taskRunID: taskRunID,
+                agentID: resolvedAgentID,
+                agentName: agentName(for: resolvedAgentID),
+                agentAvatar: agentAvatar(for: resolvedAgentID),
+                roundID: roundID,
+                startedAt: safeStart,
+                finishedAt: nil,
+                reportedLatencyMS: nil,
+                status: .running,
+                currentActivity: "思考中…",
+                outputChars: 0,
+                toolStepCount: 0,
+                completedToolSteps: 0,
+                errorMessage: nil
+            ))
+        }
+        taskTimingsByConversationID[conversationID] = list
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordTaskDeltaChars(conversationID: String, messageID: String, agentID: String?, addedChars: Int) {
+        guard addedChars > 0 else { return }
+        guard var list = taskTimingsByConversationID[conversationID],
+              let idx = list.firstIndex(where: { $0.messageID == messageID }) else {
+            return
+        }
+        bufferedDeltaCharsByMessageID[messageID, default: 0] += addedChars
+        let needsStatusUpdate = list[idx].status == .pending
+            || list[idx].currentActivity == nil
+            || list[idx].currentActivity == "排队等待…"
+            || list[idx].currentActivity == "等待上一成员回答中"
+            || list[idx].currentActivity == "思考中…"
+        let now = Date()
+        let lastPublish = lastDeltaCharsPublishByMessageID[messageID] ?? .distantPast
+        // Throttle outputChars-only @Published mutations to avoid thrashing SwiftUI views on every 50ms background delta.
+        guard needsStatusUpdate || now.timeIntervalSince(lastPublish) >= 0.5 else {
+            return
+        }
+        let pendingChars = bufferedDeltaCharsByMessageID.removeValue(forKey: messageID) ?? 0
+        lastDeltaCharsPublishByMessageID[messageID] = now
+        list[idx].outputChars += pendingChars
+        if list[idx].status == .pending {
+            list[idx].status = .running
+        }
+        if list[idx].currentActivity == nil || list[idx].currentActivity == "排队等待…" || list[idx].currentActivity == "等待上一成员回答中" || list[idx].currentActivity == "思考中…" {
+            list[idx].currentActivity = "正在输出…"
+        }
+        taskTimingsByConversationID[conversationID] = list
+    }
+
+    private func recordTaskToolEvent(
+        conversationID: String,
+        messageID: String,
+        agentID: String?,
+        event: HarnessToolEvent
+    ) {
+        if taskTimingsByConversationID[conversationID]?.contains(where: { $0.messageID == messageID }) != true {
+            recordTaskStart(conversationID: conversationID, messageID: messageID, agentID: agentID, taskRunID: nil, startedAt: Date())
+        }
+        guard var list = taskTimingsByConversationID[conversationID],
+              let idx = list.firstIndex(where: { $0.messageID == messageID }) else {
+            return
+        }
+        list[idx].toolStepCount = max(list[idx].toolStepCount, event.stepIndex)
+        let st = event.status
+        if st == "awaiting_approval" {
+            list[idx].status = .awaitingApproval
+            list[idx].currentActivity = "待确认：\(event.displayName)"
+        } else if st == "running" {
+            list[idx].status = .running
+            list[idx].currentActivity = "工具：\(event.displayName)"
+        } else {
+            if st == "completed" {
+                list[idx].completedToolSteps = max(list[idx].completedToolSteps, event.stepIndex)
+            }
+            if list[idx].status == .awaitingApproval {
+                list[idx].status = .running
+            }
+            list[idx].currentActivity = "已完成：\(event.displayName)"
+        }
+        taskTimingsByConversationID[conversationID] = list
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordTaskGovernanceEvent(
+        conversationID: String,
+        messageID: String,
+        agentID: String?,
+        event: QAGovernanceEventModel
+    ) {
+        if taskTimingsByConversationID[conversationID]?.contains(where: { $0.messageID == messageID }) != true {
+            recordTaskStart(conversationID: conversationID, messageID: messageID, agentID: agentID, taskRunID: nil, startedAt: Date())
+        }
+        guard var list = taskTimingsByConversationID[conversationID],
+              let idx = list.firstIndex(where: { $0.messageID == messageID }) else {
+            return
+        }
+        if let stage = event.stageName, !stage.isEmpty {
+            list[idx].currentActivity = "阶段：\(stage)"
+        } else if let summary = event.summary, !summary.isEmpty {
+            list[idx].currentActivity = summary
+        }
+        taskTimingsByConversationID[conversationID] = list
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordTaskPending(
+        conversationID: String,
+        messageID: String,
+        agentID: String?,
+        taskRunID: String?
+    ) {
+        let resolvedAgentID = agentID ?? ""
+        let roundID = currentOrNewRoundID(for: conversationID)
+        var list = taskTimingsByConversationID[conversationID] ?? []
+        let conv = (currentConversation?.id == conversationID) ? currentConversation : allConversationsByID[conversationID]
+        let waitingLabel = (conv?.isGroup == true && conv?.groupMode == "round_robin")
+            ? "等待上一成员回答中"
+            : "排队等待…"
+
+        if let idx = list.firstIndex(where: { $0.messageID == messageID }) {
+            list[idx].status = .pending
+            list[idx].currentActivity = waitingLabel
+            if let taskRunID, !taskRunID.isEmpty {
+                list[idx].taskRunID = taskRunID
+            }
+        } else {
+            list.append(AgentTaskTimingRecord(
+                id: messageID,
+                conversationID: conversationID,
+                conversationTitle: conversationTitle(for: conversationID),
+                conversationType: conversationTypeString(for: conversationID),
+                messageID: messageID,
+                taskRunID: taskRunID,
+                agentID: resolvedAgentID,
+                agentName: agentName(for: resolvedAgentID),
+                agentAvatar: agentAvatar(for: resolvedAgentID),
+                roundID: roundID,
+                startedAt: Date(),
+                finishedAt: nil,
+                reportedLatencyMS: nil,
+                status: .pending,
+                currentActivity: waitingLabel,
+                outputChars: 0,
+                toolStepCount: 0,
+                completedToolSteps: 0,
+                errorMessage: nil
+            ))
+        }
+        taskTimingsByConversationID[conversationID] = list
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordTaskStatusUpdate(conversationID: String, messageID: String, status: AgentTaskStatus) {
+        guard var list = taskTimingsByConversationID[conversationID],
+              let idx = list.firstIndex(where: { $0.messageID == messageID }) else {
+            return
+        }
+        list[idx].status = status
+        if !status.isActive && list[idx].finishedAt == nil {
+            list[idx].finishedAt = Date()
+        }
+        taskTimingsByConversationID[conversationID] = list
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordTaskFinished(
+        conversationID: String,
+        messageID: String,
+        agentID: String?,
+        status: AgentTaskStatus,
+        latencyMS: Int64?,
+        errorMessage: String?
+    ) {
+        let now = Date()
+        let roundID: String
+        let remainingChars = bufferedDeltaCharsByMessageID.removeValue(forKey: messageID) ?? 0
+        lastDeltaCharsPublishByMessageID.removeValue(forKey: messageID)
+        var list = taskTimingsByConversationID[conversationID] ?? []
+
+        if let idx = list.firstIndex(where: { $0.messageID == messageID }) {
+            list[idx].outputChars += remainingChars
+            list[idx].status = status
+            list[idx].finishedAt = now
+            if let latencyMS, latencyMS > 0 {
+                list[idx].reportedLatencyMS = latencyMS
+            }
+            list[idx].errorMessage = errorMessage
+            list[idx].currentActivity = nil
+            roundID = list[idx].roundID
+        } else {
+            let resolvedAgentID = agentID ?? ""
+            let fallbackStart = (latencyMS ?? 0) > 0
+                ? now.addingTimeInterval(-Double(latencyMS!) / 1000.0)
+                : now
+            roundID = currentOrNewRoundID(for: conversationID)
+            list.append(AgentTaskTimingRecord(
+                id: messageID,
+                conversationID: conversationID,
+                conversationTitle: conversationTitle(for: conversationID),
+                conversationType: conversationTypeString(for: conversationID),
+                messageID: messageID,
+                taskRunID: nil,
+                agentID: resolvedAgentID,
+                agentName: agentName(for: resolvedAgentID),
+                agentAvatar: agentAvatar(for: resolvedAgentID),
+                roundID: roundID,
+                startedAt: fallbackStart,
+                finishedAt: now,
+                reportedLatencyMS: (latencyMS ?? 0) > 0 ? latencyMS : nil,
+                status: status,
+                currentActivity: nil,
+                outputChars: 0,
+                toolStepCount: 0,
+                completedToolSteps: 0,
+                errorMessage: errorMessage
+            ))
+        }
+        taskTimingsByConversationID[conversationID] = list
+
+        // Direct 1-on-1 conversations do not emit `round.done`; complete the round right here.
+        let isGroup = isGroupConversation(conversationID)
+        let remainingActiveInConv = list.contains { $0.roundID == roundID && $0.status.isActive }
+        if !isGroup && !remainingActiveInConv {
+            activeRoundIDByConversationID.removeValue(forKey: conversationID)
+            streamingConversationIDs.remove(conversationID)
+            awaitingApprovalConversationIDs.remove(conversationID)
+            if status != .canceled {
+                emitRoundCompletionNotification(conversationID: conversationID, roundID: roundID)
+            }
+        }
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func recordRoundDone(conversationID: String, canceled: Bool) {
+        let now = Date()
+        let activeRoundID = activeRoundIDByConversationID.removeValue(forKey: conversationID)
+        if var list = taskTimingsByConversationID[conversationID] {
+            var changed = false
+            for idx in list.indices where list[idx].status.isActive {
+                if activeRoundID == nil || list[idx].roundID == activeRoundID {
+                    list[idx].status = canceled ? .canceled : .completed
+                    list[idx].finishedAt = now
+                    list[idx].currentActivity = nil
+                    changed = true
+                }
+            }
+            if changed {
+                taskTimingsByConversationID[conversationID] = list
+            }
+        }
+
+        let resolvedRoundID = activeRoundID ?? taskTimingsByConversationID[conversationID]?.last?.roundID
+        if !canceled, let roundID = resolvedRoundID {
+            emitRoundCompletionNotification(conversationID: conversationID, roundID: roundID)
+        }
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func markConversationTasksCanceled(conversationID: String) {
+        let now = Date()
+        activeRoundIDByConversationID.removeValue(forKey: conversationID)
+        guard var list = taskTimingsByConversationID[conversationID] else { return }
+        var changed = false
+        for idx in list.indices where list[idx].status.isActive {
+            list[idx].status = .canceled
+            list[idx].finishedAt = now
+            list[idx].currentActivity = nil
+            changed = true
+        }
+        if changed {
+            taskTimingsByConversationID[conversationID] = list
+        }
+    }
+
+    private func clearTimingsForConversation(_ conversationID: String) {
+        activeRoundIDByConversationID.removeValue(forKey: conversationID)
+        if let existing = taskTimingsByConversationID.removeValue(forKey: conversationID) {
+            for rec in existing {
+                bufferedDeltaCharsByMessageID.removeValue(forKey: rec.messageID)
+                lastDeltaCharsPublishByMessageID.removeValue(forKey: rec.messageID)
+            }
+        }
+        notifyGlobalTaskProgressChanged()
+    }
+
+    private func emitRoundCompletionNotification(conversationID: String, roundID: String) {
+        guard !roundID.isEmpty, notifiedRoundIDs.insert(roundID).inserted else { return }
+        // Keep dedupe set bounded.
+        if notifiedRoundIDs.count > 200 {
+            notifiedRoundIDs = Set(notifiedRoundIDs.suffix(80))
+        }
+
+        let roundRecords = (taskTimingsByConversationID[conversationID] ?? []).filter { $0.roundID == roundID }
+        guard !roundRecords.isEmpty else { return }
+
+        // If every task in the round was manually canceled, skip completion notification & chime.
+        if roundRecords.allSatisfy({ $0.status == .canceled }) {
+            return
+        }
+
+        let now = Date()
+        let earliestStart = roundRecords.map(\.startedAt).min() ?? now
+        let latestEnd = roundRecords.compactMap(\.finishedAt).max() ?? now
+        let wallDuration = max(0, latestEnd.timeIntervalSince(earliestStart))
+        let totalDuration: TimeInterval
+        if roundRecords.count == 1, let single = roundRecords.first {
+            totalDuration = single.elapsedSeconds(at: now)
+        } else {
+            totalDuration = max(wallDuration, roundRecords.map { $0.elapsedSeconds(at: now) }.max() ?? 0)
+        }
+
+        var uniqueAgentNames: [String] = []
+        for rec in roundRecords {
+            let name = rec.agentName.isEmpty ? agentName(for: rec.agentID) : rec.agentName
+            if !name.isEmpty && !uniqueAgentNames.contains(name) {
+                uniqueAgentNames.append(name)
+            }
+        }
+        let failedCount = roundRecords.filter { $0.status == .failed }.count
+        let succeeded = failedCount == 0
+
+        let preview = completionPreviewText(conversationID: conversationID, roundRecords: roundRecords)
+        let summary = TaskCompletionSummary(
+            conversationID: conversationID,
+            conversationTitle: conversationTitle(for: conversationID),
+            conversationType: conversationTypeString(for: conversationID),
+            agentNames: uniqueAgentNames,
+            succeeded: succeeded,
+            failedCount: failedCount,
+            totalDurationSeconds: totalDuration,
+            previewText: preview,
+            completedAt: now
+        )
+
+        triggerCompletionFlash(summary)
+        notificationService.notifyTaskCompleted(summary)
+    }
+
+    private func completionPreviewText(conversationID: String, roundRecords: [AgentTaskTimingRecord]) -> String {
+        if let failed = roundRecords.first(where: { $0.status == .failed }),
+           let err = failed.errorMessage, !err.isEmpty {
+            return String(err.prefix(110))
+        }
+        let targetMsgIDs = Set(roundRecords.map(\.messageID))
+        let candidateMessages: [MessageModel]
+        if currentConversation?.id == conversationID {
+            candidateMessages = messages
+        } else if let cached = conversationCache.memoryEntry(for: conversationID) {
+            candidateMessages = cached.latestTailMessages ?? cached.messages
+        } else {
+            candidateMessages = []
+        }
+        if let lastMsg = candidateMessages.last(where: { targetMsgIDs.contains($0.id) }) {
+            let snippet = lastMsg.collapsedPreviewText
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snippet.isEmpty && snippet != "(无文本内容)" {
+                return String(snippet.prefix(110))
+            }
+        }
+        return ""
+    }
+
+    private func triggerCompletionFlash(_ summary: TaskCompletionSummary) {
+        completionFlashClearTask?.cancel()
+        latestCompletionFlash = summary
+        notifyGlobalTaskProgressChanged()
+        completionFlashClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, self.latestCompletionFlash?.id == summary.id else { return }
+            self.latestCompletionFlash = nil
+            self.notifyGlobalTaskProgressChanged()
+        }
+    }
+
+    private func notifyGlobalTaskProgressChanged() {
+        onGlobalTaskProgressDidChange?()
+    }
+
+    func timingRecord(for messageID: String, in conversationID: String) -> AgentTaskTimingRecord? {
+        taskTimingsByConversationID[conversationID]?.last(where: { $0.messageID == messageID })
+    }
+
+    func conversationAgentTimingItems(for conversation: ConversationModel) -> [ConversationAgentTimingItem] {
+        let records = taskTimingsByConversationID[conversation.id] ?? []
+        let activeRoundID = activeRoundIDByConversationID[conversation.id]
+
+        // Collect all member agent IDs in stable display order, plus any agent seen in timing records.
+        var orderedAgentIDs: [String] = []
+        var seen = Set<String>()
+        for memberID in conversation.memberAgentIDs {
+            if !memberID.isEmpty && seen.insert(memberID).inserted {
+                orderedAgentIDs.append(memberID)
+            }
+        }
+        if orderedAgentIDs.isEmpty && !conversation.isGroup, let fallbackID = selectedAgentID, !fallbackID.isEmpty {
+            if seen.insert(fallbackID).inserted {
+                orderedAgentIDs.append(fallbackID)
+            }
+        }
+        for rec in records where !rec.agentID.isEmpty {
+            if seen.insert(rec.agentID).inserted {
+                orderedAgentIDs.append(rec.agentID)
+            }
+        }
+
+        return orderedAgentIDs.map { aid in
+            let agentRecords = records.filter { $0.agentID == aid }
+            // Prefer an active record, then any record in the active round, then most recent record.
+            let latest: AgentTaskTimingRecord?
+            if let active = agentRecords.last(where: { $0.status.isActive }) {
+                latest = active
+            } else if let activeRoundID, let inRound = agentRecords.last(where: { $0.roundID == activeRoundID }) {
+                latest = inRound
+            } else {
+                latest = agentRecords.last
+            }
+
+            let completedRuns = agentRecords.filter { !$0.status.isActive && $0.status != .canceled }
+            let avgDuration: TimeInterval?
+            if !completedRuns.isEmpty {
+                let sum = completedRuns.reduce(0.0) { $0 + $1.elapsedSeconds() }
+                avgDuration = sum / Double(completedRuns.count)
+            } else {
+                avgDuration = nil
+            }
+
+            return ConversationAgentTimingItem(
+                agentID: aid,
+                agentName: agentName(for: aid),
+                agentAvatar: agentAvatar(for: aid),
+                isOrchestrator: agentIsOrchestrator(for: aid),
+                latestRecord: latest,
+                completedRunCount: completedRuns.count,
+                averageDurationSeconds: avgDuration
+            )
+        }
+    }
+
+    func activeRoundSummary(for conversationID: String) -> (completed: Int, total: Int, earliestStart: Date, isActive: Bool)? {
+        let records = taskTimingsByConversationID[conversationID] ?? []
+        guard !records.isEmpty else { return nil }
+        if let activeRoundID = activeRoundIDByConversationID[conversationID] {
+            let roundItems = records.filter { $0.roundID == activeRoundID }
+            guard !roundItems.isEmpty else { return nil }
+            let done = roundItems.filter { !$0.status.isActive }.count
+            let start = roundItems.map(\.startedAt).min() ?? Date()
+            return (done, roundItems.count, start, roundItems.contains { $0.status.isActive })
+        }
+        // If no active round, summarize the latest multi-agent round if it had >1 agent.
+        guard let lastRoundID = records.last?.roundID else { return nil }
+        let lastRoundItems = records.filter { $0.roundID == lastRoundID }
+        guard lastRoundItems.count > 1 else { return nil }
+        let done = lastRoundItems.filter { !$0.status.isActive }.count
+        let start = lastRoundItems.map(\.startedAt).min() ?? Date()
+        return (done, lastRoundItems.count, start, false)
+    }
+
+    func globalTaskProgressSnapshot() -> GlobalTaskProgressSnapshot {
+        var activeTasks: [AgentTaskTimingRecord] = []
+        var activeRoundTasks: [AgentTaskTimingRecord] = []
+        var runningCount = 0
+        var awaitingCount = 0
+        var completedInActiveRounds = 0
+
+        for (convID, records) in taskTimingsByConversationID {
+            let activeInConv = records.filter { $0.status.isActive }
+            guard !activeInConv.isEmpty else { continue }
+            activeTasks.append(contentsOf: activeInConv)
+            for t in activeInConv {
+                if t.status == .awaitingApproval {
+                    awaitingCount += 1
+                } else {
+                    runningCount += 1
+                }
+            }
+            let roundIDs = Set(activeInConv.map(\.roundID))
+            if let explicitRound = activeRoundIDByConversationID[convID] {
+                let allInRound = records.filter { $0.roundID == explicitRound || roundIDs.contains($0.roundID) }
+                activeRoundTasks.append(contentsOf: allInRound)
+                completedInActiveRounds += allInRound.filter { !$0.status.isActive }.count
+            } else {
+                let allInRound = records.filter { roundIDs.contains($0.roundID) }
+                activeRoundTasks.append(contentsOf: allInRound)
+                completedInActiveRounds += allInRound.filter { !$0.status.isActive }.count
+            }
+        }
+
+        activeTasks.sort { $0.startedAt < $1.startedAt }
+        activeRoundTasks.sort { $0.startedAt < $1.startedAt }
+
+        let total = activeTasks.count + completedInActiveRounds
+        let earliest = activeRoundTasks.map(\.startedAt).min() ?? activeTasks.map(\.startedAt).min()
+
+        return GlobalTaskProgressSnapshot(
+            activeTasks: activeTasks,
+            activeRoundTasks: activeRoundTasks,
+            runningCount: runningCount,
+            awaitingApprovalCount: awaitingCount,
+            completedInActiveRounds: completedInActiveRounds,
+            totalInActiveRounds: total,
+            earliestActiveStart: earliest
+        )
     }
 }

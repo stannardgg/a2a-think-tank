@@ -39,15 +39,32 @@ type memoryMaintainer struct {
 	compactTimers map[string]*time.Timer
 	stopped       bool
 	wg            sync.WaitGroup
+
+	// baseCtx is canceled by stop() so in-flight extraction/compaction jobs abort promptly
+	// instead of lingering for up to memoryJobTimeout after shutdown begins.
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
 }
 
 func newMemoryMaintainer() *memoryMaintainer {
+	baseCtx, cancel := context.WithCancel(context.Background())
 	return &memoryMaintainer{
 		pending:       make(map[string][]pendingMemoryTurn),
 		lastTurn:      make(map[string]pendingMemoryTurn),
 		running:       make(map[string]bool),
 		compactTimers: make(map[string]*time.Timer),
+		baseCtx:       baseCtx,
+		baseCancel:    cancel,
 	}
+}
+
+// jobContext returns a timeout-bounded context derived from the maintainer's lifecycle context.
+func (m *memoryMaintainer) jobContext() (context.Context, context.CancelFunc) {
+	parent := m.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, memoryJobTimeout)
 }
 
 type extractTurnFn func(ctx context.Context, turn pendingMemoryTurn)
@@ -109,7 +126,7 @@ func (m *memoryMaintainer) worker(convID string, extract extractTurnFn, compact 
 			if m.isStopped() {
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), memoryJobTimeout)
+			ctx, cancel := m.jobContext()
 			extract(ctx, turn)
 			cancel()
 		}
@@ -134,7 +151,7 @@ func (m *memoryMaintainer) runCompaction(convID string, turn pendingMemoryTurn, 
 		m.wg.Done()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), memoryJobTimeout)
+	ctx, cancel := m.jobContext()
 	defer cancel()
 	if res := compact(ctx, turn); res != nil && res.Compressed && publish != nil {
 		publish(turn, res)
@@ -148,6 +165,9 @@ func (m *memoryMaintainer) stop(ctx context.Context) {
 	}
 	m.mu.Lock()
 	m.stopped = true
+	if m.baseCancel != nil {
+		m.baseCancel()
+	}
 	for k, t := range m.compactTimers {
 		t.Stop()
 		delete(m.compactTimers, k)

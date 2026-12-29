@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: Go backend (vet + race tests)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: backend/go.sum
+      - name: Build
+        working-directory: backend
+        run: CGO_ENABLED=1 go build -tags sqlite_fts5 ./...
+      - name: Vet
+        working-directory: backend
+        run: CGO_ENABLED=1 go vet -tags sqlite_fts5 ./...
+      - name: Test (race detector)
+        working-directory: backend
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -tags sqlite_fts5 ./...
+
+  macos:
+    name: macOS client build
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift build
+        working-directory: macos-app
+        run: swift build -c release

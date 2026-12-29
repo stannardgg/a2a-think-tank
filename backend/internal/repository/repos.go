@@ -210,6 +210,13 @@ func (r *ConversationRepo) RemoveMember(ctx context.Context, conversationID, age
 	return nil
 }
 
+func (r *ConversationRepo) UpdateMemberContextID(ctx context.Context, memberID, contextID string) error {
+	return r.db.WithContext(ctx).
+		Model(&domain.ConversationMember{}).
+		Where("id = ?", memberID).
+		Updates(domain.ConversationMember{A2AContextID: contextID}).Error
+}
+
 // MessageRepo implements domain.MessageRepository.
 type MessageRepo struct {
 	db              *gorm.DB
@@ -859,6 +866,18 @@ func (r *MessageRepo) RecoverStaleProcessing(ctx context.Context) (int64, error)
 	return res.RowsAffected, res.Error
 }
 
+func (r *MessageRepo) DeleteByConversation(ctx context.Context, conversationID string) (int64, error) {
+	res := r.db.WithContext(ctx).Where("conversation_id = ?", conversationID).Delete(&domain.Message{})
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	if FTSAvailable() {
+		silentDB := r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Discard})
+		_ = silentDB.Exec("DELETE FROM messages_fts WHERE conversation_id = ?", conversationID).Error
+	}
+	return res.RowsAffected, nil
+}
+
 // TaskRunRepo persists A2A task execution records.
 type TaskRunRepo struct {
 	db *gorm.DB
@@ -894,8 +913,11 @@ func (r *TaskRunRepo) GetByID(ctx context.Context, id string) (*domain.TaskRun, 
 	return &run, err
 }
 
+// Update persists task-run lifecycle fields while leaving usage_json untouched: token usage is
+// written asynchronously by TokenUsageService via UpdateUsageJSON, and a full-row Save from a
+// stale in-memory copy would otherwise clobber it back to empty.
 func (r *TaskRunRepo) Update(ctx context.Context, run *domain.TaskRun) error {
-	return r.db.WithContext(ctx).Save(run).Error
+	return r.db.WithContext(ctx).Omit("usage_json").Save(run).Error
 }
 
 func (r *TaskRunRepo) CancelProcessingByConversation(ctx context.Context, conversationID string) error {
@@ -939,6 +961,12 @@ func (r *TaskRunRepo) ListByConversation(ctx context.Context, conversationID str
 	return runs, err
 }
 
+func (r *TaskRunRepo) DeleteByConversation(ctx context.Context, conversationID string) error {
+	return r.db.WithContext(ctx).
+		Where("message_id IN (SELECT id FROM messages WHERE conversation_id = ?)", conversationID).
+		Delete(&domain.TaskRun{}).Error
+}
+
 // SettingRepo manages key-value application settings with an in-process read cache.
 type SettingRepo struct {
 	db *gorm.DB
@@ -947,6 +975,9 @@ type SettingRepo struct {
 	cache    map[string]string
 	cachedAt time.Time
 	cacheTTL time.Duration
+	// gen increments on every invalidation so a slow GetAll read that raced with a write
+	// cannot repopulate the cache with stale rows.
+	gen uint64
 }
 
 func NewSettingRepo(db *gorm.DB) *SettingRepo {
@@ -958,6 +989,7 @@ func (r *SettingRepo) InvalidateCache() {
 	r.mu.Lock()
 	r.cache = nil
 	r.cachedAt = time.Time{}
+	r.gen++
 	r.mu.Unlock()
 }
 
@@ -973,6 +1005,7 @@ func (r *SettingRepo) GetAll(ctx context.Context) (map[string]string, error) {
 		}
 		return res, nil
 	}
+	genBefore := r.gen
 	r.mu.RUnlock()
 
 	var rows []domain.AppSetting
@@ -985,8 +1018,10 @@ func (r *SettingRepo) GetAll(ctx context.Context) (map[string]string, error) {
 	}
 
 	r.mu.Lock()
-	r.cache = res
-	r.cachedAt = time.Now()
+	if r.gen == genBefore {
+		r.cache = res
+		r.cachedAt = time.Now()
+	}
 	r.mu.Unlock()
 
 	cp := make(map[string]string, len(res))

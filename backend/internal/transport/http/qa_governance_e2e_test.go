@@ -115,6 +115,17 @@ func setupQAGovernanceTestEnv(t *testing.T) *qaGovTestEnv {
 		specMap[sp.PresetKey] = sp
 	}
 
+	// The orchestrator's QA orchestration tools (run_staged_qa_plan / delegate_a2a_*) are exec-risk
+	// and require approval under the default ask_writes policy; this suite exercises governance, not
+	// approval gating, so run the orchestrator with auto approval as well.
+	if suite.Orchestrator.HarnessConfig != nil {
+		hc := *suite.Orchestrator.HarnessConfig
+		hc.ApprovalPolicy = domain.HarnessApprovalAuto
+		putJSON(t, srv.URL+"/api/v1/agents/"+suite.Orchestrator.ID, map[string]any{
+			"harness_config": hc,
+		}, http.StatusOK)
+	}
+
 	orchConv := postJSON[domain.Conversation](t, srv.URL+"/api/v1/conversations/direct", map[string]string{
 		"agent_id": suite.Orchestrator.ID,
 	}, http.StatusOK)

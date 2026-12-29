@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/obs"
 	"time"
@@ -28,8 +29,10 @@ func (s *ChatService) cancelPendingPlaceholder(conversationID, agentID string, m
 			logger.Error("persist canceled message status failed", "message_id", msg.ID, "error", err)
 		}
 		taskRunID := ""
+		var latencyMS int64
 		if run != nil {
 			taskRunID = run.ID
+			latencyMS = run.LatencyMS
 		}
 		s.publish(conversationID, domain.StreamEnvelope{
 			Event:          "message.done",
@@ -38,7 +41,8 @@ func (s *ChatService) cancelPendingPlaceholder(conversationID, agentID string, m
 			AgentID:        agentID,
 			TaskRunID:      taskRunID,
 			Data: map[string]any{
-				"status": domain.MessageStatusCanceled,
+				"status":     domain.MessageStatusCanceled,
+				"latency_ms": latencyMS,
 			},
 		})
 	}
@@ -64,7 +68,10 @@ func (s *ChatService) finishWithError(conversationID, agentID string, msg *domai
 		MessageID:      msg.ID,
 		AgentID:        agentID,
 		TaskRunID:      run.ID,
-		Data:           map[string]any{"error": err.Error()},
+		Data: map[string]any{
+			"error":      err.Error(),
+			"latency_ms": run.LatencyMS,
+		},
 	})
 }
 
@@ -253,4 +260,33 @@ func (s *ChatService) Shutdown(ctx context.Context) {
 	if s.maint != nil {
 		s.maint.stop(ctx)
 	}
+}
+
+// PostScheduledAgentMessage persists a completed scheduled-agent report message into the
+// target conversation so users can review scheduled cleanup logs directly in the chat timeline.
+func (s *ChatService) PostScheduledAgentMessage(ctx context.Context, conversationID, agentID, markdownText string) (*domain.Message, error) {
+	if s == nil || s.msgRepo == nil {
+		return nil, domain.NewInternalError(nil)
+	}
+	partsJSON, err := json.Marshal([]domain.Part{{Kind: "text", Text: markdownText}})
+	if err != nil {
+		return nil, domain.NewInternalError(err)
+	}
+	agentIDCopy := agentID
+	msg := &domain.Message{
+		ID:             domain.NewID("msg_"),
+		ConversationID: conversationID,
+		SenderType:     domain.SenderTypeAgent,
+		SenderAgentID:  &agentIDCopy,
+		PartsJSON:      string(partsJSON),
+		Status:         domain.MessageStatusCompleted,
+		CreatedAt:      time.Now(),
+	}
+	if err := s.msgRepo.Create(ctx, msg); err != nil {
+		return nil, err
+	}
+	if s.convRepo != nil {
+		_ = s.convRepo.Touch(ctx, conversationID)
+	}
+	return msg, nil
 }

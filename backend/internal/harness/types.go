@@ -12,12 +12,13 @@ import (
 type ToolGroup string
 
 const (
-	ToolGroupShell      ToolGroup = "shell"
-	ToolGroupFilesystem ToolGroup = "filesystem"
-	ToolGroupMacOS      ToolGroup = "macos"
-	ToolGroupGUI        ToolGroup = "gui"
-	ToolGroupA2A        ToolGroup = "a2a"
-	ToolGroupQA         ToolGroup = "qa"
+	ToolGroupShell       ToolGroup = "shell"
+	ToolGroupFilesystem  ToolGroup = "filesystem"
+	ToolGroupMacOS       ToolGroup = "macos"
+	ToolGroupGUI         ToolGroup = "gui"
+	ToolGroupA2A         ToolGroup = "a2a"
+	ToolGroupQA          ToolGroup = "qa"
+	ToolGroupMaintenance ToolGroup = "maintenance"
 )
 
 // RiskLevel drives tiered safety confirmation decisions.
@@ -116,6 +117,18 @@ type A2ABridge interface {
 	RecordRunHTTPStatus(runID string, statusCode int, source string)
 }
 
+// SandboxCleanupResult holds a structured inspection or cleanup summary from the sandbox cleaner bridge.
+type SandboxCleanupResult struct {
+	Summary string         `json:"summary"`
+	Data    map[string]any `json:"data,omitempty"`
+}
+
+// SandboxCleaner connects maintenance harness tools to StorageGCService safely.
+type SandboxCleaner interface {
+	InspectSandboxCache(ctx context.Context) (SandboxCleanupResult, error)
+	CleanSandboxCache(ctx context.Context, maxAgeHours int, forceAll bool, includeOrphanTemp bool, includeUnboundAttachments bool) (SandboxCleanupResult, error)
+}
+
 // ExecContext supplies per-invocation configuration and services to tools.
 type ExecContext struct {
 	ConversationID         string
@@ -127,10 +140,12 @@ type ExecContext struct {
 	ConversationWorkingDir string
 	CommandTimeoutS        int
 	DelegationDepth        int
+	ImplicitPrep           bool
 	TestContext            *domain.TestContext
 	EnvVars                map[string]string
 	SaveAttachment         AttachmentSaver
 	A2A                    A2ABridge
+	SandboxCleaner         SandboxCleaner
 	NotifyToolEvent        func(ev ToolEvent)
 	EmitFinding            func(f domain.QAFinding)
 	EmitGovernance         func(data map[string]any)

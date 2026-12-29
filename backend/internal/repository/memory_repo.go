@@ -34,9 +34,14 @@ type MemoryRepo struct {
 	ngramMu    sync.RWMutex
 	ngramCache map[string]ngramCacheEntry
 
-	touchOnce    sync.Once
 	touchMu      sync.Mutex
 	touchPending map[string]time.Time
+
+	touchLifecycleMu sync.Mutex
+	touchCancel      context.CancelFunc
+	touchDone        chan struct{}
+	touchWake        chan struct{}
+	touchClosed      bool
 }
 
 type ngramCacheEntry struct {
@@ -176,25 +181,30 @@ func (r *MemoryRepo) Recall(ctx context.Context, agentID, conversationID, query 
 	}
 
 	ftsHits := map[string]bool{}
-	ftsQuery := sanitizeFTSQuery(query)
+	// Trigram FTS cannot match terms shorter than 3 runes (e.g. 2-character CJK words); those
+	// queries skip FTS entirely and rely on the importance/recency candidates + n-gram scoring
+	// instead of degrading into a full-table LIKE scan.
+	ftsQuery := ""
+	if ftsEligibleQuery(query) {
+		ftsQuery = sanitizeFTSQuery(query)
+	}
 	if ftsQuery != "" && FTSAvailable() {
-		var ids []string
+		// Apply the scope predicate inside the ranked query before LIMIT so memories from other
+		// agents/conversations can never crowd out this caller's top matches.
+		var matched []domain.Memory
+		args := []any{ftsQuery}
+		args = append(args, scopeArgs...)
+		args = append(args, recallFTSLimit)
 		if err := r.db.WithContext(ctx).Raw(
-			"SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? ORDER BY bm25(memories_fts) LIMIT ?",
-			ftsQuery, recallFTSLimit,
-		).Scan(&ids).Error; err == nil && len(ids) > 0 {
-			for _, id := range ids {
-				ftsHits[id] = true
+			"SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id "+
+				"WHERE memories_fts MATCH ? AND ("+scopeWhere+") "+
+				"ORDER BY bm25(memories_fts) LIMIT ?",
+			args...,
+		).Scan(&matched).Error; err == nil && len(matched) > 0 {
+			for _, m := range matched {
+				ftsHits[m.ID] = true
 			}
-			var matched []domain.Memory
-			args := append([]any{}, scopeArgs...)
-			args = append(args, ids)
-			if err := r.db.WithContext(ctx).
-				Where("("+scopeWhere+") AND id IN ?", args...).
-				Limit(recallFTSLimit).
-				Find(&matched).Error; err == nil {
-				appendCandidates(matched)
-			}
+			appendCandidates(matched)
 		}
 	}
 
@@ -289,9 +299,7 @@ func (r *MemoryRepo) cachedNgramVector(id, content string) map[string]float64 {
 // touchAsync queues memory IDs for a batched last_accessed_at update. The flush runs on a
 // background goroutine (debounced), never on the recall critical path.
 func (r *MemoryRepo) touchAsync(ids []string, at time.Time) {
-	r.touchOnce.Do(func() {
-		go r.touchLoop()
-	})
+	r.ensureTouchLoop()
 	r.touchMu.Lock()
 	if r.touchPending == nil {
 		r.touchPending = make(map[string]time.Time, len(ids))
@@ -302,16 +310,86 @@ func (r *MemoryRepo) touchAsync(ids []string, at time.Time) {
 	pending := len(r.touchPending)
 	r.touchMu.Unlock()
 	if pending >= memoryTouchPendingLimit {
-		_ = r.FlushAccessTouches(context.Background())
+		// Wake the background loop instead of doing a synchronous DB write on the recall path.
+		select {
+		case r.touchWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
-func (r *MemoryRepo) touchLoop() {
+// ensureTouchLoop starts the single background access-touch flusher on first use.
+func (r *MemoryRepo) ensureTouchLoop() {
+	r.touchLifecycleMu.Lock()
+	defer r.touchLifecycleMu.Unlock()
+	if r.touchDone != nil || r.touchClosed {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.touchCancel = cancel
+	r.touchDone = make(chan struct{})
+	if r.touchWake == nil {
+		r.touchWake = make(chan struct{}, 1)
+	}
+	go r.touchLoop(ctx)
+}
+
+func (r *MemoryRepo) touchLoop(ctx context.Context) {
+	defer close(r.touchDone)
 	ticker := time.NewTicker(memoryTouchInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		_ = r.FlushAccessTouches(context.Background())
+	for {
+		select {
+		case <-ctx.Done():
+			// Final flush with a bounded context so queued touches are not lost on shutdown.
+			flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = r.FlushAccessTouches(flushCtx)
+			cancel()
+			return
+		case <-ticker.C:
+			_ = r.FlushAccessTouches(ctx)
+		case <-r.touchWake:
+			_ = r.FlushAccessTouches(ctx)
+		}
 	}
+}
+
+// Close stops the background touch flusher, flushes pending updates, and waits for the loop to
+// exit or for ctx to expire. Safe to call multiple times and on a never-started repo.
+func (r *MemoryRepo) Close(ctx context.Context) {
+	r.touchLifecycleMu.Lock()
+	r.touchClosed = true
+	cancel := r.touchCancel
+	done := r.touchDone
+	r.touchLifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done == nil {
+		_ = r.FlushAccessTouches(ctx)
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// ftsEligibleQuery reports whether the longest alphanumeric run in q is at least 3 runes,
+// matching the minimum token length of the trigram tokenizer.
+func ftsEligibleQuery(q string) bool {
+	run := 0
+	for _, ch := range q {
+		if unicode.IsLetter(ch) || unicode.IsDigit(ch) {
+			run++
+			if run >= 3 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
 }
 
 // FlushAccessTouches writes all queued last_accessed_at updates in a single UPDATE statement.

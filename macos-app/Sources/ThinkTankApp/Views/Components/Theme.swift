@@ -94,6 +94,7 @@ enum AppLabels {
         AvatarOption(symbol: "hammer.fill", label: "架构工程"),
         AvatarOption(symbol: "scale.3d", label: "评审裁决"),
         AvatarOption(symbol: "chart.line.uptrend.xyaxis", label: "数据分析"),
+        AvatarOption(symbol: "clock.arrow.circlepath", label: "定时任务"),
         AvatarOption(symbol: "globe.asia.australia.fill", label: "远程服务")
     ]
 
@@ -133,6 +134,7 @@ enum AppLabels {
         case "gui": return "桌面操控"
         case "a2a": return "A2A 编排"
         case "qa": return "QA 核验"
+        case "maintenance": return "沙箱维护"
         default: return group
         }
     }

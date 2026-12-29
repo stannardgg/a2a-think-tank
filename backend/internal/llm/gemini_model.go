@@ -80,22 +80,30 @@ func (m *geminiNativeChatModel) Stream(ctx context.Context, input []*schema.Mess
 		return nil, fmt.Errorf("marshal gemini request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("build gemini request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("x-goog-api-key", m.apiKey)
+	// Retry transient failures (429/5xx/connection resets) before the first stream chunk is read.
+	var resp *http.Response
+	if err := retryTransient(ctx, func() error {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return fmt.Errorf("build gemini request: %w", reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("x-goog-api-key", m.apiKey)
 
-	resp, err := newGeminiHTTPClient(0).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("gemini stream request: %w", err)
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusBadRequest {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-		return nil, formatGeminiHTTPError(resp.StatusCode, errBody)
+		r, doErr := newGeminiHTTPClient(0).Do(req)
+		if doErr != nil {
+			return fmt.Errorf("gemini stream request: %w", doErr)
+		}
+		if r.StatusCode < http.StatusOK || r.StatusCode >= http.StatusBadRequest {
+			errBody, _ := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+			_ = r.Body.Close()
+			return withRetryAfter(r, formatGeminiHTTPError(r.StatusCode, errBody))
+		}
+		resp = r
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	sr, sw := schema.Pipe[*schema.Message](16)
@@ -105,6 +113,7 @@ func (m *geminiNativeChatModel) Stream(ctx context.Context, input []*schema.Mess
 
 		reader := bufio.NewReader(resp.Body)
 		var dataLines []string
+		nextToolCallIndex := 0
 
 		flushEvent := func() bool {
 			if len(dataLines) == 0 {
@@ -120,12 +129,13 @@ func (m *geminiNativeChatModel) Stream(ctx context.Context, input []*schema.Mess
 				sw.Send(nil, fmt.Errorf("decode gemini stream chunk: %w", err))
 				return false
 			}
-			msg, err := extractGeminiResponseMessage(&chunkResp)
+			msg, err := extractGeminiResponseMessageWithIndexBase(&chunkResp, nextToolCallIndex)
 			if err != nil {
 				sw.Send(nil, err)
 				return false
 			}
 			if msg != nil {
+				nextToolCallIndex += len(msg.ToolCalls)
 				if closed := sw.Send(msg, nil); closed {
 					return false
 				}

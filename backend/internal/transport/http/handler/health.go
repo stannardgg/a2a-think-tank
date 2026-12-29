@@ -1,18 +1,25 @@
 package handler
 
 import (
-	"github.com/gin-gonic/gin"
+	"context"
 	"net/http"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 func registerHealth(v1 *gin.RouterGroup, deps Dependencies) {
 	v1.GET("/health", func(c *gin.Context) {
 		dbStatus := "ok"
 		if deps.DB != nil {
-			sqlDB, err := deps.DB.DB()
-			if err != nil || sqlDB.Ping() != nil {
+			if sqlDB, err := deps.DB.DB(); err != nil {
 				dbStatus = "error"
+			} else {
+				pingCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+				if sqlDB.PingContext(pingCtx) != nil {
+					dbStatus = "error"
+				}
+				cancel()
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{

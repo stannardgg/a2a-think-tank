@@ -227,10 +227,13 @@ func (s ScopePolicy) ValidateHost(hostname, hostPort string) error {
 	return NewValidationError("目标主机 %q 不在 Scope 白名单内（允许域名: %v，允许网段: %v）", hostname, s.AllowedDomains, s.AllowedCIDRs)
 }
 
-var urlExtractPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'` + "`" + `<>(){}\[\];,|]+`)
+// urlExtractPattern restricts matches to printable ASCII URL characters so trailing prose or
+// CJK punctuation (e.g. "（", "。") can never bleed into an extracted URL.
+var urlExtractPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+`)
 
-// ExtractURLsFromText returns all http/https/ws/wss URLs embedded inside a shell command or prompt.
-func ExtractURLsFromText(text string) []string {
+// ExtractAllURLs returns every http/https/ws/wss URL embedded inside a shell command or prompt.
+// Intended for security scanning of executable commands/scripts where any URL may be contacted.
+func ExtractAllURLs(text string) []string {
 	matches := urlExtractPattern.FindAllString(text, -1)
 	if len(matches) == 0 {
 		return nil
@@ -238,13 +241,60 @@ func ExtractURLsFromText(text string) []string {
 	seen := make(map[string]bool, len(matches))
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
-		cleaned := strings.TrimRight(m, ".,:;!?'\"")
-		if cleaned != "" && !seen[cleaned] {
+		cleaned := strings.TrimRight(m, ".,:;!?'\")")
+		if parsesAsAbsoluteURL(cleaned) && !seen[cleaned] {
 			seen[cleaned] = true
 			out = append(out, cleaned)
 		}
 	}
 	return out
+}
+
+// ExtractURLsFromText returns actionable target URLs (IP literals, localhost, or URLs with an
+// explicit non-default port) mentioned in task prose. Plain documentation links such as
+// "https://example.org/spec" are ignored so they are not misread as QA targets.
+func ExtractURLsFromText(text string) []string {
+	all := ExtractAllURLs(text)
+	if len(all) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(all))
+	for _, raw := range all {
+		if isTargetLikeURL(raw) {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
+func parsesAsAbsoluteURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "ws" || u.Scheme == "wss") && u.Host != ""
+}
+
+// isTargetLikeURL reports whether raw looks like a concrete network target rather than a prose link.
+func isTargetLikeURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || host == "::1" || net.ParseIP(host) != nil {
+		return true
+	}
+	if port := u.Port(); port != "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http", "ws":
+			return port != "80"
+		case "https", "wss":
+			return port != "443"
+		}
+		return true
+	}
+	return false
 }
 
 // QAStageKind categorizes execution isolation phases.

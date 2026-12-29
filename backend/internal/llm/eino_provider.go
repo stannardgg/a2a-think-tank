@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -52,6 +53,22 @@ func NewEinoProvider(settings *repository.SettingRepo) *EinoProvider {
 	}
 }
 
+var (
+	openAICompatibleClientOnce sync.Once
+	openAICompatibleClient     *http.Client
+)
+
+// sharedOpenAICompatibleHTTPClient returns a process-wide client with a header timeout so
+// connection pools are reused across agents/models while long streams stay open.
+func sharedOpenAICompatibleHTTPClient() *http.Client {
+	openAICompatibleClientOnce.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = 90 * time.Second
+		openAICompatibleClient = &http.Client{Transport: transport}
+	})
+	return openAICompatibleClient
+}
+
 // cachedOpenAICompatibleModel returns a cached Eino OpenAI-compatible ChatModel for the given
 // endpoint/key/model/timeout instead of rebuilding an HTTP client on every LLM request.
 func (p *EinoProvider) cachedOpenAICompatibleModel(ctx context.Context, baseURL, apiKey, model string, timeout time.Duration) (einoModel.ToolCallingChatModel, error) {
@@ -66,11 +83,13 @@ func (p *EinoProvider) cachedOpenAICompatibleModel(ctx context.Context, baseURL,
 	}
 	p.modelMu.Unlock()
 
+	// Bound only the time to first response header; total stream duration is controlled by the
+	// caller's ctx so long-running completions are never truncated by a fixed 120s client timeout.
 	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL: normalized,
-		APIKey:  apiKey,
-		Model:   model,
-		Timeout: timeout,
+		BaseURL:    normalized,
+		APIKey:     apiKey,
+		Model:      model,
+		HTTPClient: sharedOpenAICompatibleHTTPClient(),
 	})
 	if err != nil {
 		return nil, err
@@ -328,6 +347,7 @@ func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, sys
 			}
 		}()
 		var fullText strings.Builder
+		var outTokens TokenEstimator
 		var lastUsage *domain.TokenUsage
 		lastLivePush := time.Now()
 		recorded := false
@@ -345,7 +365,7 @@ func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, sys
 			if lastUsage != nil && lastUsage.TotalTokens > 0 {
 				final = *lastUsage
 			} else {
-				estOut := EstimateTextTokens(fullText.String())
+				estOut := outTokens.Estimate()
 				if estInput == 0 && estOut == 0 {
 					return nil
 				}
@@ -372,7 +392,7 @@ func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, sys
 					reopenErr := err
 					for attempts < maxAttempts {
 						attempts++
-						if !sleepWithContext(ctx, llmRetryDelay(attempts)) {
+						if !sleepWithContext(ctx, retryDelayFor(attempts, reopenErr)) {
 							reopenErr = ctx.Err()
 							break
 						}
@@ -406,6 +426,7 @@ func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, sys
 				}
 				if msg.Content != "" {
 					fullText.WriteString(msg.Content)
+					outTokens.Add(msg.Content)
 					select {
 					case out <- domain.LLMChunk{Delta: msg.Content}:
 					case <-ctx.Done():
@@ -418,7 +439,7 @@ func (p *EinoProvider) StreamChat(ctx context.Context, cfg domain.LLMConfig, sys
 					lastLivePush = time.Now()
 					if lastUsage != nil {
 						p.publishLiveUsage(attr, provider, model, *lastUsage)
-					} else if estOut := EstimateTextTokens(fullText.String()); estInput > 0 || estOut > 0 {
+					} else if estOut := outTokens.Estimate(); estInput > 0 || estOut > 0 {
 						p.publishLiveUsage(attr, provider, model, NormalizeTokenUsage(estInput, estOut, 0, true))
 					}
 				}

@@ -358,11 +358,23 @@ struct AttachmentDropDelegate: DropDelegate {
     }
 }
 
+struct ChatComposerQuickActions {
+    let canClearContext: Bool
+    let activeBackgroundPreset: ChatBackgroundPreset
+    let hasCustomBackground: Bool
+    let onClearContext: @MainActor () -> Void
+    let onSelectBackgroundPreset: @MainActor (ChatBackgroundPreset) -> Void
+    let onPickBackgroundImage: @MainActor () -> Void
+    let onOpenBackgroundSettings: @MainActor () -> Void
+    let onResetBackground: @MainActor () -> Void
+}
+
 struct ChatComposerTextView: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
     @Binding var isDropTargeted: Bool
     @Binding var isFocused: Bool
+    let quickActions: ChatComposerQuickActions?
     let onDropAttachments: ([DroppedAttachment]) -> Void
     let onSubmit: () -> Void
 
@@ -433,6 +445,7 @@ struct ChatComposerTextView: NSViewRepresentable {
         textView.onUnmarkText = { [weak coordinator] in
             coordinator?.syncCommittedText()
         }
+        textView.quickActions = quickActions
 
         scrollView.documentView = textView
         scrollView.composerTextView = textView
@@ -456,6 +469,7 @@ struct ChatComposerTextView: NSViewRepresentable {
         if textView.placeholderString != placeholder {
             textView.placeholderString = placeholder
         }
+        textView.quickActions = quickActions
 
         if !textView.hasMarkedText() && textView.string != text {
             textView.string = text
@@ -550,6 +564,8 @@ struct ChatComposerTextView: NSViewRepresentable {
         private let measureStorage = NSTextStorage()
         private let measureLayoutManager = NSLayoutManager()
         private let measureContainer = NSTextContainer(size: NSSize(width: 200, height: CGFloat.greatestFiniteMagnitude))
+        private var lastMeasureKey: String?
+        private var lastMeasureHeight: CGFloat = 0
 
         init(parent: ChatComposerTextView) {
             self.parent = parent
@@ -576,6 +592,11 @@ struct ChatComposerTextView: NSViewRepresentable {
             if text.isEmpty {
                 return minHeight
             }
+            // Layout calls measureHeight repeatedly with identical inputs; memoize the last result.
+            let key = "\(text.utf8.count)|\(text.hashValue)|\(width)|\(font.pointSize)|\(horizontalInset)|\(lineFragmentPadding)|\(verticalPadding)|\(lineHeight)|\(minHeight)|\(maxHeight)"
+            if key == lastMeasureKey {
+                return lastMeasureHeight
+            }
             let containerWidth = max(40, width - horizontalInset * 2)
             measureContainer.lineFragmentPadding = lineFragmentPadding
             measureContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
@@ -584,7 +605,10 @@ struct ChatComposerTextView: NSViewRepresentable {
             measureLayoutManager.ensureLayout(for: measureContainer)
             let usedHeight = ceil(measureLayoutManager.usedRect(for: measureContainer).height)
             let contentHeight = max(lineHeight, usedHeight) + verticalPadding
-            return min(max(contentHeight, minHeight), maxHeight)
+            let clamped = min(max(contentHeight, minHeight), maxHeight)
+            lastMeasureKey = key
+            lastMeasureHeight = clamped
+            return clamped
         }
 
         func textDidChange(_ notification: Notification) {
@@ -756,6 +780,101 @@ final class DropAwareTextView: NSTextView {
     var onDropAttachments: (([DroppedAttachment]) -> Void)?
     var onFocusChange: ((Bool) -> Void)?
     var onUnmarkText: (() -> Void)?
+    var quickActions: ChatComposerQuickActions?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let baseMenu = super.menu(for: event) ?? NSMenu()
+        guard let actions = quickActions else { return baseMenu }
+
+        if !baseMenu.items.isEmpty {
+            baseMenu.addItem(NSMenuItem.separator())
+        }
+
+        let clearItem = NSMenuItem(
+            title: "快速清理上下文记录…",
+            action: #selector(handleQuickClearContext(_:)),
+            keyEquivalent: ""
+        )
+        clearItem.target = self
+        clearItem.isEnabled = actions.canClearContext
+        clearItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        baseMenu.addItem(clearItem)
+
+        let bgMenuItem = NSMenuItem(title: "更改聊天背景", action: nil, keyEquivalent: "")
+        bgMenuItem.image = NSImage(systemSymbolName: "photo.artframe", accessibilityDescription: nil)
+        let bgSubmenu = NSMenu(title: "更改聊天背景")
+
+        for preset in ChatBackgroundPreset.builtInPresets {
+            let item = NSMenuItem(
+                title: preset.displayName,
+                action: #selector(handleSelectBackgroundPreset(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = actions.activeBackgroundPreset == preset ? .on : .off
+            item.image = NSImage(systemSymbolName: preset.symbolName, accessibilityDescription: nil)
+            bgSubmenu.addItem(item)
+        }
+
+        bgSubmenu.addItem(NSMenuItem.separator())
+
+        let pickImgItem = NSMenuItem(
+            title: "选择本地背景图片…",
+            action: #selector(handlePickBackgroundImage(_:)),
+            keyEquivalent: ""
+        )
+        pickImgItem.target = self
+        pickImgItem.image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: nil)
+        bgSubmenu.addItem(pickImgItem)
+
+        let moreBgItem = NSMenuItem(
+            title: "自定义聊天背景…",
+            action: #selector(handleOpenBackgroundSettings(_:)),
+            keyEquivalent: ""
+        )
+        moreBgItem.target = self
+        moreBgItem.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+        bgSubmenu.addItem(moreBgItem)
+
+        if actions.hasCustomBackground {
+            bgSubmenu.addItem(NSMenuItem.separator())
+            let resetItem = NSMenuItem(
+                title: "恢复默认背景",
+                action: #selector(handleResetBackground(_:)),
+                keyEquivalent: ""
+            )
+            resetItem.target = self
+            resetItem.image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)
+            bgSubmenu.addItem(resetItem)
+        }
+
+        bgMenuItem.submenu = bgSubmenu
+        baseMenu.addItem(bgMenuItem)
+        return baseMenu
+    }
+
+    @objc private func handleQuickClearContext(_ sender: Any?) {
+        quickActions?.onClearContext()
+    }
+
+    @objc private func handleSelectBackgroundPreset(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = ChatBackgroundPreset(rawValue: raw) else { return }
+        quickActions?.onSelectBackgroundPreset(preset)
+    }
+
+    @objc private func handlePickBackgroundImage(_ sender: Any?) {
+        quickActions?.onPickBackgroundImage()
+    }
+
+    @objc private func handleOpenBackgroundSettings(_ sender: Any?) {
+        quickActions?.onOpenBackgroundSettings()
+    }
+
+    @objc private func handleResetBackground(_ sender: Any?) {
+        quickActions?.onResetBackground()
+    }
 
     override func mouseDown(with event: NSEvent) {
         if window?.firstResponder !== self {

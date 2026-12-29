@@ -708,8 +708,203 @@ func (s *ChatService) dispatchGroupConcurrent(
 	})
 }
 
+// maxRoundRobinImplicitPreps bounds how many waiting round-robin members pre-process concurrently.
+const maxRoundRobinImplicitPreps = 3
+
+// roundRobinPrepHandle tracks an implicit background pre-processing task for a waiting round-robin
+// speaker. Nothing produced during implicit prep is published to WebSocket or persisted to the
+// visible placeholder message, so the UI continues displaying "等待上一成员回答中" until its turn starts.
+type roundRobinPrepHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu       sync.Mutex
+	text     strings.Builder
+	toolLogs []string
+	finished bool
+}
+
+func (h *roundRobinPrepHandle) collectAndStop() string {
+	if h == nil {
+		return ""
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.done != nil {
+		select {
+		case <-h.done:
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+
+	h.mu.Lock()
+	rawText := strings.TrimSpace(h.text.String())
+	finished := h.finished
+	toolLogs := make([]string, len(h.toolLogs))
+	copy(toolLogs, h.toolLogs)
+	h.mu.Unlock()
+
+	if len(toolLogs) == 0 && !finished && len([]rune(rawText)) < 20 {
+		return ""
+	}
+	if len(toolLogs) == 0 && rawText == "" {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("[后台隐式预研成果（仅你本人可见，等待前序成员回答期间已提前处理）]\n")
+	if len(toolLogs) > 0 {
+		b.WriteString("已提前完成的只读查证记录：\n")
+		for _, line := range toolLogs {
+			b.WriteString("- " + line + "\n")
+		}
+		b.WriteString("\n")
+	}
+	if rawText != "" {
+		b.WriteString("提前整理的初步分析与要点草稿：\n")
+		b.WriteString(truncateRunes(rawText, 2800))
+		b.WriteString("\n\n")
+	}
+	b.WriteString("请直接复用上述已提前完成的调研与要点（无需重复执行已获取的只读查证），并结合上方「群聊共享历史上下文」中前序成员刚刚发表的最新回答进行回应、补充或辩论，直接输出你的正式回答（不要提及“后台预研”等内部机制）。")
+	return b.String()
+}
+
+func (h *roundRobinPrepHandle) abort() {
+	if h == nil {
+		return
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.done != nil {
+		select {
+		case <-h.done:
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+}
+
+func (s *ChatService) startRoundRobinImplicitPrep(
+	dispatchCtx context.Context,
+	conv *domain.Conversation,
+	userMsgID string,
+	userText string,
+	attachments []domain.Attachment,
+	transportParts []domain.Part,
+	roundBaseHistory string,
+	target memberTarget,
+	sem chan struct{},
+) *roundRobinPrepHandle {
+	if dispatchCtx == nil || dispatchCtx.Err() != nil || target.agent == nil {
+		return nil
+	}
+	// Only pre-process hosted agents silently; external remote A2A agents may have external billing
+	// or stateful remote sessions and do not recognize our internal implicit_prep hint.
+	if target.agent.Type != domain.AgentTypeHosted || target.agent.Status == domain.AgentStatusDisabled {
+		return nil
+	}
+	// Agents without any enabled tool groups gain nothing from implicit pre-research (it would
+	// just double their token bill); skip it and let them answer in their turn.
+	if target.agent.HarnessConfig == nil || !target.agent.HarnessConfig.Enabled || len(target.agent.HarnessConfig.ToolGroups) == 0 {
+		return nil
+	}
+	if len(attachments) > 0 && s.fileSvc != nil {
+		if err := s.fileSvc.ValidateAgentInputModes(target.agent, attachments); err != nil {
+			return nil
+		}
+	}
+
+	timeout := 90 * time.Second
+	if target.agent.HarnessConfig != nil && target.agent.HarnessConfig.Enabled {
+		timeout = 3 * time.Minute
+	}
+	prepCtx, prepCancel := context.WithTimeout(dispatchCtx, timeout)
+	handle := &roundRobinPrepHandle{
+		cancel: prepCancel,
+		done:   make(chan struct{}),
+	}
+
+	go func() {
+		defer close(handle.done)
+		defer prepCancel()
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-prepCtx.Done():
+			return
+		}
+
+		meta := s.composeAgentMetadata(target.agent.ID, conv.ID, conv.WorkingDir, userText, roundBaseHistory)
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta["conversation_id"] = conv.ID
+		meta["user_message_id"] = userMsgID
+		meta["implicit_prep"] = true
+
+		authHeader := s.agentSvc.DecryptAuthHeader(target.agent)
+		stream, err := s.client.SendStreamingMessage(prepCtx, target.agent, authHeader, a2a.NewContextID(), transportParts, meta)
+		if err != nil {
+			return
+		}
+
+		for {
+			select {
+			case <-prepCtx.Done():
+				return
+			case ev, ok := <-stream:
+				if !ok {
+					handle.mu.Lock()
+					handle.finished = true
+					handle.mu.Unlock()
+					return
+				}
+				if ev.Err != nil {
+					return
+				}
+				if ev.Delta != "" {
+					handle.mu.Lock()
+					handle.text.WriteString(ev.Delta)
+					handle.mu.Unlock()
+				}
+				for _, dp := range ev.DataParts {
+					kind, _ := dp["kind"].(string)
+					if kind != "harness_event" {
+						continue
+					}
+					status, _ := dp["status"].(string)
+					if status != "completed" {
+						continue
+					}
+					toolName, _ := dp["tool_name"].(string)
+					summary, _ := dp["summary"].(string)
+					output, _ := dp["output"].(string)
+					entry := toolName
+					if strings.TrimSpace(summary) != "" {
+						entry = fmt.Sprintf("%s(%s)", toolName, truncateRunes(strings.TrimSpace(summary), 80))
+					}
+					if trimmedOut := strings.TrimSpace(output); trimmedOut != "" {
+						entry += ": " + truncateRunes(strings.ReplaceAll(trimmedOut, "\n", " "), 240)
+					}
+					handle.mu.Lock()
+					if len(handle.toolLogs) < 12 {
+						handle.toolLogs = append(handle.toolLogs, entry)
+					}
+					handle.mu.Unlock()
+				}
+			}
+		}
+	}()
+
+	return handle
+}
+
 // dispatchGroupRoundRobin runs experts sequentially across up to max_rounds (clamped <= 5),
 // refreshing shared history after every expert so subsequent speakers react to earlier ones.
+// Waiting members implicitly pre-process the task in the background while their loading UI
+// remains in the pending ("等待上一成员回答中") state until their turn begins.
 func (s *ChatService) dispatchGroupRoundRobin(
 	dispatchCtx context.Context,
 	conv *domain.Conversation,
@@ -741,6 +936,8 @@ func (s *ChatService) dispatchGroupRoundRobin(
 		return
 	}
 
+	prepSem := make(chan struct{}, maxRoundRobinImplicitPreps)
+
 roundLoop:
 	for round := 0; round < policy.MaxRounds; round++ {
 		if dispatchCtx.Err() != nil {
@@ -751,27 +948,90 @@ roundLoop:
 			}
 			break roundLoop
 		}
+
+		// Prepare placeholders for this round. Round 0 placeholders were created atomically in SendMessage;
+		// subsequent rounds create their placeholders at the start of the round with waiting members marked pending.
+		roundMsgs := make([]*domain.Message, len(targets))
+		roundRuns := make([]*domain.TaskRun, len(targets))
+		if round == 0 {
+			for i := range targets {
+				roundMsgs[i] = refs[i].Message
+				roundRuns[i] = runs[i]
+			}
+		} else {
+			for i, t := range targets {
+				msg, run, err := s.createAgentPlaceholder(context.Background(), conv.ID, t.agent, t.member.A2AContextID, time.Duration(i+1)*time.Millisecond)
+				if err != nil {
+					continue
+				}
+				if i > 0 {
+					msg.Status = domain.MessageStatusPending
+					_ = s.msgRepo.UpdateStatus(context.Background(), msg.ID, domain.MessageStatusPending, "", "")
+					s.publish(conv.ID, domain.StreamEnvelope{
+						Event:          "message.status",
+						ConversationID: conv.ID,
+						MessageID:      msg.ID,
+						AgentID:        t.agent.ID,
+						TaskRunID:      run.ID,
+						Data:           map[string]any{"status": string(domain.MessageStatusPending)},
+					})
+				}
+				roundMsgs[i] = msg
+				roundRuns[i] = run
+			}
+		}
+
+		// Launch implicit background pre-processing for waiting speakers (idx >= 1) while speaker 0
+		// begins visibly answering. No events are emitted to the UI during implicit prep.
+		roundBaseHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
+		prepHandles := make([]*roundRobinPrepHandle, len(targets))
+		for i := 1; i < len(targets); i++ {
+			if roundMsgs[i] == nil {
+				continue
+			}
+			prepHandles[i] = s.startRoundRobinImplicitPrep(
+				dispatchCtx,
+				conv,
+				userMsgID,
+				userText,
+				attachments,
+				transportParts,
+				roundBaseHistory,
+				targets[i],
+				prepSem,
+			)
+		}
+
+		abortRemainingPreps := func(fromIdx int) {
+			for j := fromIdx; j < len(prepHandles); j++ {
+				if prepHandles[j] != nil {
+					prepHandles[j].abort()
+					prepHandles[j] = nil
+				}
+			}
+		}
+
 		for idx, t := range targets {
 			if dispatchCtx.Err() != nil {
-				if round == 0 {
-					for rem := idx; rem < len(targets); rem++ {
-						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, refs[rem].Message, runs[rem])
+				abortRemainingPreps(idx)
+				for rem := idx; rem < len(targets); rem++ {
+					if roundMsgs[rem] != nil {
+						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
 					}
 				}
 				break roundLoop
 			}
 
-			var agentMsg *domain.Message
-			var run *domain.TaskRun
-			if round == 0 {
-				agentMsg = refs[idx].Message
-				run = runs[idx]
-			} else {
-				var err error
-				agentMsg, run, err = s.createAgentPlaceholder(context.Background(), conv.ID, t.agent, t.member.A2AContextID, time.Millisecond)
-				if err != nil {
-					continue
-				}
+			agentMsg := roundMsgs[idx]
+			run := roundRuns[idx]
+			if agentMsg == nil || run == nil {
+				continue
+			}
+
+			var prepNote string
+			if prepHandles[idx] != nil {
+				prepNote = prepHandles[idx].collectAndStop()
+				prepHandles[idx] = nil
 			}
 
 			if len(attachments) > 0 && s.fileSvc != nil {
@@ -783,7 +1043,15 @@ roundLoop:
 
 			// Rebuild shared history before EACH speaker so they see the immediately preceding speaker's output.
 			freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
-			metadata := s.composeAgentMetadata(t.agent.ID, conv.ID, conv.WorkingDir, userText, freshHistory)
+			combinedContext := freshHistory
+			if prepNote != "" {
+				if combinedContext != "" {
+					combinedContext = combinedContext + "\n\n" + prepNote
+				} else {
+					combinedContext = prepNote
+				}
+			}
+			metadata := s.composeAgentMetadata(t.agent.ID, conv.ID, conv.WorkingDir, userText, combinedContext)
 
 			s.runAgentStream(
 				dispatchCtx,
@@ -800,14 +1068,17 @@ roundLoop:
 			responded++
 
 			if dispatchCtx.Err() != nil {
-				if round == 0 {
-					for rem := idx + 1; rem < len(targets); rem++ {
-						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, refs[rem].Message, runs[rem])
+				abortRemainingPreps(idx + 1)
+				for rem := idx + 1; rem < len(targets); rem++ {
+					if roundMsgs[rem] != nil {
+						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
 					}
 				}
 				break roundLoop
 			}
 		}
+
+		abortRemainingPreps(0)
 	}
 
 	s.publish(conv.ID, domain.StreamEnvelope{

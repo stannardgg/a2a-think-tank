@@ -235,7 +235,6 @@ struct ToolEventCardView: View {
     let isResolving: Bool
     var isParentMessageActive: Bool = true
     var showInlineApprovalActions: Bool = false
-    let attachmentURLProvider: (String) -> URL?
     let onApprove: (String) -> Void
     let onApproveSession: (String) -> Void
     let onReject: (String) -> Void
@@ -364,29 +363,22 @@ struct ToolEventCardView: View {
                 }
             }
 
-            if let attID = event.attachmentID, !attID.isEmpty, let url = attachmentURLProvider(attID) {
+            if let attID = event.attachmentID, !attID.isEmpty {
                 Button {
                     ui.showFullScreenshot = true
                 } label: {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: 380, maxHeight: 220)
-                                .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.md))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                                        .strokeBorder(AppTheme.subtleBorder, lineWidth: 1)
-                                )
-                        default:
-                            Label("加载截图中…", systemImage: "camera.viewfinder")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(8)
-                        }
-                    }
+                    AttachmentImageView(
+                        attachmentID: attID,
+                        fallbackLabel: "加载截图中…",
+                        maxWidth: 380,
+                        maxHeight: 220,
+                        cornerRadius: AppTheme.Radius.md,
+                        contentMode: .fit
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppTheme.Radius.md)
+                            .strokeBorder(AppTheme.subtleBorder, lineWidth: 1)
+                    )
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("查看完整屏幕截图")
@@ -400,13 +392,13 @@ struct ToolEventCardView: View {
                             Button("关闭") { ui.showFullScreenshot = false }
                                 .keyboardShortcut(.cancelAction)
                         }
-                        AsyncImage(url: url) { phase in
-                            if case .success(let img) = phase {
-                                img.resizable().scaledToFit()
-                            } else {
-                                ProgressView()
-                            }
-                        }
+                        AttachmentImageView(
+                            attachmentID: attID,
+                            maxWidth: 920,
+                            maxHeight: 620,
+                            cornerRadius: AppTheme.Radius.sm,
+                            contentMode: .fit
+                        )
                         .frame(maxWidth: 920, maxHeight: 620)
                     }
                     .padding(16)

@@ -11,6 +11,7 @@ final class ChatComposerUIState: ObservableObject {
     @Published var showContextPopover: Bool = false
     @Published var showTokenUsagePopover: Bool = false
     @Published var showClearSummaryConfirm: Bool = false
+    @Published var showClearContextConfirm: Bool = false
     @Published var isNearBottom: Bool = true
     @Published var hasUnreadWhileScrolledUp: Bool = false
     @Published var draftSummaryThreshold: Int = 32
@@ -18,6 +19,7 @@ final class ChatComposerUIState: ObservableObject {
     @Published var draftKeepRecentWindow: Int = 12
     let scrollController = ChatScrollController()
     var initialScrollTask: Task<Void, Never>?
+    var activeScrollConversationID: String = ""
     var lastLoadedToken: Int = -1
     var isProgrammaticScrolling: Bool = false
     var pendingPrependAnchorID: String?
@@ -40,8 +42,49 @@ struct ChatView: View {
     private static let bottomAnchorID = "chat-bottom-anchor"
 
     @ObservedObject var vm: ThinkTankViewModel
+    @ObservedObject var backgroundStore: ChatBackgroundStore
     let conversation: ConversationModel
     @StateObject private var composerUI = ChatComposerUIState()
+
+    init(vm: ThinkTankViewModel, conversation: ConversationModel) {
+        self._vm = ObservedObject(wrappedValue: vm)
+        self._backgroundStore = ObservedObject(wrappedValue: vm.backgroundStore)
+        self.conversation = conversation
+    }
+
+    private var activeBackground: ChatBackgroundConfig {
+        backgroundStore.effectiveBackground(for: conversation.id)
+    }
+
+    private var canClearContext: Bool {
+        !vm.isClearingContext && (
+            !vm.messages.isEmpty ||
+            !(conversation.rollingSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+    }
+
+    private var composerQuickActions: ChatComposerQuickActions {
+        ChatComposerQuickActions(
+            canClearContext: canClearContext,
+            activeBackgroundPreset: activeBackground.preset,
+            hasCustomBackground: activeBackground.isCustomSurface || backgroundStore.hasConversationOverride(for: conversation.id),
+            onClearContext: {
+                composerUI.showClearContextConfirm = true
+            },
+            onSelectBackgroundPreset: { preset in
+                vm.applyQuickBackgroundPreset(preset)
+            },
+            onPickBackgroundImage: {
+                openBackgroundImagePicker()
+            },
+            onOpenBackgroundSettings: {
+                vm.openBackgroundPicker()
+            },
+            onResetBackground: {
+                vm.resetCurrentConversationBackground()
+            }
+        )
+    }
 
     private var directAgent: AgentModel? {
         conversation.isGroup ? nil : vm.selectedAgent
@@ -61,7 +104,8 @@ struct ChatView: View {
     }
 
     private var pendingApprovals: [PendingApprovalItem] {
-        guard vm.isStreaming, vm.awaitingApprovalConversationIDs.contains(conversation.id) else { return [] }
+        guard vm.isStreaming || vm.conversationHasAwaitingApproval(conversation.id),
+              vm.awaitingApprovalConversationIDs.contains(conversation.id) || vm.conversationHasAwaitingApproval(conversation.id) else { return [] }
         var result: [PendingApprovalItem] = []
         var seenIDs = Set<String>()
         for msg in vm.messages {
@@ -90,6 +134,17 @@ struct ChatView: View {
             VStack(spacing: 0) {
                 headerBar
                 Divider()
+                ConversationAgentTimingBar(
+                    conversation: conversation,
+                    items: vm.conversationAgentTimingItems(for: conversation),
+                    activeRoundSummary: vm.activeRoundSummary(for: conversation.id),
+                    onTapAgentMessage: { msgID in
+                        Task {
+                            await vm.locateMessageInCurrentConversation(msgID, query: nil)
+                        }
+                    }
+                )
+                Divider()
                 if vm.needsAPIKeySetup && !vm.dismissedAPIKeyBanner {
                     apiKeyNoticeBanner
                     Divider()
@@ -99,6 +154,16 @@ struct ChatView: View {
                     Divider()
                 }
                 messageList
+                    .background {
+                        ChatBackgroundLayerView(
+                            config: activeBackground,
+                            imageProvider: { backgroundStore.image(for: $0) }
+                        )
+                    }
+                    .clipped()
+                    .contextMenu {
+                        chatBoxContextMenuItems
+                    }
             }
             .contentShape(Rectangle())
             .onDrop(
@@ -138,10 +203,109 @@ struct ChatView: View {
         .animation(.easeInOut(duration: 0.14), value: isComposerDropTargeted)
         .animation(.easeInOut(duration: 0.14), value: composerUI.isChatAreaDropTargeted)
         .animation(.easeInOut(duration: 0.16), value: pendingApprovals.map(\.id))
-        .onChange(of: conversation.id) { _, _ in
+        .onChange(of: conversation.id) { _, newID in
+            if composerUI.activeScrollConversationID != newID {
+                composerUI.initialScrollTask?.cancel()
+                composerUI.initialScrollTask = nil
+                composerUI.isProgrammaticScrolling = false
+                composerUI.isNearBottom = true
+            }
             composerUI.resetDropTargets()
             composerUI.hasUnreadWhileScrolledUp = false
             composerUI.pendingPrependAnchorID = nil
+            composerUI.showClearContextConfirm = false
+        }
+        .confirmationDialog(
+            "确认清理「\(conversation.title)」的上下文记录？",
+            isPresented: $composerUI.showClearContextConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认清理上下文", role: .destructive) {
+                Task { await vm.clearCurrentConversationContext() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空当前会话的全部历史对话消息、早期滚动摘要并重置 A2A 上下文，Agent 与群聊配置保持不变。此操作无法撤销。")
+        }
+        .sheet(isPresented: $vm.showBackgroundPicker) {
+            ChatBackgroundPickerSheet(
+                backgroundStore: backgroundStore,
+                conversationID: conversation.id,
+                conversationTitle: conversation.title
+            ) {
+                vm.showBackgroundPicker = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chatBoxContextMenuItems: some View {
+        Button(role: .destructive) {
+            composerUI.showClearContextConfirm = true
+        } label: {
+            Label("快速清理上下文记录…", systemImage: "trash")
+        }
+        .disabled(!canClearContext)
+
+        if vm.currentContextMetrics.canCompactNow && !vm.isCompactingContext {
+            Button {
+                Task { await vm.compactCurrentConversation() }
+            } label: {
+                Label("立即压缩上下文摘要", systemImage: "arrow.down.right.and.arrow.up.left")
+            }
+        }
+
+        Divider()
+
+        Menu {
+            ForEach(ChatBackgroundPreset.builtInPresets) { preset in
+                Button {
+                    vm.applyQuickBackgroundPreset(preset)
+                } label: {
+                    if activeBackground.preset == preset {
+                        Label(preset.displayName, systemImage: "checkmark")
+                    } else {
+                        Label(preset.displayName, systemImage: preset.symbolName)
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                openBackgroundImagePicker()
+            } label: {
+                Label("选择本地背景图片…", systemImage: "photo.on.rectangle.angled")
+            }
+
+            Button {
+                vm.openBackgroundPicker()
+            } label: {
+                Label("自定义聊天背景…", systemImage: "slider.horizontal.3")
+            }
+
+            if activeBackground.isCustomSurface || backgroundStore.hasConversationOverride(for: conversation.id) {
+                Divider()
+                Button {
+                    vm.resetCurrentConversationBackground()
+                } label: {
+                    Label("恢复默认背景", systemImage: "arrow.counterclockwise")
+                }
+            }
+        } label: {
+            Label("更改聊天背景", systemImage: "photo.artframe")
+        }
+    }
+
+    private func openBackgroundImagePicker() {
+        let panel = NSOpenPanel()
+        panel.title = "选择聊天背景图片"
+        panel.prompt = "设为背景"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image, .png, .jpeg, .webP, .heic]
+        if panel.runModal() == .OK, let url = panel.url {
+            vm.applyCustomBackgroundImage(from: url)
         }
     }
 
@@ -365,6 +529,21 @@ struct ChatView: View {
             Divider()
 
             Button {
+                vm.openBackgroundPicker()
+            } label: {
+                Label("自定义聊天背景…", systemImage: "photo.artframe")
+            }
+
+            Button(role: .destructive) {
+                composerUI.showClearContextConfirm = true
+            } label: {
+                Label("清理上下文记录…", systemImage: "trash")
+            }
+            .disabled(!canClearContext)
+
+            Divider()
+
+            Button {
                 vm.openEditAgent(agent)
             } label: {
                 Label("编辑 Agent 配置", systemImage: "pencil")
@@ -375,6 +554,7 @@ struct ChatView: View {
         }
         .menuStyle(.borderedButton)
         .controlSize(.small)
+        .fixedSize()
         .accessibilityLabel("更多会话操作")
         .help("更多会话操作")
     }
@@ -513,6 +693,21 @@ struct ChatView: View {
             Divider()
 
             Button {
+                vm.openBackgroundPicker()
+            } label: {
+                Label("自定义聊天背景…", systemImage: "photo.artframe")
+            }
+
+            Button(role: .destructive) {
+                composerUI.showClearContextConfirm = true
+            } label: {
+                Label("清理上下文记录…", systemImage: "trash")
+            }
+            .disabled(!canClearContext)
+
+            Divider()
+
+            Button {
                 vm.openEditGroup(conversation)
             } label: {
                 Label("群聊设置", systemImage: "slider.horizontal.3")
@@ -523,6 +718,7 @@ struct ChatView: View {
         }
         .menuStyle(.borderedButton)
         .controlSize(.small)
+        .fixedSize()
         .accessibilityLabel("更多群聊操作")
         .help("群聊模式与设置")
     }
@@ -530,7 +726,8 @@ struct ChatView: View {
     // MARK: - Message List with Sticky-Bottom Auto-Scroll
 
     private var messageList: some View {
-        ScrollViewReader { proxy in
+        let convID = conversation.id
+        return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
@@ -618,12 +815,20 @@ struct ChatView: View {
                                 let msgResolvingIDs: Set<String> = msg.toolEvents.isEmpty
                                     ? []
                                     : vm.resolvingApprovalIDs
+                                let msgTiming = msg.isProcessing ? vm.timingRecord(for: msg.id, in: conversation.id) : nil
+                                let isWaitingForPreviousMember = conversation.isGroup
+                                    && conversation.groupMode == "round_robin"
+                                    && msg.senderType == "agent"
+                                    && msg.status == "pending"
                                 MessageBubbleView(
                                     message: msg,
                                     agentName: vm.agentName(for: msg.senderAgentID),
                                     agentAvatar: vm.agentAvatar(for: msg.senderAgentID),
                                     agentTint: agentTint,
                                     isGroupConversation: conversation.isGroup,
+                                    isWaitingForPreviousMember: isWaitingForPreviousMember,
+                                    usesFrostedBubbles: activeBackground.usesFrostedBubbles,
+                                    taskStartedAt: msgTiming?.startedAt,
                                     isCopied: vm.copiedMessageID == msg.id,
                                     isCollapsed: vm.isMessageCollapsed(msg.id),
                                     isAutoCompressed: vm.isMessageAutoCompressed(msg),
@@ -634,7 +839,6 @@ struct ChatView: View {
                                     highlightQuery: vm.activeHighlightQuery,
                                     isSearchHighlighted: vm.highlightedMessageID == msg.id,
                                     resolvingApprovalIDs: msgResolvingIDs,
-                                    attachmentURLProvider: { vm.attachmentURL(for: $0) },
                                     onApproveTool: { apprID in
                                         Task { await vm.respondApproval(approvalID: apprID, decision: "approve") }
                                     },
@@ -681,6 +885,32 @@ struct ChatView: View {
                                     }
                                 )
                                 .equatable()
+                                .contextMenu {
+                                    if !msg.displayText.isEmpty {
+                                        Button {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(msg.displayText, forType: .string)
+                                            vm.markMessageCopied(msg.id)
+                                        } label: {
+                                            Label("复制消息内容", systemImage: "doc.on.doc")
+                                        }
+                                    }
+                                    Button {
+                                        vm.startReply(to: msg)
+                                        composerUI.isComposerFocused = true
+                                    } label: {
+                                        Label("引用回复", systemImage: "arrowshape.turn.up.left")
+                                    }
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            vm.toggleMessageCollapsed(msg.id)
+                                        }
+                                    } label: {
+                                        Label(vm.isMessageCollapsed(msg.id) ? "展开此条消息" : "收起此条消息", systemImage: vm.isMessageCollapsed(msg.id) ? "chevron.down" : "chevron.up")
+                                    }
+                                    Divider()
+                                    chatBoxContextMenuItems
+                                }
                                 .id(msg.id)
                             }
 
@@ -694,19 +924,24 @@ struct ChatView: View {
                         }
                     }
                     .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                     .background(
                         ChatScrollObserver(
+                            conversationID: convID,
                             controller: composerUI.scrollController,
-                            onMetricsChange: { metrics in
+                            onMetricsChange: { metricsConvID, metrics in
+                                guard metricsConvID == conversation.id else { return }
                                 handleScrollMetricsChange(metrics)
                             },
-                            onUserLiveScrollStart: {
+                            onUserLiveScrollStart: { metricsConvID in
+                                guard metricsConvID == conversation.id else { return }
                                 // User explicitly began scrolling: cancel any programmatic bottom lock immediately!
                                 composerUI.initialScrollTask?.cancel()
                                 composerUI.initialScrollTask = nil
                                 composerUI.isProgrammaticScrolling = false
                             },
-                            onUserLiveScrollEnd: { metrics in
+                            onUserLiveScrollEnd: { metricsConvID, metrics in
+                                guard metricsConvID == conversation.id else { return }
                                 persistScrollPosition(metrics: metrics)
                             }
                         )
@@ -714,12 +949,16 @@ struct ChatView: View {
                     )
                 }
                 .onAppear {
+                    composerUI.activeScrollConversationID = convID
                     applyInitialOrRestoredScroll(proxy: proxy)
                 }
                 .onDisappear {
-                    composerUI.initialScrollTask?.cancel()
-                    composerUI.initialScrollTask = nil
-                    vm.setUserBrowsingHistory(false)
+                    if composerUI.activeScrollConversationID == convID {
+                        composerUI.initialScrollTask?.cancel()
+                        composerUI.initialScrollTask = nil
+                        composerUI.isProgrammaticScrolling = false
+                        vm.setUserBrowsingHistory(false)
+                    }
                 }
                 .onChange(of: vm.conversationLoadToken) { _, _ in
                     if let targetID = vm.pendingScrollToMessageID {
@@ -761,7 +1000,7 @@ struct ChatView: View {
                         composerUI.hasUnreadWhileScrolledUp = true
                     }
                 }
-                .onChange(of: vm.messages.last?.contentVersion) { _, _ in
+                .onChange(of: vm.messagesRevision) { _, _ in
                     guard !vm.messages.isEmpty,
                           vm.pendingScrollToMessageID == nil,
                           !vm.hasMoreNewerMessages,
@@ -835,8 +1074,10 @@ struct ChatView: View {
                     .accessibilityLabel(floatingJumpButtonTitle)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.easeOut(duration: 0.16), value: composerUI.isNearBottom)
         }
+        .id(convID)
     }
 
     private var floatingJumpButtonTitle: String {
@@ -1025,6 +1266,10 @@ struct ChatView: View {
 
     private func scrollToLatestMessage(proxy: ScrollViewProxy, animated: Bool) {
         guard !vm.messages.isEmpty else { return }
+        if composerUI.scrollController.contentOverflowsViewport() == false {
+            composerUI.scrollController.clampScrollOriginIfNeeded()
+            return
+        }
         if animated {
             withAnimation(.easeOut(duration: 0.15)) {
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
@@ -1055,9 +1300,13 @@ struct ChatView: View {
                 await Task.yield()
                 guard !Task.isCancelled, vm.conversationLoadToken == token else { return }
                 composerUI.scrollController.restoreDistanceFromBottom(CGFloat(saved.distanceFromBottom))
-                try? await Task.sleep(for: .milliseconds(50))
+                try? await Task.sleep(for: .milliseconds(55))
                 guard !Task.isCancelled, vm.conversationLoadToken == token else { return }
                 composerUI.scrollController.restoreDistanceFromBottom(CGFloat(saved.distanceFromBottom))
+                if composerUI.scrollController.contentOverflowsViewport() == false {
+                    composerUI.isNearBottom = true
+                    vm.setUserBrowsingHistory(false)
+                }
                 composerUI.isProgrammaticScrolling = false
             }
             return
@@ -1077,24 +1326,37 @@ struct ChatView: View {
         composerUI.isNearBottom = true
         composerUI.hasUnreadWhileScrolledUp = false
         vm.setUserBrowsingHistory(false)
-        guard !vm.messages.isEmpty else { return }
+        guard !vm.messages.isEmpty else {
+            composerUI.isProgrammaticScrolling = false
+            composerUI.scrollController.clampScrollOriginIfNeeded()
+            return
+        }
 
+        // Defer initial scrollTo past the current layout pass so LazyVStack mounts and measures
+        // fresh rows before scrolling, preventing macOS blank-viewport glitches on conversation switch.
         composerUI.isProgrammaticScrolling = true
-        scrollToLatestMessage(proxy: proxy, animated: false)
         composerUI.initialScrollTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled, vm.conversationLoadToken == token, !vm.messages.isEmpty else {
                 composerUI.isProgrammaticScrolling = false
                 return
             }
-            scrollToLatestMessage(proxy: proxy, animated: false)
+            if composerUI.scrollController.contentOverflowsViewport() == false {
+                composerUI.scrollController.clampScrollOriginIfNeeded()
+            } else {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
 
-            try? await Task.sleep(for: .milliseconds(55))
+            try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, vm.conversationLoadToken == token, !vm.messages.isEmpty else {
                 composerUI.isProgrammaticScrolling = false
                 return
             }
-            scrollToLatestMessage(proxy: proxy, animated: false)
+            if composerUI.scrollController.contentOverflowsViewport() == false {
+                composerUI.scrollController.clampScrollOriginIfNeeded()
+            } else {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
             composerUI.isProgrammaticScrolling = false
         }
     }
@@ -1233,6 +1495,7 @@ struct ChatView: View {
                     placeholder: composerPlaceholder,
                     isDropTargeted: $composerUI.isTextInputDropTargeted,
                     isFocused: $composerUI.isComposerFocused,
+                    quickActions: composerQuickActions,
                     onDropAttachments: { items in
                         handleDroppedAttachments(items)
                     },
@@ -1301,6 +1564,9 @@ struct ChatView: View {
             }
         }
         .contentShape(Rectangle())
+        .contextMenu {
+            chatBoxContextMenuItems
+        }
         .onDrop(
             of: AttachmentDropSupport.supportedUTTypes,
             delegate: AttachmentDropDelegate(isTargeted: $composerUI.isComposerAreaDropTargeted) { items in
@@ -1311,23 +1577,16 @@ struct ChatView: View {
 
     private func pendingAttachmentChip(_ att: AttachmentModel) -> some View {
         HStack(spacing: 7) {
-            if att.isImage, let url = vm.attachmentURL(for: att.id) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        Image(systemName: att.symbolName)
-                            .font(.caption)
-                            .foregroundStyle(.tint)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.accentColor.opacity(0.12))
-                    }
-                }
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.xs))
+            if att.isImage {
+                AttachmentImageView(
+                    attachmentID: att.id,
+                    fallbackLabel: "",
+                    fixedWidth: 24,
+                    fixedHeight: 24,
+                    cornerRadius: AppTheme.Radius.xs,
+                    contentMode: .fill,
+                    showsFallbackLabel: false
+                )
             } else {
                 Image(systemName: att.symbolName)
                     .font(.caption)
@@ -2016,6 +2275,9 @@ struct MessageBubbleView: View, Equatable {
     let agentAvatar: String
     let agentTint: Color
     let isGroupConversation: Bool
+    let isWaitingForPreviousMember: Bool
+    let usesFrostedBubbles: Bool
+    let taskStartedAt: Date?
     let isCopied: Bool
     let isCollapsed: Bool
     let isAutoCompressed: Bool
@@ -2026,7 +2288,6 @@ struct MessageBubbleView: View, Equatable {
     let highlightQuery: String
     let isSearchHighlighted: Bool
     let resolvingApprovalIDs: Set<String>
-    let attachmentURLProvider: (String) -> URL?
     let onApproveTool: (String) -> Void
     let onApproveSessionTool: (String) -> Void
     let onRejectTool: (String) -> Void
@@ -2047,10 +2308,16 @@ struct MessageBubbleView: View, Equatable {
             && lhs.message.status == rhs.message.status
             && lhs.message.errorMessage == rhs.message.errorMessage
             && lhs.message.latencyMS == rhs.message.latencyMS
+            && lhs.message.displayText.utf8.count == rhs.message.displayText.utf8.count
+            && lhs.message.partsJSON.utf8.count == rhs.message.partsJSON.utf8.count
+            && lhs.message.displayText == rhs.message.displayText
             && lhs.message.partsJSON == rhs.message.partsJSON
             && lhs.agentName == rhs.agentName
             && lhs.agentAvatar == rhs.agentAvatar
             && lhs.isGroupConversation == rhs.isGroupConversation
+            && lhs.isWaitingForPreviousMember == rhs.isWaitingForPreviousMember
+            && lhs.usesFrostedBubbles == rhs.usesFrostedBubbles
+            && lhs.taskStartedAt == rhs.taskStartedAt
             && lhs.isCopied == rhs.isCopied
             && lhs.isCollapsed == rhs.isCollapsed
             && lhs.isAutoCompressed == rhs.isAutoCompressed
@@ -2113,6 +2380,9 @@ struct MessageBubbleView: View, Equatable {
 
                 if isCollapsed {
                     collapsedMessageCard(summary: summary)
+                } else if isWaitingForPreviousMember {
+                    waitingForPreviousMemberCard
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
                 } else if isAutoCompressed {
                     autoCompressedSummaryCard(summary: summary)
                         .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
@@ -2212,7 +2482,10 @@ struct MessageBubbleView: View, Equatable {
                 .font(.caption.bold())
                 .foregroundStyle(isUser ? Color.secondary : (isGroupConversation ? agentTint : Color.secondary))
 
-            if message.status == "streaming" {
+            if isWaitingForPreviousMember {
+                ProgressView().controlSize(.mini)
+                StatusPill(text: "等待中", color: .secondary, icon: "clock")
+            } else if message.status == "streaming" {
                 ProgressView().controlSize(.mini)
             } else if message.status == "canceled" {
                 Text("已停止")
@@ -2226,13 +2499,17 @@ struct MessageBubbleView: View, Equatable {
                 StatusPill(text: "需要补充信息", color: .blue)
             }
 
-            if let ms = message.latencyMS, ms > 0 {
-                Text("\(ms)ms")
+            if !isWaitingForPreviousMember, message.isProcessing, let startedAt = taskStartedAt {
+                LiveMessageElapsedBadge(startedAt: startedAt, accentColor: summaryAccent)
+            } else if let ms = message.latencyMS, ms > 0 {
+                Text(TaskDurationFormatter.finalString(latencyMS: ms))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
 
-            if isAutoCompressed {
+            if isWaitingForPreviousMember {
+                EmptyView()
+            } else if isAutoCompressed {
                 StatusPill(
                     text: "摘要压缩中",
                     color: summaryAccent,
@@ -2348,6 +2625,33 @@ struct MessageBubbleView: View, Equatable {
         .buttonStyle(.plain)
         .accessibilityLabel("已收起的对话：\(message.collapsedPreviewText)，点击展开")
         .help("点击展开此条对话")
+    }
+
+    private var waitingForPreviousMemberCard: some View {
+        HStack(alignment: .center, spacing: 10) {
+            ProgressView().controlSize(.small)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("等待上一成员回答中")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("轮流辩论按序发言，轮到该成员后将自动展示回答")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 6)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: AppTheme.Layout.cardMaxWidth, alignment: .leading)
+        .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.xl))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
+                .strokeBorder(AppTheme.subtleBorder, lineWidth: 0.85)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(agentName)：等待上一成员回答中")
     }
 
     private func autoCompressedSummaryCard(summary: AgentMessageSummary) -> some View {
@@ -2642,9 +2946,9 @@ struct MessageBubbleView: View, Equatable {
         if !message.fileParts.isEmpty {
             VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
                 ForEach(Array(message.fileParts.enumerated()), id: \.offset) { _, filePart in
-                    if filePart.isImage, let attID = filePart.attachmentID, let url = attachmentURLProvider(attID) {
-                        CachedAttachmentImageView(
-                            url: url,
+                    if filePart.isImage, let attID = filePart.attachmentID {
+                        AttachmentImageView(
+                            attachmentID: attID,
                             fallbackLabel: filePart.name ?? "图片",
                             maxWidth: 280,
                             maxHeight: 220,
@@ -2679,7 +2983,6 @@ struct MessageBubbleView: View, Equatable {
                         isResolving: toolEv.approvalID.map { resolvingApprovalIDs.contains($0) } ?? false,
                         isParentMessageActive: isActiveMsg,
                         showInlineApprovalActions: false,
-                        attachmentURLProvider: attachmentURLProvider,
                         onApprove: onApproveTool,
                         onApproveSession: onApproveSessionTool,
                         onReject: onRejectTool
@@ -2696,7 +2999,7 @@ struct MessageBubbleView: View, Equatable {
             }
         }
 
-        if !message.displayText.isEmpty || (message.status == "streaming" && message.toolEvents.isEmpty && message.qaFindings.isEmpty && message.qaGovernanceEvents.isEmpty) || message.status == "failed" {
+        if !message.displayText.isEmpty || (message.isProcessing && message.toolEvents.isEmpty && message.qaFindings.isEmpty && message.qaGovernanceEvents.isEmpty) || message.status == "failed" {
             let bubbleFill: Color = isUser
                 ? Color.accentColor.opacity(0.14)
                 : (isGroupConversation ? agentTint.opacity(0.06) : AppTheme.subtleFill)
@@ -2709,6 +3012,13 @@ struct MessageBubbleView: View, Equatable {
                     Text(message.errorMessage ?? "执行失败")
                         .font(.body)
                         .foregroundStyle(.red)
+                } else if message.displayText.isEmpty && message.status == "pending" {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("等待上一成员回答中")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 } else if message.displayText.isEmpty && message.status == "streaming" {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
@@ -2721,14 +3031,26 @@ struct MessageBubbleView: View, Equatable {
                         text: message.displayText,
                         highlightQuery: highlightQuery,
                         visibleBlockLimit: decodingVisibleBlockLimit,
-                        cacheKey: "\(message.id)#\(message.contentVersion)"
+                        cacheKey: "\(message.id)#\(message.contentVersion)#\(message.displayText.utf8.count)"
                     )
                     .equatable()
                 }
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 10)
-            .background(bubbleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.xl))
+            .background {
+                if usesFrostedBubbles {
+                    RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
+                        .fill(.regularMaterial)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
+                                .fill(bubbleFill)
+                        )
+                } else {
+                    RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
+                        .fill(bubbleFill)
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
                     .strokeBorder(bubbleBorder, lineWidth: isSearchHighlighted ? 2 : 0.85)

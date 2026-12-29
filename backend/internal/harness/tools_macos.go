@@ -234,6 +234,12 @@ func execRunAppleScript(ctx context.Context, argsJSON string, execCtx ExecContex
 	if strings.TrimSpace(args.Script) == "" {
 		return nil, errors.New("script 不能为空")
 	}
+	// Defense in depth: EvaluateSafety already blocks JXA doShellScript; re-check here in case the
+	// executor is invoked directly.
+	if isJXAScript(args.Language, args.Script) &&
+		strings.Contains(strings.ReplaceAll(strings.ToLower(args.Script), " ", ""), "doshellscript") {
+		return &ToolResult{Output: "已拦截：JXA 中禁止调用 doShellScript 执行 Shell 命令，请改用 run_shell 工具。", IsError: true}, nil
+	}
 
 	timeoutSec := execCtx.CommandTimeoutS
 	if timeoutSec <= 0 || timeoutSec > 120 {

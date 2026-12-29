@@ -45,8 +45,11 @@ func NewSecretBoxWithKeychain(dataDir string, useKeychain bool) (*SecretBox, err
 	}
 	keyPath := filepath.Join(dataDir, ".secret.key")
 	if raw, err := os.ReadFile(keyPath); err == nil && len(raw) == 32 {
-		if useKeychain {
-			_ = storeKeychainKey(dataDir, raw)
+		if useKeychain && storeKeychainKey(dataDir, raw) {
+			// Migration complete: the key now lives in Keychain, so remove the plaintext file.
+			if rmErr := os.Remove(keyPath); rmErr == nil || os.IsNotExist(rmErr) {
+				return &SecretBox{key: raw}, nil
+			}
 		}
 		return &SecretBox{key: raw}, nil
 	}

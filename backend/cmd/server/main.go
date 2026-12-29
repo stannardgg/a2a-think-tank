@@ -29,7 +29,7 @@ import (
 	"github.com/a2a-think-tank/backend/internal/ws"
 )
 
-const appVersion = "1.1.0-harness"
+const appVersion = "1.2.0"
 
 func main() {
 	obs.Init(false)
@@ -57,6 +57,7 @@ func main() {
 	toolExecRepo := repository.NewToolExecutionRepo(db)
 	qaRunRepo := repository.NewQARunRepo(db)
 	tokenUsageRepo := repository.NewTokenUsageRepo(db)
+	scheduledRepo := repository.NewScheduledAgentRepo(db)
 
 	hub := ws.NewHub()
 	tokenUsageSvc := service.NewTokenUsageService(tokenUsageRepo, runRepo, hub)
@@ -108,14 +109,31 @@ func main() {
 		slog.Info("recovered stale runs on startup", "qa_runs", recoveredQARuns, "tool_executions", recoveredTools)
 	}
 
-	// Periodic garbage collection for unbound attachments, deleted-conversation attachments,
-	// and historical QA sandbox directories.
+	// Configurable periodic & manual garbage collection for unbound attachments,
+	// deleted-conversation attachments, stale upload temp files, and historical QA sandboxes.
+	storageGCSvc := service.NewStorageGCService(
+		settingRepo,
+		attRepo,
+		diskStorage,
+		cfg.DataDir,
+		cfg.DBPath(),
+		cfg.AttachmentsDir(),
+		cfg.QASandboxesDir(),
+		qaGovernance.ActiveRunIDs,
+	)
+	harnessRunner.SetSandboxCleaner(service.NewSandboxCleanerBridge(storageGCSvc))
+	scheduledSvc := service.NewScheduledAgentService(scheduledRepo, settingRepo, agentSvc, chatSvc, storageGCSvc, hub)
+
 	bgCtx, bgCancel := context.WithCancel(context.Background())
-	gcDone := service.StartStorageGCLoop(bgCtx, attRepo, diskStorage, cfg.QASandboxesDir(), time.Hour, service.DefaultStorageGCOptions())
+	gcDone := storageGCSvc.StartLoop(bgCtx)
 
 	if err := service.SeedDefaultQASuiteOnStartup(context.Background(), settingRepo, agentSvc, chatSvc); err != nil {
 		slog.Warn("seed default QA agent suite failed", "error", err)
 	}
+	if err := scheduledSvc.SeedDefaultSandboxCleanupAgent(context.Background()); err != nil {
+		slog.Warn("seed default scheduled sandbox cleanup agent failed", "error", err)
+	}
+	schedDone := scheduledSvc.StartLoop(bgCtx)
 
 	authToken := strings.TrimSpace(os.Getenv("THINKTANK_AUTH_TOKEN"))
 	if authToken == "" {
@@ -139,8 +157,10 @@ func main() {
 		FileSvc:       fileSvc,
 		MemorySvc:     memorySvc,
 		HarnessRunner: harnessRunner,
-		QAGovernance:  qaGovernance,
-		TokenUsageSvc: tokenUsageSvc,
+		QAGovernance:      qaGovernance,
+		StorageGCSvc:      storageGCSvc,
+		ScheduledAgentSvc: scheduledSvc,
+		TokenUsageSvc:     tokenUsageSvc,
 		SettingRepo:   settingRepo,
 		SecretBox:     secretBox,
 		AuthToken:     authToken,
@@ -183,6 +203,7 @@ func main() {
 		slog.Error("graceful shutdown error", "error", err)
 	}
 	chatSvc.Shutdown(shutdownCtx)
+	scheduledSvc.Shutdown(shutdownCtx)
 	qaGovernance.Shutdown(shutdownCtx)
 	hub.Close()
 	bgCancel()
@@ -190,6 +211,11 @@ func main() {
 	case <-gcDone:
 	case <-shutdownCtx.Done():
 	}
+	select {
+	case <-schedDone:
+	case <-shutdownCtx.Done():
+	}
+	memRepo.Close(shutdownCtx)
 	if err := repository.CloseSQLite(db); err != nil {
 		slog.Error("sqlite close error", "error", err)
 	}

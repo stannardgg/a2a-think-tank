@@ -206,5 +206,14 @@ func registerChat(v1 *gin.RouterGroup, deps Dependencies) {
 			c.JSON(http.StatusOK, gin.H{"status": "canceled"})
 		})
 
+		v1.DELETE("/conversations/:id/messages", func(c *gin.Context) {
+			conv, err := deps.ChatSvc.ClearConversationContext(c.Request.Context(), c.Param("id"))
+			if err != nil {
+				writeServiceErr(c, err)
+				return
+			}
+			c.JSON(http.StatusOK, conv)
+		})
+
 	}
 }

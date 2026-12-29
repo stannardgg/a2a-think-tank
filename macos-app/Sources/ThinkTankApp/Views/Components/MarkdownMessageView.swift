@@ -203,7 +203,7 @@ enum MarkdownBlockParser {
         for ch in trimmed {
             if ch == "#" { hashes += 1 } else { break }
         }
-        guard (1...4).contains(hashes) else { return nil }
+        guard (1...6).contains(hashes) else { return nil }
         let rest = trimmed.dropFirst(hashes)
         guard rest.first == " " else { return nil }
         let text = rest.trimmingCharacters(in: .whitespaces)
@@ -315,13 +315,15 @@ struct MarkdownMessageView: View, Equatable {
     var cacheKey: String? = nil
 
     nonisolated static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
+        guard lhs.text.utf8.count == rhs.text.utf8.count,
+              lhs.highlightQuery == rhs.highlightQuery,
+              lhs.visibleBlockLimit == rhs.visibleBlockLimit else {
+            return false
+        }
         if let lk = lhs.cacheKey, let rk = rhs.cacheKey, lk == rk {
-            return lhs.highlightQuery == rhs.highlightQuery
-                && lhs.visibleBlockLimit == rhs.visibleBlockLimit
+            return lhs.text == rhs.text
         }
         return lhs.text == rhs.text
-            && lhs.highlightQuery == rhs.highlightQuery
-            && lhs.visibleBlockLimit == rhs.visibleBlockLimit
     }
 
     private var blocks: [MarkdownBlock] {
@@ -431,7 +433,9 @@ struct MarkdownMessageView: View, Equatable {
         case 1: return .title3.bold()
         case 2: return .headline.bold()
         case 3: return .subheadline.bold()
-        default: return .callout.bold()
+        case 4: return .callout.bold()
+        case 5: return .footnote.bold()
+        default: return .caption.bold()
         }
     }
 }

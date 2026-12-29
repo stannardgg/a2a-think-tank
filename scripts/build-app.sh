@@ -7,11 +7,17 @@ APP_BUNDLE="$DIST_DIR/ThinkTank.app"
 MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
 RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
 
-echo "==> Building Go Sidecar (thinktank-server with FTS5)..."
+# Align the app bundle version with the Go server version declared in cmd/server/main.go.
+APP_VERSION="$(sed -n 's/^const appVersion = "\(.*\)"/\1/p' "$ROOT_DIR/backend/cmd/server/main.go" | head -1)"
+APP_VERSION="${APP_VERSION:-1.0.0}"
+BUILD_NUMBER="$(date -u +%Y%m%d%H%M)"
+
+echo "==> Building Go Sidecar (thinktank-server with FTS5, version $APP_VERSION)..."
 mkdir -p "$ROOT_DIR/backend/bin"
 (
   cd "$ROOT_DIR/backend"
-  CGO_ENABLED=1 go build -tags "sqlite_fts5" -o "$ROOT_DIR/backend/bin/thinktank-server" ./cmd/server
+  CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -tags "sqlite_fts5" \
+    -o "$ROOT_DIR/backend/bin/thinktank-server" ./cmd/server
 )
 
 echo "==> Building SwiftUI macOS App (ThinkTankApp)..."
@@ -35,7 +41,7 @@ if [ -f "$ROOT_DIR/macos-app/Resources/AppIcon.icns" ]; then
   cp "$ROOT_DIR/macos-app/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -57,9 +63,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -69,6 +75,12 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+if command -v codesign >/dev/null 2>&1; then
+  echo "==> Ad-hoc signing $APP_BUNDLE..."
+  # Ad-hoc signing keeps Gatekeeper / TCC identity stable across rebuilds.
+  codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 echo "==> Done! Bundle ready at: $APP_BUNDLE"
 echo "    Launch with: open \"$APP_BUNDLE\""
