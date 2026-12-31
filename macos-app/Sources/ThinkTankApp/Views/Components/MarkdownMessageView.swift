@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ThinkTankLinkCore
 
 // MARK: - Block-Level Markdown Parser
 
@@ -262,11 +263,11 @@ enum MarkdownBlockParser {
 // MARK: - Inline Markdown + Search Highlight Renderer
 
 enum MarkdownInlineRenderer {
-    static func attributedString(for text: String, highlightQuery: String = "") -> AttributedString {
-        MessageRenderCache.shared.inlineAttributedString(for: text, highlightQuery: highlightQuery)
+    static func attributedString(for text: String, highlightQuery: String = "", workingDir: String? = nil) -> AttributedString {
+        MessageRenderCache.shared.inlineAttributedString(for: text, highlightQuery: highlightQuery, workingDir: workingDir)
     }
 
-    static func buildAttributedStringUncached(for text: String, highlightQuery: String = "") -> AttributedString {
+    static func buildAttributedStringUncached(for text: String, highlightQuery: String = "", workingDir: String? = nil) -> AttributedString {
         var result: AttributedString
         if let parsed = try? AttributedString(
             markdown: text,
@@ -288,6 +289,17 @@ enum MarkdownInlineRenderer {
                 result[run.range].foregroundColor = AppTheme.Surface.inlineCodeFg
                 result[run.range].backgroundColor = AppTheme.Surface.inlineCodeBg
             }
+        }
+
+        // Linkify before search highlighting so .link survives highlight overlays.
+        ConversationLinkDetector.linkify(
+            attributed: &result,
+            mode: .inlineMarkdown,
+            workingDir: workingDir
+        ) { attributed, range, _ in
+            let isInlineCode = attributed[range].inlinePresentationIntent?.contains(.code) == true
+            attributed[range].foregroundColor = isInlineCode ? AppTheme.Link.inlineCode : AppTheme.Link.prose
+            attributed[range].underlineStyle = .single
         }
 
         let tokens = highlightQuery
@@ -340,14 +352,22 @@ enum CodeSyntaxHighlighter {
         pattern: #"(?m)(?://[^\n]*$|(?<=^|\s)#[^\n]*$)"#
     )
 
-    static func buildPlainAttributedString(code: String, highlightQuery: String) -> AttributedString {
+    static func buildPlainAttributedString(code: String, highlightQuery: String, workingDir: String? = nil) -> AttributedString {
         var attributed = AttributedString(code)
         attributed.foregroundColor = AppTheme.Syntax.plain
+        ConversationLinkDetector.linkify(
+            attributed: &attributed,
+            mode: .codeBlock,
+            workingDir: workingDir
+        ) { attr, range, _ in
+            attr[range].foregroundColor = AppTheme.Link.codeWell
+            attr[range].underlineStyle = .single
+        }
         applySearchHighlight(to: &attributed, query: highlightQuery)
         return attributed
     }
 
-    static func highlight(code: String, language: String?, highlightQuery: String) -> AttributedString {
+    static func highlight(code: String, language: String?, highlightQuery: String, workingDir: String? = nil) -> AttributedString {
         var attributed = AttributedString(code)
         attributed.foregroundColor = AppTheme.Syntax.plain
 
@@ -382,6 +402,16 @@ enum CodeSyntaxHighlighter {
         // 7. Line comments (highest syntax priority)
         if !isPlainOrLog {
             apply(commentRegex, in: code, fullRange: fullRange, captureGroup: 0, color: AppTheme.Syntax.comment, to: &attributed)
+        }
+
+        // 8. Clickable URLs/paths (after syntax colors, before search highlight so .link survives).
+        ConversationLinkDetector.linkify(
+            attributed: &attributed,
+            mode: .codeBlock,
+            workingDir: workingDir
+        ) { attr, range, _ in
+            attr[range].foregroundColor = AppTheme.Link.codeWell
+            attr[range].underlineStyle = .single
         }
 
         applySearchHighlight(to: &attributed, query: highlightQuery)
@@ -435,6 +465,68 @@ enum CodeSyntaxHighlighter {
     }
 }
 
+// MARK: - Plain-Text Linkifier (summaries, tool cards, QA evidence)
+
+enum PlainTextLinkifier {
+    static func buildAttributedStringUncached(
+        for text: String,
+        workingDir: String? = nil,
+        highlightQuery: String = ""
+    ) -> AttributedString {
+        var attributed = AttributedString(text)
+        ConversationLinkDetector.linkify(
+            attributed: &attributed,
+            mode: .plainText,
+            workingDir: workingDir
+        ) { attr, range, _ in
+            attr[range].foregroundColor = AppTheme.Link.prose
+            attr[range].underlineStyle = .single
+        }
+        applySearchHighlight(to: &attributed, query: highlightQuery)
+        return attributed
+    }
+
+    /// QA evidence path link: always routes through `thinktank-file://`, regardless of root prefix.
+    static func buildArtifactPathAttributedString(
+        for path: String,
+        workingDir: String? = nil
+    ) -> AttributedString {
+        var attributed = AttributedString(path)
+        guard let url = ConversationLinkDetector.makeExplicitArtifactPathLink(path, workingDir: workingDir) else {
+            return attributed
+        }
+        let fullRange = attributed.startIndex..<attributed.endIndex
+        guard fullRange.lowerBound < fullRange.upperBound else { return attributed }
+        attributed[fullRange].link = url
+        attributed[fullRange].foregroundColor = AppTheme.Link.prose
+        attributed[fullRange].underlineStyle = .single
+        return attributed
+    }
+
+    private static func applySearchHighlight(to attributed: inout AttributedString, query: String) {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return }
+
+        let highlightColor = Color.yellow.opacity(0.45)
+        for token in tokens {
+            var searchStart = attributed.startIndex
+            while searchStart < attributed.endIndex,
+                  let range = attributed[searchStart..<attributed.endIndex].range(
+                      of: token,
+                      options: [.caseInsensitive, .diacriticInsensitive]
+                  ) {
+                attributed[range].backgroundColor = highlightColor
+                attributed[range].foregroundColor = .primary
+                searchStart = range.upperBound
+            }
+        }
+    }
+}
+
 // MARK: - SwiftUI Markdown View
 
 struct MarkdownMessageView: View, Equatable {
@@ -442,13 +534,15 @@ struct MarkdownMessageView: View, Equatable {
     var highlightQuery: String = ""
     var visibleBlockLimit: Int? = nil
     var cacheKey: String? = nil
+    var workingDir: String? = nil
 
     @ScaledMetric(relativeTo: .body) private var bodyFontSize: CGFloat = 14
 
     nonisolated static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
         guard lhs.text.utf8.count == rhs.text.utf8.count,
               lhs.highlightQuery == rhs.highlightQuery,
-              lhs.visibleBlockLimit == rhs.visibleBlockLimit else {
+              lhs.visibleBlockLimit == rhs.visibleBlockLimit,
+              lhs.workingDir == rhs.workingDir else {
             return false
         }
         if let lk = lhs.cacheKey, let rk = rhs.cacheKey, lk == rk {
@@ -519,21 +613,21 @@ struct MarkdownMessageView: View, Equatable {
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let content):
-            Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery))
+            Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery, workingDir: workingDir))
                 .font(headingFont(for: level))
                 .foregroundStyle(.primary)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .paragraph(let content):
-            Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery))
+            Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery, workingDir: workingDir))
                 .font(.system(size: bodyFontSize))
                 .foregroundStyle(.primary)
                 .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .codeBlock(let language, let code):
-            MarkdownCodeBlockView(language: language, code: code, highlightQuery: highlightQuery)
+            MarkdownCodeBlockView(language: language, code: code, highlightQuery: highlightQuery, workingDir: workingDir)
 
         case .blockquote(let content):
             HStack(alignment: .top, spacing: 12) {
@@ -541,7 +635,7 @@ struct MarkdownMessageView: View, Equatable {
                     .fill(Color.secondary.opacity(0.38))
                     .frame(width: 2.5)
                     .accessibilityHidden(true)
-                Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery))
+                Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery, workingDir: workingDir))
                     .font(.system(size: max(12.5, bodyFontSize - 0.5)))
                     .foregroundStyle(.secondary)
                     .lineSpacing(4.5)
@@ -560,7 +654,7 @@ struct MarkdownMessageView: View, Equatable {
                             .frame(width: 5, height: 5)
                             .padding(.top, max(6, bodyFontSize * 0.52))
                             .accessibilityHidden(true)
-                        Text(MarkdownInlineRenderer.attributedString(for: item, highlightQuery: highlightQuery))
+                        Text(MarkdownInlineRenderer.attributedString(for: item, highlightQuery: highlightQuery, workingDir: workingDir))
                             .font(.system(size: bodyFontSize))
                             .foregroundStyle(.primary)
                             .lineSpacing(4.5)
@@ -579,7 +673,7 @@ struct MarkdownMessageView: View, Equatable {
                             .font(.system(size: max(12, bodyFontSize - 1), weight: .semibold).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(minWidth: 20, alignment: .trailing)
-                        Text(MarkdownInlineRenderer.attributedString(for: pair.1, highlightQuery: highlightQuery))
+                        Text(MarkdownInlineRenderer.attributedString(for: pair.1, highlightQuery: highlightQuery, workingDir: workingDir))
                             .font(.system(size: bodyFontSize))
                             .foregroundStyle(.primary)
                             .lineSpacing(4.5)
@@ -590,7 +684,7 @@ struct MarkdownMessageView: View, Equatable {
             }
 
         case .table(let headers, let rows):
-            MarkdownTableView(headers: headers, rows: rows, highlightQuery: highlightQuery)
+            MarkdownTableView(headers: headers, rows: rows, highlightQuery: highlightQuery, workingDir: workingDir)
 
         case .thematicBreak:
             Rectangle()
@@ -626,6 +720,7 @@ private struct MarkdownCodeBlockView: View {
     let language: String?
     let code: String
     let highlightQuery: String
+    let workingDir: String?
 
     @StateObject private var copyUI = CopyFeedbackUIState()
     @StateObject private var ui: CodeBlockUIState
@@ -635,10 +730,11 @@ private struct MarkdownCodeBlockView: View {
     private static let collapseLineThreshold = 26
     private static let collapsedPreviewLines = 20
 
-    init(language: String?, code: String, highlightQuery: String) {
+    init(language: String?, code: String, highlightQuery: String, workingDir: String? = nil) {
         self.language = language
         self.code = code
         self.highlightQuery = highlightQuery
+        self.workingDir = workingDir
         let normalized = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let defaultWrapped = normalized.isEmpty || ["text", "plaintext", "txt", "log", "output", "console"].contains(normalized)
         _ui = StateObject(wrappedValue: CodeBlockUIState(defaultWrapped: defaultWrapped))
@@ -709,7 +805,8 @@ private struct MarkdownCodeBlockView: View {
         let renderedCode = MessageRenderCache.shared.highlightedCode(
             for: displayedCode,
             language: language,
-            highlightQuery: highlightQuery
+            highlightQuery: highlightQuery,
+            workingDir: workingDir
         )
 
         VStack(alignment: .leading, spacing: 0) {
@@ -869,6 +966,7 @@ private struct MarkdownTableView: View {
     let headers: [String]
     let rows: [[String]]
     let highlightQuery: String
+    let workingDir: String?
 
     @ScaledMetric(relativeTo: .body) private var cellFontSize: CGFloat = 12.5
 
@@ -882,7 +980,7 @@ private struct MarkdownTableView: View {
                 GridRow {
                     ForEach(0..<columnCount, id: \.self) { col in
                         let cell = col < headers.count ? headers[col] : ""
-                        Text(MarkdownInlineRenderer.attributedString(for: cell, highlightQuery: highlightQuery))
+                        Text(MarkdownInlineRenderer.attributedString(for: cell, highlightQuery: highlightQuery, workingDir: workingDir))
                             .font(.system(size: cellFontSize, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineSpacing(3)
@@ -901,7 +999,7 @@ private struct MarkdownTableView: View {
                     GridRow {
                         ForEach(0..<columnCount, id: \.self) { col in
                             let cell = col < row.count ? row[col] : ""
-                            Text(MarkdownInlineRenderer.attributedString(for: cell, highlightQuery: highlightQuery))
+                            Text(MarkdownInlineRenderer.attributedString(for: cell, highlightQuery: highlightQuery, workingDir: workingDir))
                                 .font(.system(size: cellFontSize))
                                 .foregroundStyle(.primary)
                                 .lineSpacing(3)

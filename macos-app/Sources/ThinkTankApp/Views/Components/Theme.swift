@@ -117,6 +117,25 @@ enum AppTheme {
         )
     }
 
+    /// WCAG AA (>= 4.5:1) link colors calibrated for canvas/prose, inline code capsules and fenced code wells.
+    enum Link {
+        /// Prose, tables, summaries and tool output links.
+        static let prose = AppTheme.dynamicColor(
+            light: (0.000, 0.322, 0.702, 1.0),
+            dark:  (0.451, 0.761, 1.000, 1.0)
+        )
+        /// Links inside inline backtick code capsules (against `Surface.inlineCodeBg`).
+        static let inlineCode = AppTheme.dynamicColor(
+            light: (0.000, 0.271, 0.620, 1.0),
+            dark:  (0.560, 0.820, 1.000, 1.0)
+        )
+        /// Links inside fenced code wells (against `Surface.codeWell`).
+        static let codeWell = AppTheme.dynamicColor(
+            light: (0.000, 0.298, 0.659, 1.0),
+            dark:  (0.502, 0.800, 1.000, 1.0)
+        )
+    }
+
     static func dynamicColor(
         light: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat),
         dark: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)
