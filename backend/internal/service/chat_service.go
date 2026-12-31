@@ -60,6 +60,7 @@ type ChatService struct {
 	activeTasks          map[string]*activeTask                   // key: taskRunID
 	activeDispatches     map[string]map[string]context.CancelFunc // key: conversationID -> dispatchID -> cancel
 	onCancelConversation func(conversationID string)
+	conclusionCardSvc    *ConclusionCardService
 	agentWaitTimeout     time.Duration
 	fallbackGrace        time.Duration
 	memCheckpoints       map[string]*domain.TaskCheckpoint
@@ -124,6 +125,13 @@ func (s *ChatService) SetOnCancelConversation(fn func(conversationID string)) {
 // SetUsageRecorder attaches a token usage recorder for remote A2A agent invocations.
 func (s *ChatService) SetUsageRecorder(recorder domain.TokenUsageRecorder) {
 	s.usageRecorder = recorder
+}
+
+// SetConclusionCardService wires optional automatic conclusion card generation on round completion.
+func (s *ChatService) SetConclusionCardService(svc *ConclusionCardService) {
+	s.mu.Lock()
+	s.conclusionCardSvc = svc
+	s.mu.Unlock()
 }
 
 // SetCheckpointRepo wires SQLite persistence for resumable timeout breakpoints.

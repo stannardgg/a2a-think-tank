@@ -301,6 +301,9 @@ func TestCancelAllStopsRoundRobinAndPendingApproval(t *testing.T) {
 		if canceled, _ := data["canceled"].(bool); !canceled {
 			t.Fatalf("expected round.done canceled=true, got %+v", data)
 		}
+		if canGen, ok := data["can_generate_conclusion_card"].(bool); !ok || canGen {
+			t.Fatalf("expected canceled round.done to forbid conclusion card generation, got %+v", data)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for round.done after CancelAllInConversation")
 	}

@@ -102,6 +102,13 @@ func main() {
 	hostedSrv.SetContextBudgetProvider(func(ctx context.Context) int {
 		return memorySvc.EffectiveContextPolicy(ctx).MaxContextTokens
 	})
+	conclusionCardRepo := repository.NewConclusionCardRepo(db)
+	conclusionCardSvc := service.NewConclusionCardService(
+		conclusionCardRepo, convRepo, msgRepo, runRepo, toolExecRepo, attRepo, qaRunRepo,
+		agentSvc, memorySvc, llmProvider, hub,
+	)
+	replaySvc := service.NewConversationReplayService(convRepo, msgRepo, runRepo, toolExecRepo, qaRunRepo, conclusionCardRepo, agentSvc)
+	chatSvc.SetConclusionCardService(conclusionCardSvc)
 	chatSvc.SetUsageRecorder(tokenUsageSvc)
 	chatSvc.SetOnCancelConversation(func(conversationID string) {
 		hostedSrv.CancelConversation(conversationID)
@@ -172,6 +179,8 @@ func main() {
 		ScheduledAgentSvc: scheduledSvc,
 		TokenUsageSvc:     tokenUsageSvc,
 		GlobalSkillSvc:    globalSkillSvc,
+		ConclusionCardSvc: conclusionCardSvc,
+		ReplaySvc:         replaySvc,
 		SettingRepo:       settingRepo,
 		SecretBox:         secretBox,
 		AuthToken:         authToken,

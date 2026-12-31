@@ -204,7 +204,8 @@ func (s *ChatService) CancelAllInConversation(ctx context.Context, conversationI
 			Event:          "round.done",
 			ConversationID: conversationID,
 			Data: map[string]any{
-				"canceled": true,
+				"canceled":                     true,
+				"can_generate_conclusion_card": false,
 			},
 		})
 	}

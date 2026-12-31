@@ -21,23 +21,25 @@ import (
 
 // Dependencies bundles services injected into the HTTP transport layer.
 type Dependencies struct {
-	DB            *gorm.DB
-	Hub           *ws.Hub
-	AgentSvc      *service.AgentService
-	ChatSvc       *service.ChatService
-	FileSvc       *service.FileService
-	MemorySvc     *service.MemoryService
-	HarnessRunner *harness.Runner
+	DB                *gorm.DB
+	Hub               *ws.Hub
+	AgentSvc          *service.AgentService
+	ChatSvc           *service.ChatService
+	FileSvc           *service.FileService
+	MemorySvc         *service.MemoryService
+	HarnessRunner     *harness.Runner
 	QAGovernance      *service.QAGovernanceService
 	StorageGCSvc      *service.StorageGCService
 	ScheduledAgentSvc *service.ScheduledAgentService
 	TokenUsageSvc     *service.TokenUsageService
 	GlobalSkillSvc    *service.GlobalSkillService
+	ConclusionCardSvc *service.ConclusionCardService
+	ReplaySvc         *service.ConversationReplayService
 	SettingRepo       *repository.SettingRepo
-	SecretBox     *security.SecretBox
-	AuthToken     string
-	Debug         bool
-	Version       string
+	SecretBox         *security.SecretBox
+	AuthToken         string
+	Debug             bool
+	Version           string
 }
 
 // NewRouter constructs the Gin engine with all domain APIs registered.
@@ -64,6 +66,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	registerUsage(v1, deps)
 	registerSkills(v1, deps)
 	registerSettings(v1, deps)
+	registerConclusionCards(v1, deps)
 
 	return r
 }

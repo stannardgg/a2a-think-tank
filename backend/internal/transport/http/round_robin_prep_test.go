@@ -173,6 +173,9 @@ func TestRoundRobinWaitingAgentsImplicitPrepWhileUIStaysPending(t *testing.T) {
 		if canceled, _ := data["canceled"].(bool); canceled {
 			t.Fatalf("expected non-canceled round.done, got %+v", data)
 		}
+		if canGen, ok := data["can_generate_conclusion_card"].(bool); !ok || !canGen {
+			t.Fatalf("expected non-canceled round with responses to allow conclusion card generation, got %+v", data)
+		}
 	case <-time.After(4 * time.Second):
 		t.Fatalf("timed out waiting for round.done")
 	}

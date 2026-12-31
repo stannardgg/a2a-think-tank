@@ -45,6 +45,19 @@ func (r *AttachmentRepo) GetByIDs(ctx context.Context, ids []string) ([]domain.A
 	return items, err
 }
 
+// ListByMessageIDs returns all attachments bound to the given messages in chronological order.
+func (r *AttachmentRepo) ListByMessageIDs(ctx context.Context, messageIDs []string) ([]domain.Attachment, error) {
+	if len(messageIDs) == 0 {
+		return nil, nil
+	}
+	var items []domain.Attachment
+	err := r.db.WithContext(ctx).
+		Where("message_id IN ?", messageIDs).
+		Order("created_at ASC").
+		Find(&items).Error
+	return items, err
+}
+
 func (r *AttachmentRepo) BindToMessage(ctx context.Context, attachmentIDs []string, messageID string) error {
 	if len(attachmentIDs) == 0 {
 		return nil

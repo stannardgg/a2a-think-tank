@@ -184,6 +184,7 @@ func autoMigrate(db *gorm.DB) error {
 		&domain.TokenUsageRollup{},
 		&domain.ScheduledAgentTask{},
 		&domain.ScheduledAgentRun{},
+		&domain.ConclusionCard{},
 	); err != nil {
 		return fmt.Errorf("auto migrate tables: %w", err)
 	}
@@ -233,6 +234,8 @@ var additionalIndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_task_checkpoints_conv_status ON task_checkpoints (conversation_id, status)`,
 	`CREATE INDEX IF NOT EXISTS idx_scheduled_agent_runs_status ON scheduled_agent_runs (status)`,
 	`CREATE INDEX IF NOT EXISTS idx_tool_executions_attachment_id ON tool_executions (attachment_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_conclusion_cards_conv_created ON conclusion_cards (conversation_id, created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_conclusion_cards_ws_conv ON conclusion_cards (workspace_id, conversation_id, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments (created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_tool_executions_conv_created ON tool_executions (conversation_id, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_token_usage_records_conv_created ON token_usage_records (conversation_id, created_at)`,

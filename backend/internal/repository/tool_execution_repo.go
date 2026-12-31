@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
@@ -23,6 +24,16 @@ func (r *ToolExecutionRepo) Create(ctx context.Context, exec *domain.ToolExecuti
 
 func (r *ToolExecutionRepo) Update(ctx context.Context, exec *domain.ToolExecution) error {
 	return r.db.WithContext(ctx).Save(exec).Error
+}
+
+// GetByID loads a single tool execution audit record by ID.
+func (r *ToolExecutionRepo) GetByID(ctx context.Context, id string) (*domain.ToolExecution, error) {
+	var exec domain.ToolExecution
+	err := r.db.WithContext(ctx).First(&exec, "id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	return &exec, err
 }
 
 func (r *ToolExecutionRepo) List(ctx context.Context, conversationID string, limit int) ([]domain.ToolExecution, error) {

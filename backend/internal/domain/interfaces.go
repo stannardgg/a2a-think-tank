@@ -107,6 +107,7 @@ type AttachmentRepository interface {
 	Create(ctx context.Context, att *Attachment) error
 	GetByID(ctx context.Context, id string) (*Attachment, error)
 	GetByIDs(ctx context.Context, ids []string) ([]Attachment, error)
+	ListByMessageIDs(ctx context.Context, messageIDs []string) ([]Attachment, error)
 	BindToMessage(ctx context.Context, attachmentIDs []string, messageID string) error
 	ListUnboundBefore(ctx context.Context, cutoff time.Time, limit int) ([]Attachment, error)
 	CountUnbound(ctx context.Context) (int64, error)
@@ -129,8 +130,18 @@ type QARunRepository interface {
 type ToolExecutionRepository interface {
 	Create(ctx context.Context, exec *ToolExecution) error
 	Update(ctx context.Context, exec *ToolExecution) error
+	GetByID(ctx context.Context, id string) (*ToolExecution, error)
 	List(ctx context.Context, conversationID string, limit int) ([]ToolExecution, error)
 	RecoverStaleProcessing(ctx context.Context) (int64, error)
+}
+
+// ConclusionCardRepository abstracts persistence for structured group-chat conclusion cards.
+type ConclusionCardRepository interface {
+	Create(ctx context.Context, card *ConclusionCard) error
+	Update(ctx context.Context, card *ConclusionCard) error
+	GetByID(ctx context.Context, id string) (*ConclusionCard, error)
+	ListByConversation(ctx context.Context, conversationID string, limit int) ([]ConclusionCard, error)
+	Delete(ctx context.Context, id string) error
 }
 
 // TokenUsageRepository abstracts persistence for LLM token usage records and rollups.

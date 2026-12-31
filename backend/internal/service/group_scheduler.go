@@ -28,6 +28,9 @@ type GroupPolicy struct {
 	// ContextTokenBudget caps the estimated tokens of the shared group history prompt
 	// (default 300000, aligned with the global 300K context baseline).
 	ContextTokenBudget int `json:"context_token_budget"`
+	// AutoGenerateConclusionCard enables automatic conclusion card generation when a
+	// non-canceled round finishes with at least one valid response.
+	AutoGenerateConclusionCard bool `json:"auto_generate_conclusion_card,omitempty"`
 }
 
 const (
@@ -662,8 +665,9 @@ func (s *ChatService) dispatchGroupConcurrent(
 			Event:          "round.done",
 			ConversationID: conv.ID,
 			Data: map[string]any{
-				"responded_count": 0,
-				"canceled":        false,
+				"responded_count":              0,
+				"canceled":                     false,
+				"can_generate_conclusion_card": false,
 			},
 		})
 		return
@@ -794,14 +798,18 @@ func (s *ChatService) dispatchGroupConcurrent(
 		}
 	}
 
+	canceled := dispatchCtx.Err() != nil
+	canGenerate := !canceled && respondedCount > 0
 	s.publish(conv.ID, domain.StreamEnvelope{
 		Event:          "round.done",
 		ConversationID: conv.ID,
 		Data: map[string]any{
-			"responded_count": respondedCount,
-			"canceled":        dispatchCtx.Err() != nil,
+			"responded_count":              respondedCount,
+			"canceled":                     canceled,
+			"can_generate_conclusion_card": canGenerate,
 		},
 	})
+	s.maybeAutoGenerateConclusionCard(conv, respondedCount, canceled)
 }
 
 // maxRoundRobinImplicitPreps bounds how many waiting round-robin members pre-process concurrently.
@@ -1057,8 +1065,9 @@ func (s *ChatService) dispatchGroupRoundRobin(
 			Event:          "round.done",
 			ConversationID: conv.ID,
 			Data: map[string]any{
-				"responded_count": 0,
-				"canceled":        false,
+				"responded_count":              0,
+				"canceled":                     false,
+				"can_generate_conclusion_card": false,
 			},
 		})
 		return
@@ -1244,15 +1253,49 @@ roundLoop:
 		abortRemainingPreps(0)
 	}
 
+	canceledFinal := dispatchCtx.Err() != nil
+	canGenerateFinal := !canceledFinal && responded > 0
 	s.publish(conv.ID, domain.StreamEnvelope{
 		Event:          "round.done",
 		ConversationID: conv.ID,
 		Data: map[string]any{
-			"responded_count": responded,
-			"rounds":          maxRounds,
-			"canceled":        dispatchCtx.Err() != nil,
+			"responded_count":              responded,
+			"rounds":                       maxRounds,
+			"canceled":                     canceledFinal,
+			"can_generate_conclusion_card": canGenerateFinal,
 		},
 	})
+	s.maybeAutoGenerateConclusionCard(conv, responded, canceledFinal)
+}
+
+// maybeAutoGenerateConclusionCard triggers asynchronous conclusion card generation after a
+// non-canceled round with valid responses, when enabled by group policy or global settings.
+func (s *ChatService) maybeAutoGenerateConclusionCard(conv *domain.Conversation, responded int, canceled bool) {
+	if conv == nil || canceled || responded <= 0 {
+		return
+	}
+	s.mu.Lock()
+	svc := s.conclusionCardSvc
+	settingRepo := s.settingRepo
+	s.mu.Unlock()
+	if svc == nil {
+		return
+	}
+	enabled := parseGroupPolicy(conv.GroupPolicy).AutoGenerateConclusionCard
+	if !enabled && settingRepo != nil {
+		if kv, err := settingRepo.GetAll(context.Background()); err == nil {
+			v := strings.ToLower(strings.TrimSpace(kv["auto_generate_conclusion_card"]))
+			enabled = v == "true" || v == "1"
+		}
+	}
+	if !enabled {
+		return
+	}
+	go func(convID string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		_, _ = svc.Generate(ctx, convID, GenerateConclusionCardInput{Scope: "latest_round", Async: true})
+	}(conv.ID)
 }
 
 func (s *ChatService) composeAgentMetadata(agentID, conversationID, workingDir, userText, sharedHistory string) map[string]any {
