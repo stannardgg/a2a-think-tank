@@ -15,9 +15,10 @@ final class ChatComposerUIState: ObservableObject {
     @Published var showClearContextConfirm: Bool = false
     @Published var isNearBottom: Bool = true
     @Published var hasUnreadWhileScrolledUp: Bool = false
-    @Published var draftSummaryThreshold: Int = 32
-    @Published var draftCharThreshold: Int = 48000
-    @Published var draftKeepRecentWindow: Int = 12
+    @Published var draftMaxContextTokens: Int = 300_000
+    @Published var draftSummaryThreshold: Int = 160
+    @Published var draftCharThreshold: Int = 500_000
+    @Published var draftKeepRecentWindow: Int = 40
     let scrollController = ChatScrollController()
     var initialScrollTask: Task<Void, Never>?
     var activeScrollConversationID: String = ""
@@ -2173,8 +2174,13 @@ struct ChatView: View {
     }
 
     private func formatCompactNumber(_ n: Int) -> String {
+        if n >= 1_000_000 {
+            let v = Double(n) / 1_000_000.0
+            return v == v.rounded() ? String(format: "%.0fM", v) : String(format: "%.1fM", v)
+        }
         if n >= 1000 {
-            return String(format: "%.1fk", Double(n) / 1000.0)
+            let v = Double(n) / 1000.0
+            return v == v.rounded() ? String(format: "%.0fk", v) : String(format: "%.1fk", v)
         }
         return "\(n)"
     }
@@ -2184,6 +2190,7 @@ struct ChatView: View {
         let tint = contextStrengthColor(metrics.level)
 
         return Button {
+            composerUI.draftMaxContextTokens = vm.contextMaxTokens
             composerUI.draftSummaryThreshold = vm.contextSummaryThreshold
             composerUI.draftCharThreshold = vm.contextCharThreshold
             composerUI.draftKeepRecentWindow = vm.contextKeepRecentWindow
@@ -2211,7 +2218,7 @@ struct ChatView: View {
                         .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: metrics.level)
                 }
 
-                Text("\(metrics.uncompressedMessageCount)/\(metrics.summaryThreshold)条 · ~\(formatCompactNumber(metrics.estimatedTokens)) tok")
+                Text("\(metrics.uncompressedMessageCount)/\(metrics.summaryThreshold)条 · ~\(formatCompactNumber(metrics.estimatedTokens)) / \(formatCompactNumber(metrics.maxContextTokens)) tok")
                     .font(.caption2.monospacedDigit())
                     .contentTransition(.numericText())
                     .foregroundStyle(.secondary)
@@ -2239,7 +2246,7 @@ struct ChatView: View {
         )
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("上下文强度 \(metrics.percent)%，点击控制上下文窗口")
-        .help("当前对话上下文强度：\(metrics.percent)%（\(metrics.level.label)）\n未压缩消息：\(metrics.uncompressedMessageCount)/\(metrics.summaryThreshold) 条，活跃字数：\(metrics.activeCharCount)/\(metrics.charThreshold) 字\n点击调整上下文窗口或手动压缩")
+        .help("当前对话上下文强度：\(metrics.percent)%（\(metrics.level.label)）\n已用估算 Token：~\(formatCompactNumber(metrics.estimatedTokens)) / \(formatCompactNumber(metrics.maxContextTokens)) tok\n未压缩消息：\(metrics.uncompressedMessageCount)/\(metrics.summaryThreshold) 条，活跃字数：\(metrics.activeCharCount)/\(metrics.charThreshold) 字\n点击调整上下文窗口或手动压缩")
         .popover(isPresented: $composerUI.showContextPopover, arrowEdge: .top) {
             contextControlPopover(metrics: metrics)
         }
@@ -2247,11 +2254,11 @@ struct ChatView: View {
 
     private func contextControlPopover(metrics: ConversationContextMetrics) -> some View {
         let tint = contextStrengthColor(metrics.level)
-        let presets: [(title: String, msg: Int, chars: Int, keep: Int)] = [
-            ("紧凑", 16, 16000, 6),
-            ("均衡", 32, 48000, 12),
-            ("长窗口", 50, 100000, 18),
-            ("超长", 80, 200000, 24)
+        let presets: [(title: String, maxTokens: Int, msg: Int, chars: Int, keep: Int)] = [
+            ("紧凑 64K", 64_000, 40, 200_000, 10),
+            ("均衡 128K", 128_000, 80, 400_000, 20),
+            ("标准 300K", 300_000, 160, 500_000, 40),
+            ("超大 500K", 500_000, 300, 1_000_000, 60)
         ]
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -2275,11 +2282,19 @@ struct ChatView: View {
                         .font(.caption.monospacedDigit())
                 }
                 HStack {
-                    Text("活跃字符 / 估算 Token")
+                    Text("上下文 Token 估算 / 预算")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(metrics.activeCharCount) / \(metrics.charThreshold) 字 · ~\(metrics.estimatedTokens) tok")
+                    Text("~\(formatCompactNumber(metrics.estimatedTokens)) / \(formatCompactNumber(metrics.maxContextTokens)) tok")
+                        .font(.caption.monospacedDigit())
+                }
+                HStack {
+                    Text("活跃字符")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(metrics.activeCharCount) / \(metrics.charThreshold) 字")
                         .font(.caption.monospacedDigit())
                 }
                 HStack {
@@ -2353,10 +2368,12 @@ struct ChatView: View {
 
                 HStack(spacing: 6) {
                     ForEach(presets, id: \.title) { p in
-                        let isSelected = composerUI.draftSummaryThreshold == p.msg &&
+                        let isSelected = composerUI.draftMaxContextTokens == p.maxTokens &&
+                            composerUI.draftSummaryThreshold == p.msg &&
                             composerUI.draftCharThreshold == p.chars &&
                             composerUI.draftKeepRecentWindow == p.keep
                         Button {
+                            composerUI.draftMaxContextTokens = p.maxTokens
                             composerUI.draftSummaryThreshold = p.msg
                             composerUI.draftCharThreshold = p.chars
                             composerUI.draftKeepRecentWindow = p.keep
@@ -2379,7 +2396,18 @@ struct ChatView: View {
                 }
 
                 VStack(spacing: 6) {
-                    Stepper(value: $composerUI.draftSummaryThreshold, in: 4...200, step: 4) {
+                    Stepper(value: $composerUI.draftMaxContextTokens, in: 16_000...2_000_000, step: 16_000) {
+                        HStack {
+                            Text("上下文 Token 预算")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(composerUI.draftMaxContextTokens / 1000)k tok")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Stepper(value: $composerUI.draftSummaryThreshold, in: 4...1000, step: 4) {
                         HStack {
                             Text("自动压缩消息阈值")
                                 .font(.caption)
@@ -2390,7 +2418,7 @@ struct ChatView: View {
                         }
                     }
 
-                    Stepper(value: $composerUI.draftCharThreshold, in: 2000...250000, step: 4000) {
+                    Stepper(value: $composerUI.draftCharThreshold, in: 2000...2_000_000, step: 4000) {
                         HStack {
                             Text("自动压缩字符预算")
                                 .font(.caption)
@@ -2401,7 +2429,7 @@ struct ChatView: View {
                         }
                     }
 
-                    Stepper(value: $composerUI.draftKeepRecentWindow, in: 2...max(2, composerUI.draftSummaryThreshold - 1), step: 2) {
+                    Stepper(value: $composerUI.draftKeepRecentWindow, in: 2...max(2, min(400, composerUI.draftSummaryThreshold - 1)), step: 2) {
                         HStack {
                             Text("压缩后保留最近")
                                 .font(.caption)
@@ -2424,6 +2452,7 @@ struct ChatView: View {
                         composerUI.draftKeepRecentWindow = keep
                         Task {
                             _ = await vm.saveContextPolicy(
+                                maxContextTokens: composerUI.draftMaxContextTokens,
                                 summaryThreshold: composerUI.draftSummaryThreshold,
                                 charThreshold: composerUI.draftCharThreshold,
                                 keepRecentWindow: keep
@@ -2432,6 +2461,7 @@ struct ChatView: View {
                     }
                     .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
                     .disabled(
+                        composerUI.draftMaxContextTokens == vm.contextMaxTokens &&
                         composerUI.draftSummaryThreshold == vm.contextSummaryThreshold &&
                         composerUI.draftCharThreshold == vm.contextCharThreshold &&
                         min(composerUI.draftKeepRecentWindow, max(2, composerUI.draftSummaryThreshold - 1)) == vm.contextKeepRecentWindow

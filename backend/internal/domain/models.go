@@ -16,7 +16,14 @@ const (
 	// MaxPageLimit caps all paginated list queries to prevent unbounded scans / DoS amplification.
 	MaxPageLimit = 200
 	// MaxMessageTextRunes caps user message text length (in Unicode characters).
-	MaxMessageTextRunes = 32000
+	// Raised from 32000 to 200000 so 300K-token context windows can accept long prompts;
+	// 200k CJK runes ≈ 600KB UTF-8, well within defaultJSONBodyLimit (8 MiB).
+	MaxMessageTextRunes = 200000
+
+	// Context budget constants (token-based, unified with llm.EstimateTextTokens).
+	DefaultContextMaxTokens = 300000
+	MinContextMaxTokens     = 16000
+	MaxContextMaxTokens     = 2000000
 
 	// DefaultAgentWaitTimeout is the default maximum wait duration for every agent execution
 	// (direct, group, hosted, remote, harness, and approval waits) to prevent premature timeouts.
@@ -181,10 +188,10 @@ type Conversation struct {
 	RollingSummary   string           `gorm:"type:text" json:"rolling_summary"`
 	SummaryUptoMsgID *string          `gorm:"type:text" json:"summary_upto_msg_id,omitempty"`
 	// ParentConversationID links a branched conversation back to its source conversation.
-	ParentConversationID *string      `gorm:"type:text;index" json:"parent_conversation_id,omitempty"`
-	CreatedAt        time.Time        `json:"created_at"`
-	UpdatedAt        time.Time        `json:"updated_at"`
-	DeletedAt        gorm.DeletedAt   `gorm:"index" json:"-"`
+	ParentConversationID *string        `gorm:"type:text;index" json:"parent_conversation_id,omitempty"`
+	CreatedAt            time.Time      `json:"created_at"`
+	UpdatedAt            time.Time      `json:"updated_at"`
+	DeletedAt            gorm.DeletedAt `gorm:"index" json:"-"`
 
 	Members []ConversationMember `gorm:"foreignKey:ConversationID" json:"members,omitempty"`
 }
@@ -644,38 +651,38 @@ type CheckpointTrajectory struct {
 // GroupResumeState records unfinished group-chat continuation state (e.g. remaining round-robin speakers/rounds
 // or pending moderator synthesis) so inputting "继续" resumes both the paused agent and the remaining group flow.
 type GroupResumeState struct {
-	GroupMode            GroupMode `json:"group_mode,omitempty"`
-	RemainingSpeakerIDs  []string  `json:"remaining_speaker_ids,omitempty"`
-	CurrentRound         int       `json:"current_round,omitempty"`
-	MaxRounds            int       `json:"max_rounds,omitempty"`
-	AllSpeakerIDs        []string  `json:"all_speaker_ids,omitempty"`
-	NeedsModeratorSynth  bool      `json:"needs_moderator_synth,omitempty"`
-	ModeratorAgentID     string    `json:"moderator_agent_id,omitempty"`
+	GroupMode           GroupMode `json:"group_mode,omitempty"`
+	RemainingSpeakerIDs []string  `json:"remaining_speaker_ids,omitempty"`
+	CurrentRound        int       `json:"current_round,omitempty"`
+	MaxRounds           int       `json:"max_rounds,omitempty"`
+	AllSpeakerIDs       []string  `json:"all_speaker_ids,omitempty"`
+	NeedsModeratorSynth bool      `json:"needs_moderator_synth,omitempty"`
+	ModeratorAgentID    string    `json:"moderator_agent_id,omitempty"`
 }
 
 // TaskCheckpoint persists an agent's breakpoint state when a turn hits the wait timeout,
 // allowing the user to input "继续" (continue) to resume from the exact saved progress.
 type TaskCheckpoint struct {
-	ID                string               `gorm:"primaryKey;type:text" json:"id"`
-	ConversationID    string               `gorm:"type:text;not null;index" json:"conversation_id"`
-	AgentID           string               `gorm:"type:text;not null;index" json:"agent_id"`
-	AgentName         string               `gorm:"type:text" json:"agent_name"`
-	UserMessageID     string               `gorm:"type:text;index" json:"user_message_id"`
-	MessageID         string               `gorm:"type:text;not null;index" json:"message_id"`
-	TaskRunID         string               `gorm:"type:text;index" json:"task_run_id"`
-	OriginalPrompt    string               `gorm:"type:text;not null" json:"original_prompt"`
-	PartialText       string               `gorm:"type:text" json:"partial_text"`
-	ToolSummary       string               `gorm:"type:text" json:"tool_summary"`
-	TrajectoryJSON    string               `gorm:"type:text" json:"trajectory_json,omitempty"`
-	GroupStateJSON    string               `gorm:"type:text" json:"group_state_json,omitempty"`
-	CompletedSteps    int                  `gorm:"not null;default:0" json:"completed_steps"`
-	MaxSteps          int                  `gorm:"not null;default:0" json:"max_steps"`
-	ResumeCount       int                  `gorm:"not null;default:0" json:"resume_count"`
-	Reason            string               `gorm:"type:text;not null;default:timeout" json:"reason"`
-	Status            TaskCheckpointStatus `gorm:"type:text;not null;default:active;index" json:"status"`
-	WorkingDir        string               `gorm:"type:text" json:"working_dir,omitempty"`
-	CreatedAt         time.Time            `gorm:"index" json:"created_at"`
-	UpdatedAt         time.Time            `json:"updated_at"`
+	ID             string               `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID string               `gorm:"type:text;not null;index" json:"conversation_id"`
+	AgentID        string               `gorm:"type:text;not null;index" json:"agent_id"`
+	AgentName      string               `gorm:"type:text" json:"agent_name"`
+	UserMessageID  string               `gorm:"type:text;index" json:"user_message_id"`
+	MessageID      string               `gorm:"type:text;not null;index" json:"message_id"`
+	TaskRunID      string               `gorm:"type:text;index" json:"task_run_id"`
+	OriginalPrompt string               `gorm:"type:text;not null" json:"original_prompt"`
+	PartialText    string               `gorm:"type:text" json:"partial_text"`
+	ToolSummary    string               `gorm:"type:text" json:"tool_summary"`
+	TrajectoryJSON string               `gorm:"type:text" json:"trajectory_json,omitempty"`
+	GroupStateJSON string               `gorm:"type:text" json:"group_state_json,omitempty"`
+	CompletedSteps int                  `gorm:"not null;default:0" json:"completed_steps"`
+	MaxSteps       int                  `gorm:"not null;default:0" json:"max_steps"`
+	ResumeCount    int                  `gorm:"not null;default:0" json:"resume_count"`
+	Reason         string               `gorm:"type:text;not null;default:timeout" json:"reason"`
+	Status         TaskCheckpointStatus `gorm:"type:text;not null;default:active;index" json:"status"`
+	WorkingDir     string               `gorm:"type:text" json:"working_dir,omitempty"`
+	CreatedAt      time.Time            `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time            `json:"updated_at"`
 }
 
 // NewID returns a prefixed, time-ordered UUIDv7 identifier. UUIDv7 keeps primary-key inserts

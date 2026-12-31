@@ -29,7 +29,8 @@ type hostedActiveTask struct {
 
 // HistoryLoader rebuilds hosted-agent prompt history from the persisted conversation store.
 // SQLite is the single source of truth; hosted execution never keeps its own transcript.
-type HistoryLoader func(ctx context.Context, conversationID, excludeMessageID string, maxMessages int) ([]domain.LLMMessage, error)
+// maxContextTokens carries the active token budget (default 300000) resolved from settings.
+type HistoryLoader func(ctx context.Context, conversationID, excludeMessageID string, maxMessages, maxContextTokens int) ([]domain.LLMMessage, error)
 
 const (
 	// maxHostedHistoryCacheEntries bounds the short-TTL read cache used to coalesce repeated
@@ -38,7 +39,9 @@ const (
 	maxHostedHandlers            = 256
 	// defaultHostedHistoryCacheTTL is the short read-cache TTL; each turn uses its own key.
 	defaultHostedHistoryCacheTTL = 5 * time.Second
-	maxHostedContextMessages     = 40
+	// maxHostedContextMessages is the upper bound of persisted messages hydrated per turn;
+	// the effective window is governed by the token budget (300K by default), not this count.
+	maxHostedContextMessages = 200
 )
 
 type hostedHistoryCacheEntry struct {
@@ -61,6 +64,7 @@ type Server struct {
 	historyLoader HistoryLoader
 
 	authToken       string
+	contextBudget   func(ctx context.Context) int
 	mu              sync.Mutex
 	handlers        map[string]http.Handler
 	handlersAccess  map[string]int64
@@ -100,6 +104,26 @@ func (s *Server) SetSkillProvider(provider SkillPromptProvider) {
 	s.mu.Lock()
 	s.skillProvider = provider
 	s.mu.Unlock()
+}
+
+// SetContextBudgetProvider registers a resolver for the active MaxContextTokens budget
+// (defaults to domain.DefaultContextMaxTokens = 300000 when unset).
+func (s *Server) SetContextBudgetProvider(fn func(ctx context.Context) int) {
+	s.mu.Lock()
+	s.contextBudget = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) effectiveContextTokens(ctx context.Context) int {
+	s.mu.Lock()
+	fn := s.contextBudget
+	s.mu.Unlock()
+	if fn != nil {
+		if v := fn(ctx); v > 0 {
+			return v
+		}
+	}
+	return domain.DefaultContextMaxTokens
 }
 
 // SetAuthToken configures the local auth token required for hosted A2A JSON-RPC execution.
@@ -228,6 +252,9 @@ func (s *Server) loadHistory(ctx context.Context, cacheKey, conversationID, excl
 	if ttl <= 0 {
 		ttl = defaultHostedHistoryCacheTTL
 	}
+	maxTokens := s.effectiveContextTokens(ctx)
+	// Include the token budget in the cache key so a policy change never serves a stale window.
+	cacheKey = fmt.Sprintf("%s|%d", cacheKey, maxTokens)
 	s.mu.Lock()
 	if entry, ok := s.historyCache[cacheKey]; ok && now.Before(entry.expiresAt) {
 		entry.lastAccess = now
@@ -243,7 +270,7 @@ func (s *Server) loadHistory(ctx context.Context, cacheKey, conversationID, excl
 	if loader == nil || strings.TrimSpace(conversationID) == "" {
 		return nil
 	}
-	msgs, err := loader(ctx, conversationID, excludeMessageID, maxHostedContextMessages)
+	msgs, err := loader(ctx, conversationID, excludeMessageID, maxHostedContextMessages, maxTokens)
 	if err != nil {
 		obs.Logger(ctx).Warn("load persisted hosted history failed", "error", err)
 		return nil
@@ -586,6 +613,7 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 				OriginalPrompt:         originalPrompt,
 				ResumeCheckpoint:       resumeCheckpoint,
 				ResumeExtraNote:        resumeExtraNote,
+				MaxContextTokens:       e.server.effectiveContextTokens(execCtx),
 			}, harness.Callbacks{
 				OnTextDelta: func(delta string) error {
 					fullText.WriteString(delta)

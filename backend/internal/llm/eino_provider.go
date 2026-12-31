@@ -609,8 +609,8 @@ func formatFilePartAsText(fp *domain.FilePart) string {
 	mimeLower := strings.ToLower(fp.MimeType)
 	if fp.Bytes != "" && (strings.HasPrefix(mimeLower, "text/") || mimeLower == "application/json" || mimeLower == "application/markdown") {
 		if raw, err := base64.StdEncoding.DecodeString(fp.Bytes); err == nil {
-			content := truncateUTF8Runes(string(raw), 12000)
-			if len([]rune(string(raw))) > 12000 {
+			content := truncateUTF8Runes(string(raw), 80000)
+			if len([]rune(string(raw))) > 80000 {
 				content += "\n...[已截断]"
 			}
 			return fmt.Sprintf("[附件 %s (%s)]\n%s", fp.Name, fp.MimeType, content)

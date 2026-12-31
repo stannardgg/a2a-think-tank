@@ -22,7 +22,7 @@ func TestLoadHistoryUsesShortTTLCachePerTurnKey(t *testing.T) {
 		historyCache:    make(map[string]hostedHistoryCacheEntry),
 		historyCacheTTL: 200 * time.Millisecond,
 	}
-	srv.SetHistoryLoader(func(ctx context.Context, conversationID, excludeMessageID string, maxMessages int) ([]domain.LLMMessage, error) {
+	srv.SetHistoryLoader(func(ctx context.Context, conversationID, excludeMessageID string, maxMessages, maxContextTokens int) ([]domain.LLMMessage, error) {
 		atomic.AddInt32(&calls, 1)
 		return []domain.LLMMessage{
 			{Role: "user", Parts: []domain.Part{{Kind: "text", Text: excludeMessageID}}},
@@ -61,7 +61,7 @@ func TestLoadHistorySanitizesInlineFileBytes(t *testing.T) {
 		historyCache:    make(map[string]hostedHistoryCacheEntry),
 		historyCacheTTL: time.Minute,
 	}
-	srv.SetHistoryLoader(func(ctx context.Context, conversationID, excludeMessageID string, maxMessages int) ([]domain.LLMMessage, error) {
+	srv.SetHistoryLoader(func(ctx context.Context, conversationID, excludeMessageID string, maxMessages, maxContextTokens int) ([]domain.LLMMessage, error) {
 		return []domain.LLMMessage{{
 			Role: "user",
 			Parts: []domain.Part{{
@@ -96,7 +96,7 @@ func (p *captureLLMProvider) StreamChat(_ context.Context, _ domain.LLMConfig, s
 
 type noopQueue struct{}
 
-func (noopQueue) Write(_ context.Context, _ a2a.Event) error      { return nil }
+func (noopQueue) Write(_ context.Context, _ a2a.Event) error { return nil }
 func (noopQueue) WriteVersioned(_ context.Context, _ a2a.Event, _ a2a.TaskVersion) error {
 	return nil
 }

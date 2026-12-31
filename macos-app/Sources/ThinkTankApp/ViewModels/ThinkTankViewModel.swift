@@ -67,10 +67,11 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var contextCompressedNotice: String?
     @Published var toast: AppToast?
 
-    // Context window policy & compaction state
-    @Published var contextSummaryThreshold: Int = 32
-    @Published var contextCharThreshold: Int = 48000
-    @Published var contextKeepRecentWindow: Int = 12
+    // Context window policy & compaction state (300K token baseline)
+    @Published var contextMaxTokens: Int = 300_000
+    @Published var contextSummaryThreshold: Int = 160
+    @Published var contextCharThreshold: Int = 500_000
+    @Published var contextKeepRecentWindow: Int = 40
     @Published var agentWaitTimeoutSec: Int = 7200
     @Published var isCompactingContext: Bool = false
 
@@ -2816,7 +2817,7 @@ final class ThinkTankViewModel: ObservableObject {
     // MARK: - Settings
 
     var currentContextMetrics: ConversationContextMetrics {
-        let sig = "\(currentConversation?.id ?? "")|\(messages.count)|\(messagesRevision)|\(currentConversation?.summaryUptoMsgID ?? "")|\(currentConversation?.rollingSummary?.count ?? 0)|\(contextSummaryThreshold)|\(contextCharThreshold)|\(contextKeepRecentWindow)"
+        let sig = "\(currentConversation?.id ?? "")|\(messages.count)|\(messagesRevision)|\(currentConversation?.summaryUptoMsgID ?? "")|\(currentConversation?.rollingSummary?.count ?? 0)|\(contextSummaryThreshold)|\(contextCharThreshold)|\(contextKeepRecentWindow)|\(contextMaxTokens)"
         let base: ConversationContextMetrics
         if sig == cachedMetricsSignature, let cached = cachedBaseMetrics {
             base = cached
@@ -2827,7 +2828,8 @@ final class ThinkTankViewModel: ObservableObject {
                 draftText: "",
                 summaryThreshold: contextSummaryThreshold,
                 charThreshold: contextCharThreshold,
-                keepRecentWindow: contextKeepRecentWindow
+                keepRecentWindow: contextKeepRecentWindow,
+                maxContextTokens: contextMaxTokens
             )
             cachedMetricsSignature = sig
             cachedBaseMetrics = computed
@@ -2856,6 +2858,7 @@ final class ThinkTankViewModel: ObservableObject {
             summaryCharCount: base.summaryCharCount,
             draftCharCount: trimmedDraft.count,
             estimatedTokens: base.estimatedTokens + draftTokens,
+            maxContextTokens: base.maxContextTokens,
             summaryThreshold: base.summaryThreshold,
             charThreshold: base.charThreshold,
             keepRecentWindow: base.keepRecentWindow,
@@ -2993,10 +2996,12 @@ final class ThinkTankViewModel: ObservableObject {
     }
 
     @discardableResult
-    func saveContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int, agentWaitTimeoutSec: Int? = nil) async -> Bool {
-        let clampedMsg = max(4, min(200, summaryThreshold))
-        let clampedChar = max(2000, min(250000, charThreshold))
-        let clampedKeep = max(2, min(keepRecentWindow, clampedMsg - 1))
+    func saveContextPolicy(maxContextTokens: Int? = nil, summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int, agentWaitTimeoutSec: Int? = nil) async -> Bool {
+        let clampedMax = max(16_000, min(2_000_000, maxContextTokens ?? contextMaxTokens))
+        let clampedMsg = max(4, min(1000, summaryThreshold))
+        let clampedChar = max(2000, min(2_000_000, charThreshold))
+        let clampedKeep = max(2, min(min(400, clampedMsg - 1), keepRecentWindow))
+        contextMaxTokens = clampedMax
         contextSummaryThreshold = clampedMsg
         contextCharThreshold = clampedChar
         contextKeepRecentWindow = clampedKeep
@@ -3013,6 +3018,7 @@ final class ThinkTankViewModel: ObservableObject {
         sheetErrorMessage = nil
         do {
             try await api.updateContextPolicy(
+                maxContextTokens: clampedMax,
                 summaryThreshold: clampedMsg,
                 charThreshold: clampedChar,
                 keepRecentWindow: clampedKeep,
@@ -3462,6 +3468,9 @@ final class ThinkTankViewModel: ObservableObject {
             hasAPIKey = s.hasAPIKey
             llmAPIKeyInput = ""
             hasLoadedSettings = true
+            if let v = s.contextMaxTokens, v >= 16_000 {
+                contextMaxTokens = min(2_000_000, v)
+            }
             if let v = s.contextSummaryThreshold, v >= 4 {
                 contextSummaryThreshold = v
             }
@@ -3493,7 +3502,8 @@ final class ThinkTankViewModel: ObservableObject {
                 provider: llmProvider,
                 baseURL: llmBaseURL,
                 model: llmModel,
-                apiKey: llmAPIKeyInput
+                apiKey: llmAPIKeyInput,
+                contextMaxTokens: contextMaxTokens
             )
             if !llmAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 hasAPIKey = true

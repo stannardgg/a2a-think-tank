@@ -275,7 +275,8 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 				s.dispatchGroupRoundRobin(dispatchCtx, conv, userMsg.ID, effectiveGroupText, attachments, targets, refs, runs, resumeByAgent, rrResumeState, memberTargetsByID)
 			}()
 		} else {
-			sharedHistory := s.buildGroupSharedHistory(ctx, conv.ID, userMsg.ID, 24)
+			groupPolicy := parseGroupPolicy(conv.GroupPolicy)
+			sharedHistory := s.buildGroupSharedHistory(ctx, conv.ID, userMsg.ID, groupPolicy.ContextWindow, groupPolicy.ContextTokenBudget)
 			go func() {
 				defer func() {
 					s.runWG.Done()

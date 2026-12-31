@@ -9,6 +9,14 @@ import (
 	"strings"
 )
 
+// contextSettingBounds maps context-window settings to their inclusive [min, max] ranges.
+var contextSettingBounds = map[string][2]int{
+	"context_max_tokens":         {domain.MinContextMaxTokens, domain.MaxContextMaxTokens},
+	"context_summary_threshold":  {4, 1000},
+	"context_char_threshold":     {2000, domain.MaxContextMaxTokens},
+	"context_keep_recent_window": {2, 400},
+}
+
 func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 	// Settings (LLM provider configuration)
 	if deps.SettingRepo != nil {
@@ -20,9 +28,10 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 			}
 			hasKey := m["llm_api_key"] != ""
 			policy := service.ContextPolicy{
-				SummaryThreshold:     32,
-				SummaryCharThreshold: 48000,
-				KeepRecentWindow:     12,
+				MaxContextTokens:     domain.DefaultContextMaxTokens,
+				SummaryThreshold:     160,
+				SummaryCharThreshold: 500000,
+				KeepRecentWindow:     40,
 			}
 			if deps.MemorySvc != nil {
 				policy = deps.MemorySvc.EffectiveContextPolicy(c.Request.Context())
@@ -44,6 +53,7 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 				"llm_base_url":               m["llm_base_url"],
 				"llm_model":                  m["llm_model"],
 				"has_api_key":                hasKey,
+				"context_max_tokens":         policy.MaxContextTokens,
 				"context_summary_threshold":  policy.SummaryThreshold,
 				"context_char_threshold":     policy.SummaryCharThreshold,
 				"context_keep_recent_window": policy.KeepRecentWindow,
@@ -62,6 +72,7 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 				"llm_base_url":               true,
 				"llm_api_key":                true,
 				"llm_model":                  true,
+				"context_max_tokens":         true,
 				"context_summary_threshold":  true,
 				"context_char_threshold":     true,
 				"context_keep_recent_window": true,
@@ -70,6 +81,23 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 			filtered := make(map[string]string)
 			for k, v := range body {
 				if allowed[k] {
+					// Context window fields accept integers and are clamped to their valid ranges.
+					if bounds, isCtx := contextSettingBounds[k]; isCtx {
+						lo, hi := bounds[0], bounds[1]
+						parsed, convErr := strconv.Atoi(strings.TrimSpace(v))
+						if convErr != nil {
+							c.JSON(http.StatusBadRequest, gin.H{"error": k + " must be an integer"})
+							return
+						}
+						if parsed < lo {
+							parsed = lo
+						}
+						if parsed > hi {
+							parsed = hi
+						}
+						filtered[k] = strconv.Itoa(parsed)
+						continue
+					}
 					if k == "agent_wait_timeout_sec" {
 						parsed, convErr := strconv.Atoi(strings.TrimSpace(v))
 						if convErr != nil {

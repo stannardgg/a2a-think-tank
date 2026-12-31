@@ -745,22 +745,28 @@ final class APIClient: Sendable {
         try await request("GET", path: "settings", body: Optional<String>.none)
     }
 
-    func updateSettings(provider: String, baseURL: String, model: String, apiKey: String) async throws {
-        let payload: [String: String] = [
+    func updateSettings(provider: String, baseURL: String, model: String, apiKey: String, contextMaxTokens: Int? = nil) async throws {
+        var payload: [String: String] = [
             "llm_provider": provider,
             "llm_base_url": baseURL,
             "llm_model": model,
             "llm_api_key": apiKey
         ]
+        if let contextMaxTokens {
+            payload["context_max_tokens"] = String(contextMaxTokens)
+        }
         let _: [String: String] = try await request("PUT", path: "settings", body: payload)
     }
 
-    func updateContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int, agentWaitTimeoutSec: Int? = nil) async throws {
+    func updateContextPolicy(maxContextTokens: Int? = nil, summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int, agentWaitTimeoutSec: Int? = nil) async throws {
         var payload: [String: String] = [
             "context_summary_threshold": String(summaryThreshold),
             "context_char_threshold": String(charThreshold),
             "context_keep_recent_window": String(keepRecentWindow)
         ]
+        if let maxContextTokens {
+            payload["context_max_tokens"] = String(maxContextTokens)
+        }
         if let agentWaitTimeoutSec {
             payload["agent_wait_timeout_sec"] = String(agentWaitTimeoutSec)
         }

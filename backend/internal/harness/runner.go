@@ -37,6 +37,8 @@ type RunRequest struct {
 	OriginalPrompt   string
 	ResumeCheckpoint *domain.TaskCheckpoint
 	ResumeExtraNote  string
+	// MaxContextTokens is the active context token budget (0 falls back to the harness default).
+	MaxContextTokens int
 }
 
 // Callbacks streams text deltas, structured tool execution events, and A2A DataPart artifacts back to A2A / WebSocket.
@@ -319,7 +321,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 			break
 		}
 
-		if compacted, savedRunes := compactHarnessMessages(convoMsgs, maxHarnessContextRunes); savedRunes > 0 {
+		if compacted, savedRunes := compactHarnessMessages(convoMsgs, harnessContextRuneBudget(req.MaxContextTokens)); savedRunes > 0 {
 			convoMsgs = compacted
 			emitDataPart(map[string]any{
 				"kind":         "context_compressed",
@@ -760,7 +762,7 @@ func (r *Runner) emitTimeoutFallback(
 		}
 		if graceBudget >= 1500*time.Millisecond {
 			sumCtx, sumCancel := context.WithTimeout(parentCtx, graceBudget)
-			summaryMsgs := buildTimeoutSummaryMessages(convoMsgs, stepExecs, rawPartialText)
+			summaryMsgs := buildTimeoutSummaryMessages(convoMsgs, stepExecs, rawPartialText, harnessSummaryTranscriptBudget(req.MaxContextTokens))
 			summaryModel, _, modelErr := r.createToolCallingModel(sumCtx, req.LLMConfig, nil)
 			if modelErr == nil && summaryModel != nil {
 				var summaryText strings.Builder
@@ -900,7 +902,7 @@ func (r *Runner) synthesizeMaxStepsFallback(
 		return nil
 	}
 
-	summaryMsgs := buildMaxStepsSummaryMessages(convoMsgs, stepExecs)
+	summaryMsgs := buildMaxStepsSummaryMessages(convoMsgs, stepExecs, harnessSummaryTranscriptBudget(req.MaxContextTokens))
 	summaryModel, _, modelErr := r.createToolCallingModel(ctx, req.LLMConfig, nil)
 
 	var summaryText strings.Builder

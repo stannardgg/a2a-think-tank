@@ -98,7 +98,10 @@ func main() {
 	chatSvc := service.NewChatService(agentSvc, convRepo, msgRepo, runRepo, fileSvc, memorySvc, a2aClient, hub)
 	chatSvc.SetCheckpointRepo(checkpointRepo)
 	chatSvc.SetSettingRepo(settingRepo)
-	hostedSrv.SetHistoryLoader(chatSvc.BuildConversationContext)
+	hostedSrv.SetHistoryLoader(chatSvc.BuildConversationContextWithBudget)
+	hostedSrv.SetContextBudgetProvider(func(ctx context.Context) int {
+		return memorySvc.EffectiveContextPolicy(ctx).MaxContextTokens
+	})
 	chatSvc.SetUsageRecorder(tokenUsageSvc)
 	chatSvc.SetOnCancelConversation(func(conversationID string) {
 		hostedSrv.CancelConversation(conversationID)
@@ -157,23 +160,23 @@ func main() {
 	hostedSrv.SetAuthToken(authToken)
 
 	router := transporthttp.NewRouter(transporthttp.Dependencies{
-		DB:            db,
-		Hub:           hub,
-		AgentSvc:      agentSvc,
-		ChatSvc:       chatSvc,
-		FileSvc:       fileSvc,
-		MemorySvc:     memorySvc,
-		HarnessRunner: harnessRunner,
+		DB:                db,
+		Hub:               hub,
+		AgentSvc:          agentSvc,
+		ChatSvc:           chatSvc,
+		FileSvc:           fileSvc,
+		MemorySvc:         memorySvc,
+		HarnessRunner:     harnessRunner,
 		QAGovernance:      qaGovernance,
 		StorageGCSvc:      storageGCSvc,
 		ScheduledAgentSvc: scheduledSvc,
 		TokenUsageSvc:     tokenUsageSvc,
 		GlobalSkillSvc:    globalSkillSvc,
 		SettingRepo:       settingRepo,
-		SecretBox:     secretBox,
-		AuthToken:     authToken,
-		Debug:         cfg.Debug,
-		Version:       appVersion,
+		SecretBox:         secretBox,
+		AuthToken:         authToken,
+		Debug:             cfg.Debug,
+		Version:           appVersion,
 	})
 	hostedSrv.RegisterRoutes(router)
 

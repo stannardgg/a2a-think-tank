@@ -2258,6 +2258,7 @@ struct AppSettingsResponse: Codable, Sendable {
     let llmBaseURL: String
     let llmModel: String
     let hasAPIKey: Bool
+    let contextMaxTokens: Int?
     let contextSummaryThreshold: Int?
     let contextCharThreshold: Int?
     let contextKeepRecentWindow: Int?
@@ -2268,6 +2269,7 @@ struct AppSettingsResponse: Codable, Sendable {
         case llmBaseURL = "llm_base_url"
         case llmModel = "llm_model"
         case hasAPIKey = "has_api_key"
+        case contextMaxTokens = "context_max_tokens"
         case contextSummaryThreshold = "context_summary_threshold"
         case contextCharThreshold = "context_char_threshold"
         case contextKeepRecentWindow = "context_keep_recent_window"
@@ -2448,6 +2450,7 @@ struct ConversationContextMetrics: Sendable {
     let summaryCharCount: Int
     let draftCharCount: Int
     let estimatedTokens: Int
+    let maxContextTokens: Int
     let summaryThreshold: Int
     let charThreshold: Int
     let keepRecentWindow: Int
@@ -2463,8 +2466,14 @@ struct ConversationContextMetrics: Sendable {
         return Double(activeCharCount + draftCharCount) / Double(charThreshold)
     }
 
+    /// Token-budget ratio against the global 300K baseline (primary control metric).
+    var tokenRatio: Double {
+        guard maxContextTokens > 0 else { return 0 }
+        return Double(estimatedTokens) / Double(maxContextTokens)
+    }
+
     var rawRatio: Double {
-        max(messageRatio, charRatio)
+        max(messageRatio, max(charRatio, tokenRatio))
     }
 
     var clampedRatio: Double {
@@ -2491,11 +2500,13 @@ struct ConversationContextMetrics: Sendable {
         draftText: String,
         summaryThreshold: Int,
         charThreshold: Int,
-        keepRecentWindow: Int
+        keepRecentWindow: Int,
+        maxContextTokens: Int = 300_000
     ) -> ConversationContextMetrics {
         let safeMsgLimit = max(4, summaryThreshold)
         let safeCharLimit = max(2000, charThreshold)
         let safeKeep = max(2, min(keepRecentWindow, safeMsgLimit - 1))
+        let safeMaxTokens = max(16000, maxContextTokens)
 
         var startIndex = 0
         if let uptoID = conversation?.summaryUptoMsgID, !uptoID.isEmpty,
@@ -2560,6 +2571,7 @@ struct ConversationContextMetrics: Sendable {
             summaryCharCount: summaryChars,
             draftCharCount: draftChars,
             estimatedTokens: activeTokens + summaryTokens + draftTokens,
+            maxContextTokens: safeMaxTokens,
             summaryThreshold: safeMsgLimit,
             charThreshold: safeCharLimit,
             keepRecentWindow: safeKeep,

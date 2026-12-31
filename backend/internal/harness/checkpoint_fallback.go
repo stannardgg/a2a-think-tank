@@ -123,8 +123,8 @@ func BuildTimeoutFallbackSummary(
 
 // buildTimeoutSummaryMessages constructs a tool-free synthesis prompt for the short grace window
 // right after a soft timeout so the LLM can produce a crisp digest of already-processed work.
-func buildTimeoutSummaryMessages(convoMsgs []*schema.Message, stepExecs []domain.ToolExecution, existingText string) []*schema.Message {
-	base := buildMaxStepsSummaryMessages(convoMsgs, stepExecs)
+func buildTimeoutSummaryMessages(convoMsgs []*schema.Message, stepExecs []domain.ToolExecution, existingText string, transcriptBudgetRunes int) []*schema.Message {
+	base := buildMaxStepsSummaryMessages(convoMsgs, stepExecs, transcriptBudgetRunes)
 	if len(base) == 0 {
 		return base
 	}

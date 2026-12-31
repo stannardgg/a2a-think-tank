@@ -11,7 +11,36 @@ import (
 	"time"
 )
 
-const maxHarnessContextRunes = 32000
+const (
+	// defaultHarnessContextTokens is the default harness multi-step context budget when the
+	// caller does not supply RunRequest.MaxContextTokens (lower than the 300K chat baseline
+	// because tool traces are heavier per step).
+	defaultHarnessContextTokens = 240000
+	// defaultSummaryTranscriptRunes is the default transcript budget for the final synthesis turn.
+	defaultSummaryTranscriptRunes = 180000
+)
+
+// harnessContextRuneBudget converts a token budget into the rune-weight budget consumed by
+// compactHarnessMessages (1 token ≈ 1.5 runes for mixed CJK-heavy text).
+func harnessContextRuneBudget(maxTokens int) int {
+	if maxTokens <= 0 {
+		maxTokens = defaultHarnessContextTokens
+	}
+	return maxTokens * 3 / 2
+}
+
+// harnessSummaryTranscriptBudget derives the synthesis transcript rune budget from the token
+// budget (defaults to 180000 runes for the 240K token baseline).
+func harnessSummaryTranscriptBudget(maxTokens int) int {
+	if maxTokens <= 0 {
+		maxTokens = defaultHarnessContextTokens
+	}
+	budget := maxTokens * 3 / 4
+	if budget < defaultSummaryTranscriptRunes/10 {
+		budget = defaultSummaryTranscriptRunes / 10
+	}
+	return budget
+}
 
 // messageContextWeight estimates the context footprint of a message, including multimodal
 // text and inline base64 image/audio payloads carried in UserInputMultiContent.
@@ -246,8 +275,11 @@ func buildHarnessSystemPrompt(basePrompt, workDir string, cfg domain.HarnessConf
 // buildMaxStepsSummaryMessages flattens the multi-step ReAct trajectory into a provider-agnostic
 // plain-text message sequence (with no tool_calls / tool role messages) so a tool-free final
 // synthesis turn works reliably across OpenAI, DeepSeek, Qwen, Doubao, and native Gemini APIs.
-func buildMaxStepsSummaryMessages(convoMsgs []*schema.Message, stepExecs []domain.ToolExecution) []*schema.Message {
-	const summaryTranscriptBudget = 24000
+func buildMaxStepsSummaryMessages(convoMsgs []*schema.Message, stepExecs []domain.ToolExecution, transcriptBudgetRunes int) []*schema.Message {
+	summaryTranscriptBudget := transcriptBudgetRunes
+	if summaryTranscriptBudget <= 0 {
+		summaryTranscriptBudget = defaultSummaryTranscriptRunes
+	}
 
 	out := make([]*schema.Message, 0, 6)
 	var sysBuf strings.Builder

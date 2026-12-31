@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/llm"
 	"github.com/a2a-think-tank/backend/internal/repository"
 	"github.com/a2aproject/a2a-go/a2a"
 	"gorm.io/gorm"
@@ -24,10 +25,22 @@ const moderatorRouteTimeout = 4 * time.Second
 type GroupPolicy struct {
 	MaxRounds     int `json:"max_rounds"`
 	ContextWindow int `json:"context_window"`
+	// ContextTokenBudget caps the estimated tokens of the shared group history prompt
+	// (default 300000, aligned with the global 300K context baseline).
+	ContextTokenBudget int `json:"context_token_budget"`
 }
 
+const (
+	defaultGroupContextWindow      = 120
+	defaultGroupContextTokenBudget = domain.DefaultContextMaxTokens
+	// groupHistoryEntryRunes bounds a single speaker turn in the shared history prompt.
+	groupHistoryEntryRunes = 16000
+	// roundRobinPrepDraftRunes bounds the implicit pre-research draft carried into round-robin.
+	roundRobinPrepDraftRunes = 12000
+)
+
 func parseGroupPolicy(raw string) GroupPolicy {
-	p := GroupPolicy{MaxRounds: 1, ContextWindow: 24}
+	p := GroupPolicy{MaxRounds: 1, ContextWindow: defaultGroupContextWindow, ContextTokenBudget: defaultGroupContextTokenBudget}
 	if strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &p)
 	}
@@ -38,7 +51,19 @@ func parseGroupPolicy(raw string) GroupPolicy {
 		p.MaxRounds = 5 // Hard upper bound to prevent infinite loops / token runaway
 	}
 	if p.ContextWindow <= 0 {
-		p.ContextWindow = 24
+		p.ContextWindow = defaultGroupContextWindow
+	}
+	if p.ContextWindow > domain.MaxPageLimit-12 {
+		p.ContextWindow = domain.MaxPageLimit - 12
+	}
+	if p.ContextTokenBudget <= 0 {
+		p.ContextTokenBudget = defaultGroupContextTokenBudget
+	}
+	if p.ContextTokenBudget < domain.MinContextMaxTokens {
+		p.ContextTokenBudget = domain.MinContextMaxTokens
+	}
+	if p.ContextTokenBudget > domain.MaxContextMaxTokens {
+		p.ContextTokenBudget = domain.MaxContextMaxTokens
 	}
 	return p
 }
@@ -506,10 +531,19 @@ type memberTarget struct {
 	agent  *domain.Agent
 }
 
-// buildGroupSharedHistory formats the most recent N group messages with explicit speaker labels.
-func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationID string, excludeMsgID string, windowSize int) string {
+// buildGroupSharedHistory formats the most recent group messages with explicit speaker labels.
+// The window is bounded by both the message count (windowSize) and the token budget (tokenBudget,
+// default 300K): newest messages are kept first, older ones are dropped once the budget is spent,
+// and each single turn is truncated at groupHistoryEntryRunes (16000) runes.
+func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationID string, excludeMsgID string, windowSize int, tokenBudget int) string {
 	if windowSize <= 0 {
-		windowSize = 24
+		windowSize = defaultGroupContextWindow
+	}
+	if tokenBudget <= 0 {
+		tokenBudget = defaultGroupContextTokenBudget
+	}
+	if windowSize > domain.MaxPageLimit-12 {
+		windowSize = domain.MaxPageLimit - 12
 	}
 	fetchLimit := windowSize + 12
 	if fetchLimit > domain.MaxPageLimit {
@@ -538,8 +572,35 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 		filtered = filtered[len(filtered)-windowSize:]
 	}
 
-	senderIDs := make([]string, 0, len(filtered))
-	for _, m := range filtered {
+	// Apply the token budget from newest to oldest so the most recent turns always survive.
+	kept := make([]domain.Message, 0, len(filtered))
+	keptText := make([]string, 0, len(filtered))
+	usedTokens := 0
+	for i := len(filtered) - 1; i >= 0; i-- {
+		text := extractPartsText(filtered[i].PartsJSON)
+		if text == "" {
+			continue
+		}
+		text = truncateRunes(text, groupHistoryEntryRunes)
+		cost := int(llm.EstimateTextTokens(text)) + 8
+		if usedTokens+cost > tokenBudget && len(kept) > 0 {
+			break
+		}
+		usedTokens += cost
+		kept = append(kept, filtered[i])
+		keptText = append(keptText, text)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	// Restore chronological order.
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+		keptText[i], keptText[j] = keptText[j], keptText[i]
+	}
+
+	senderIDs := make([]string, 0, len(kept))
+	for _, m := range kept {
 		if m.SenderType == domain.SenderTypeAgent && m.SenderAgentID != nil {
 			senderIDs = append(senderIDs, *m.SenderAgentID)
 		}
@@ -554,7 +615,7 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 	}
 	var b strings.Builder
 	b.WriteString("[群聊共享历史上下文]\n以下是本群最近的讨论记录，请结合其他专家的观点发表你的看法：\n")
-	for _, m := range filtered {
+	for i, m := range kept {
 		speaker := "用户"
 		if m.SenderType == domain.SenderTypeAgent && m.SenderAgentID != nil {
 			aid := *m.SenderAgentID
@@ -564,9 +625,8 @@ func (s *ChatService) buildGroupSharedHistory(ctx context.Context, conversationI
 				speaker = aid
 			}
 		}
-		text := extractPartsText(m.PartsJSON)
-		if text != "" {
-			b.WriteString(fmt.Sprintf("[%s]: %s\n", speaker, truncateRunes(text, 1600)))
+		if text := keptText[i]; text != "" {
+			b.WriteString(fmt.Sprintf("[%s]: %s\n", speaker, text))
 		}
 	}
 	return b.String()
@@ -701,7 +761,7 @@ func (s *ChatService) dispatchGroupConcurrent(
 				if dispatchCtx.Err() == nil {
 					if modMsg, modRun, err := s.createAgentPlaceholder(context.Background(), conv.ID, modAgent, modContextID, time.Millisecond); err == nil {
 						policy := parseGroupPolicy(conv.GroupPolicy)
-						freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
+						freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow, policy.ContextTokenBudget)
 						synthesisNote := "[群聊总控汇总阶段]\n以上受派专家已完成本轮分析，请你作为总控主持人直接基于上述群聊记录汇总核心结论、对发现项做严重度分级并给出最终决策与下一步建议（无需重复派发子任务）。"
 						if freshHistory != "" {
 							freshHistory = freshHistory + "\n\n" + synthesisNote
@@ -799,7 +859,7 @@ func (h *roundRobinPrepHandle) collectAndStop() string {
 	}
 	if rawText != "" {
 		b.WriteString("提前整理的初步分析与要点草稿：\n")
-		b.WriteString(truncateRunes(rawText, 2800))
+		b.WriteString(truncateRunes(rawText, roundRobinPrepDraftRunes))
 		b.WriteString("\n\n")
 	}
 	b.WriteString("请直接复用上述已提前完成的调研与要点（无需重复执行已获取的只读查证），并结合上方「群聊共享历史上下文」中前序成员刚刚发表的最新回答进行回应、补充或辩论，直接输出你的正式回答（不要提及“后台预研”等内部机制）。")
@@ -1055,7 +1115,7 @@ roundLoop:
 
 		// Launch implicit background pre-processing for waiting speakers (idx >= 1) while speaker 0
 		// begins visibly answering. No events are emitted to the UI during implicit prep.
-		roundBaseHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
+		roundBaseHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow, policy.ContextTokenBudget)
 		prepHandles := make([]*roundRobinPrepHandle, len(roundTargets))
 		for i := 1; i < len(roundTargets); i++ {
 			if roundMsgs[i] == nil {
@@ -1122,7 +1182,7 @@ roundLoop:
 			}
 
 			// Rebuild shared history before EACH speaker so they see the immediately preceding speaker's output.
-			freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
+			freshHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow, policy.ContextTokenBudget)
 			combinedContext := freshHistory
 			if prepNote != "" {
 				if combinedContext != "" {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/llm"
 	"github.com/a2a-think-tank/backend/internal/repository"
 	"github.com/a2aproject/a2a-go/a2a"
 	"gorm.io/gorm"
@@ -377,14 +378,24 @@ func (s *ChatService) ListMessagesAround(ctx context.Context, conversationID, ar
 	return page.Items, nil
 }
 
+const maxConversationContextMessages = 200
+
+// effectiveMaxContextTokens resolves the active token budget for conversation context assembly.
+func (s *ChatService) effectiveMaxContextTokens(ctx context.Context) int {
+	if s.memorySvc != nil {
+		if p := s.memorySvc.EffectiveContextPolicy(ctx); p.MaxContextTokens > 0 {
+			return p.MaxContextTokens
+		}
+	}
+	return domain.DefaultContextMaxTokens
+}
+
 // LoadDirectContextHistory hydrates recent persisted dialogue turns for a hosted direct agent
-// when its in-memory context cache is cold (e.g., after an app restart).
+// when its in-memory context cache is cold (e.g., after an app restart). The window is bounded
+// by the active token budget rather than a fixed message count; up to 200 messages are eligible.
 func (s *ChatService) LoadDirectContextHistory(ctx context.Context, conversationID, excludeMessageID string, maxMessages int) ([]domain.LLMMessage, error) {
 	if strings.TrimSpace(conversationID) == "" {
 		return nil, nil
-	}
-	if maxMessages <= 0 {
-		maxMessages = 40
 	}
 	var conv *domain.Conversation
 	if s.cache != nil {
@@ -402,63 +413,16 @@ func (s *ChatService) LoadDirectContextHistory(ctx context.Context, conversation
 	if conv.Type != domain.ConversationTypeDirect {
 		return nil, nil
 	}
-
-	page, err := s.ListMessagesPage(ctx, conversationID, MessagePageQuery{
-		Limit:  min(domain.MaxPageLimit, maxMessages+6),
-		Latest: true,
-	})
-	if err != nil || len(page.Items) == 0 {
-		return nil, err
-	}
-
-	msgs := page.Items
-	if conv.SummaryUptoMsgID != nil && *conv.SummaryUptoMsgID != "" {
-		for i, m := range msgs {
-			if m.ID == *conv.SummaryUptoMsgID {
-				msgs = msgs[i+1:]
-				break
-			}
-		}
-	}
-
-	out := make([]domain.LLMMessage, 0, len(msgs))
-	for _, m := range msgs {
-		if m.ID == excludeMessageID ||
-			m.Status == domain.MessageStatusStreaming ||
-			m.Status == domain.MessageStatusPending ||
-			m.Status == domain.MessageStatusFailed {
-			continue
-		}
-		text := strings.TrimSpace(extractPartsText(m.PartsJSON))
-		if text == "" {
-			continue
-		}
-		role := "user"
-		if m.SenderType == domain.SenderTypeAgent {
-			role = "assistant"
-		} else if m.SenderType == domain.SenderTypeSystem {
-			role = "system"
-		}
-		out = append(out, domain.LLMMessage{
-			Role:  role,
-			Parts: []domain.Part{{Kind: "text", Text: text}},
-		})
-	}
-	if len(out) > maxMessages {
-		out = out[len(out)-maxMessages:]
-	}
-	return out, nil
+	return s.collectConversationContextMessages(ctx, conv, excludeMessageID, maxMessages, 0, false)
 }
 
 // BuildConversationContext rebuilds the complete hosted-agent prompt context from SQLite:
-// the conversation's persisted RollingSummary followed by messages after SummaryUptoMsgID.
+// the conversation's persisted RollingSummary followed by messages after SummaryUptoMsgID,
+// bounded by the active token budget (300K by default) and up to 200 messages.
 // This is the single source of truth for hosted execution (no in-process transcript).
 func (s *ChatService) BuildConversationContext(ctx context.Context, conversationID, excludeMessageID string, maxMessages int) ([]domain.LLMMessage, error) {
 	if strings.TrimSpace(conversationID) == "" {
 		return nil, nil
-	}
-	if maxMessages <= 0 {
-		maxMessages = 40
 	}
 	conv, err := s.convRepo.GetByID(ctx, conversationID)
 	if err != nil {
@@ -467,71 +431,61 @@ func (s *ChatService) BuildConversationContext(ctx context.Context, conversation
 	if conv.Type != domain.ConversationTypeDirect {
 		return nil, nil
 	}
+	return s.collectConversationContextMessages(ctx, conv, excludeMessageID, maxMessages, 0, true)
+}
 
-	watermark := ""
+// BuildConversationContextWithBudget rebuilds hosted prompt context while honoring an explicit
+// MaxContextTokens budget resolved by the caller (e.g. hosted A2A server). A non-positive budget
+// falls back to the effective settings policy.
+func (s *ChatService) BuildConversationContextWithBudget(ctx context.Context, conversationID, excludeMessageID string, maxMessages, maxContextTokens int) ([]domain.LLMMessage, error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return nil, nil
+	}
+	conv, err := s.convRepo.GetByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv.Type != domain.ConversationTypeDirect {
+		return nil, nil
+	}
+	return s.collectConversationContextMessages(ctx, conv, excludeMessageID, maxMessages, maxContextTokens, true)
+}
+
+// collectConversationContextMessages loads the newest persisted messages after the rolling-summary
+// watermark and trims the oldest messages so that the estimated prompt tokens stay within the
+// active MaxContextTokens budget. The rolling summary (when requested) is always preserved.
+func (s *ChatService) collectConversationContextMessages(ctx context.Context, conv *domain.Conversation, excludeMessageID string, maxMessages, maxContextTokens int, includeSummary bool) ([]domain.LLMMessage, error) {
+	limit := maxMessages
+	if limit <= 0 {
+		limit = maxConversationContextMessages
+	}
+	if limit > maxConversationContextMessages {
+		limit = maxConversationContextMessages
+	}
+
+	// Fetch a small margin beyond the requested window so filtering excluded/streaming
+	// messages can still yield up to `limit` valid turns.
+	fetchLimit := limit + 10
+	if fetchLimit > maxConversationContextMessages {
+		fetchLimit = maxConversationContextMessages
+	}
+	latest, _, err := s.msgRepo.ListLatestByConversation(ctx, conv.ID, fetchLimit)
+	if err != nil {
+		return nil, err
+	}
+	msgs := latest
 	if conv.SummaryUptoMsgID != nil {
-		watermark = strings.TrimSpace(*conv.SummaryUptoMsgID)
-	}
-	windowSize := maxMessages + 10
-	if windowSize > domain.MaxPageLimit {
-		windowSize = domain.MaxPageLimit
+		if watermark := strings.TrimSpace(*conv.SummaryUptoMsgID); watermark != "" {
+			for i := range latest {
+				if latest[i].ID == watermark {
+					msgs = latest[i+1:]
+					break
+				}
+			}
+		}
 	}
 
-	// Prefer the newest window (served from the conversation cache when warm) so long
-	// conversations never hand the model the oldest 200 messages after the watermark.
-	var window []domain.Message
-	if s.cache != nil {
-		if page, ok := s.cache.GetLatestWindow(conversationID, windowSize); ok && page != nil {
-			window = page.Items
-		} else if _, err := s.warmConversationCache(ctx, conversationID); err == nil {
-			if page, ok := s.cache.GetLatestWindow(conversationID, windowSize); ok && page != nil {
-				window = page.Items
-			}
-		}
-	}
-	if window == nil {
-		latest, _, latestErr := s.msgRepo.ListLatestByConversation(ctx, conversationID, windowSize)
-		if latestErr != nil {
-			return nil, latestErr
-		}
-		window = latest
-	}
-
-	var msgs []domain.Message
-	if watermark != "" {
-		idx := -1
-		for i := range window {
-			if window[i].ID == watermark {
-				idx = i
-				break
-			}
-		}
-		if idx >= 0 {
-			msgs = window[idx+1:]
-		} else {
-			// Watermark fell out of the latest window: fall back to the post-watermark query,
-			// keeping only the newest maxMessages entries if it spans more than one page.
-			after, _, afterErr := s.msgRepo.ListAfterMessage(ctx, conversationID, watermark, domain.MaxPageLimit)
-			if afterErr != nil && !errors.Is(afterErr, repository.ErrNotFound) {
-				return nil, afterErr
-			}
-			if len(after) > windowSize {
-				after = after[len(after)-windowSize:]
-			}
-			msgs = after
-		}
-	} else {
-		msgs = window
-	}
-
-	out := make([]domain.LLMMessage, 0, len(msgs)+1)
-	if summary := strings.TrimSpace(conv.RollingSummary); summary != "" {
-		out = append(out, domain.LLMMessage{
-			Role:  "system",
-			Parts: []domain.Part{{Kind: "text", Text: "[早期对话摘要]\n" + summary}},
-		})
-	}
-	kept := 0
+	candidates := make([]domain.LLMMessage, 0, len(msgs))
 	for _, m := range msgs {
 		if m.ID == excludeMessageID ||
 			m.Status == domain.MessageStatusStreaming ||
@@ -549,24 +503,49 @@ func (s *ChatService) BuildConversationContext(ctx context.Context, conversation
 		} else if m.SenderType == domain.SenderTypeSystem {
 			role = "system"
 		}
-		out = append(out, domain.LLMMessage{
+		candidates = append(candidates, domain.LLMMessage{
 			Role:  role,
 			Parts: []domain.Part{{Kind: "text", Text: text}},
 		})
-		kept++
 	}
-	// Trim oldest non-summary messages to maxMessages while preserving the leading summary.
-	if kept > maxMessages {
-		start := len(out) - maxMessages
-		if len(out) > 0 && out[0].Role == "system" && strings.HasPrefix(out[0].Parts[0].Text, "[早期对话摘要]") {
-			trimmed := make([]domain.LLMMessage, 0, maxMessages+1)
-			trimmed = append(trimmed, out[0])
-			trimmed = append(trimmed, out[start:]...)
-			out = trimmed
-		} else {
-			out = out[start:]
+	if len(candidates) > limit {
+		candidates = candidates[len(candidates)-limit:]
+	}
+
+	budget := maxContextTokens
+	if budget <= 0 {
+		budget = s.effectiveMaxContextTokens(ctx)
+	}
+	var summaryMsg *domain.LLMMessage
+	usedTokens := 0
+	if includeSummary {
+		if summary := strings.TrimSpace(conv.RollingSummary); summary != "" {
+			msg := domain.LLMMessage{
+				Role:  "system",
+				Parts: []domain.Part{{Kind: "text", Text: "[早期对话摘要]\n" + summary}},
+			}
+			summaryMsg = &msg
+			usedTokens += int(llm.EstimateMessagesInputTokens("", []domain.LLMMessage{msg}))
 		}
 	}
+
+	// Keep the newest messages that fit the remaining budget; drop the oldest on overflow.
+	start := len(candidates)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		cost := int(llm.EstimateMessagesInputTokens("", []domain.LLMMessage{candidates[i]}))
+		if usedTokens+cost > budget && start < len(candidates) {
+			break
+		}
+		usedTokens += cost
+		start = i
+	}
+	kept := candidates[start:]
+
+	out := make([]domain.LLMMessage, 0, len(kept)+1)
+	if summaryMsg != nil {
+		out = append(out, *summaryMsg)
+	}
+	out = append(out, kept...)
 	return out, nil
 }
 

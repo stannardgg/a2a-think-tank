@@ -59,6 +59,7 @@ func setupValidationEnv(t *testing.T) *validationTestEnv {
 	llmProvider := llm.NewEinoProvider(settingRepo)
 	fileSvc := service.NewFileService(attRepo, diskStorage)
 	memorySvc := service.NewMemoryService(memRepo, convRepo, msgRepo, llmProvider)
+	memorySvc.SetSettingRepo(settingRepo)
 	chatSvc := service.NewChatService(agentSvc, convRepo, msgRepo, runRepo, fileSvc, memorySvc, a2aClient, hub)
 	harnessRunner := harness.NewRunner(harness.NewRegistry(), harness.NewApprovalManager(), execRepo, llmProvider, nil)
 	qaGov := service.NewQAGovernanceService(settingRepo, qaRunRepo, execRepo, agentSvc, a2aClient, hub, tmpDir)
@@ -269,12 +270,15 @@ func TestMessageTextLengthLimit(t *testing.T) {
 		t.Fatalf("create conversation: %v", err)
 	}
 
-	// 100k chars must be rejected with 400
-	w := doReq(env.router, http.MethodPost, "/api/v1/conversations/"+conv.ID+"/messages", map[string]any{
-		"text": strings.Repeat("a", 100000),
-	})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for 100k-char message, got %d: %s", w.Code, w.Body.String())
+	// 100k chars is within the raised 200k rune limit and must be accepted.
+	bigBody := `{"text":"` + strings.Repeat("a", 100000) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/conversations/"+conv.ID+"/messages", strings.NewReader(bigBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "192.0.2.1:1234"
+	w := httptest.NewRecorder()
+	env.router.ServeHTTP(w, req)
+	if w.Code == http.StatusBadRequest {
+		t.Fatalf("expected 100k-char message to be accepted under 200k limit, got 400: %s", w.Body.String())
 	}
 
 	// MaxMessageTextRunes + 1 must be rejected with 400
@@ -461,5 +465,75 @@ func TestBranchConversationFromMessage(t *testing.T) {
 	w = doReq(env.router, http.MethodPost, "/api/v1/conversations/"+group.ID+"/branch", map[string]any{"message_id": "msg_missing"})
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing msg, got %d", w.Code)
+	}
+}
+
+func TestSettingsContextBudgetDefaultsAndClamping(t *testing.T) {
+	env := setupValidationEnv(t)
+
+	getSettings := func() map[string]any {
+		w := doReq(env.router, http.MethodGet, "/api/v1/settings", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /settings expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode settings: %v", err)
+		}
+		return resp
+	}
+	asInt := func(m map[string]any, key string) int {
+		v, ok := m[key].(float64)
+		if !ok {
+			t.Fatalf("missing numeric key %s in %+v", key, m)
+		}
+		return int(v)
+	}
+
+	// Defaults must expose the 300K baseline.
+	def := getSettings()
+	if asInt(def, "context_max_tokens") != 300000 {
+		t.Fatalf("expected default context_max_tokens=300000, got %v", def["context_max_tokens"])
+	}
+	if asInt(def, "context_summary_threshold") != 160 || asInt(def, "context_char_threshold") != 500000 || asInt(def, "context_keep_recent_window") != 40 {
+		t.Fatalf("unexpected default context policy: %+v", def)
+	}
+
+	// Upper out-of-range values are clamped.
+	w := doReq(env.router, http.MethodPut, "/api/v1/settings", map[string]string{
+		"context_max_tokens":         "999999999",
+		"context_summary_threshold":  "5000",
+		"context_char_threshold":     "999999999",
+		"context_keep_recent_window": "9999",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /settings expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	hi := getSettings()
+	if asInt(hi, "context_max_tokens") != domain.MaxContextMaxTokens || asInt(hi, "context_summary_threshold") != 1000 ||
+		asInt(hi, "context_char_threshold") != domain.MaxContextMaxTokens || asInt(hi, "context_keep_recent_window") != 400 {
+		t.Fatalf("expected upper clamping, got %+v", hi)
+	}
+
+	// Lower out-of-range values are clamped.
+	w = doReq(env.router, http.MethodPut, "/api/v1/settings", map[string]string{
+		"context_max_tokens":         "1000",
+		"context_summary_threshold":  "1",
+		"context_char_threshold":     "0",
+		"context_keep_recent_window": "1",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /settings lower bounds expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	lo := getSettings()
+	if asInt(lo, "context_max_tokens") != domain.MinContextMaxTokens || asInt(lo, "context_summary_threshold") != 4 ||
+		asInt(lo, "context_char_threshold") != 2000 || asInt(lo, "context_keep_recent_window") != 2 {
+		t.Fatalf("expected lower clamping, got %+v", lo)
+	}
+
+	// Non-integer context values are rejected.
+	w = doReq(env.router, http.MethodPut, "/api/v1/settings", map[string]string{"context_max_tokens": "abc"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-integer context_max_tokens, got %d", w.Code)
 	}
 }

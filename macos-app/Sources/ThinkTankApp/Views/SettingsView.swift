@@ -6,9 +6,10 @@ final class SettingsUIState: ObservableObject {
     @Published var selectedTab: Int = 0
     @Published var isTestingConnection: Bool = false
     @Published var connectionResult: ConnectionTestResult?
-    @Published var draftSummaryThreshold: Int = 32
-    @Published var draftCharThreshold: Int = 48000
-    @Published var draftKeepRecentWindow: Int = 12
+    @Published var draftMaxContextTokens: Int = 300_000
+    @Published var draftSummaryThreshold: Int = 160
+    @Published var draftCharThreshold: Int = 500_000
+    @Published var draftKeepRecentWindow: Int = 40
     @Published var draftAgentWaitTimeoutSec: Int = 7200
     @Published var isSavingContextPolicy: Bool = false
 
@@ -288,15 +289,16 @@ struct SettingsView: View {
     }
 
     private var contextPolicyTab: some View {
-        let presets: [(title: String, msg: Int, chars: Int, keep: Int)] = [
-            ("紧凑", 16, 16000, 6),
-            ("均衡", 32, 48000, 12),
-            ("长窗口", 50, 100000, 18),
-            ("超长", 80, 200000, 24)
+        let presets: [(title: String, maxTokens: Int, msg: Int, chars: Int, keep: Int)] = [
+            ("紧凑 64K", 64_000, 40, 200_000, 10),
+            ("均衡 128K", 128_000, 80, 400_000, 20),
+            ("标准 300K", 300_000, 160, 500_000, 40),
+            ("超大 500K", 500_000, 300, 1_000_000, 60)
         ]
 
         let clampedKeep = min(ui.draftKeepRecentWindow, max(2, ui.draftSummaryThreshold - 1))
-        let hasChanges = ui.draftSummaryThreshold != vm.contextSummaryThreshold ||
+        let hasChanges = ui.draftMaxContextTokens != vm.contextMaxTokens ||
+            ui.draftSummaryThreshold != vm.contextSummaryThreshold ||
             ui.draftCharThreshold != vm.contextCharThreshold ||
             clampedKeep != vm.contextKeepRecentWindow ||
             ui.draftAgentWaitTimeoutSec != vm.agentWaitTimeoutSec
@@ -312,10 +314,12 @@ struct SettingsView: View {
                 Section("快速预设") {
                     HStack(spacing: 8) {
                         ForEach(presets, id: \.title) { p in
-                            let isSelected = ui.draftSummaryThreshold == p.msg &&
+                            let isSelected = ui.draftMaxContextTokens == p.maxTokens &&
+                                ui.draftSummaryThreshold == p.msg &&
                                 ui.draftCharThreshold == p.chars &&
                                 ui.draftKeepRecentWindow == p.keep
                             Button {
+                                ui.draftMaxContextTokens = p.maxTokens
                                 ui.draftSummaryThreshold = p.msg
                                 ui.draftCharThreshold = p.chars
                                 ui.draftKeepRecentWindow = p.keep
@@ -339,7 +343,17 @@ struct SettingsView: View {
                 }
 
                 Section("自动压缩阈值") {
-                    Stepper(value: $ui.draftSummaryThreshold, in: 4...200, step: 4) {
+                    Stepper(value: $ui.draftMaxContextTokens, in: 16_000...2_000_000, step: 16_000) {
+                        HStack {
+                            Text("上下文 Token 预算")
+                            Spacer()
+                            Text("\(ui.draftMaxContextTokens / 1000)k tok")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Stepper(value: $ui.draftSummaryThreshold, in: 4...1000, step: 4) {
                         HStack {
                             Text("自动压缩消息条数阈值")
                             Spacer()
@@ -349,7 +363,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    Stepper(value: $ui.draftCharThreshold, in: 2000...250000, step: 4000) {
+                    Stepper(value: $ui.draftCharThreshold, in: 2000...2_000_000, step: 4000) {
                         HStack {
                             Text("自动压缩字符预算上限")
                             Spacer()
@@ -359,7 +373,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    Stepper(value: $ui.draftKeepRecentWindow, in: 2...max(2, ui.draftSummaryThreshold - 1), step: 2) {
+                    Stepper(value: $ui.draftKeepRecentWindow, in: 2...max(2, min(400, ui.draftSummaryThreshold - 1)), step: 2) {
                         HStack {
                             Text("压缩后保留最近消息")
                             Spacer()
@@ -427,6 +441,7 @@ struct SettingsView: View {
                     ui.isSavingContextPolicy = true
                     Task {
                         _ = await vm.saveContextPolicy(
+                            maxContextTokens: ui.draftMaxContextTokens,
                             summaryThreshold: ui.draftSummaryThreshold,
                             charThreshold: ui.draftCharThreshold,
                             keepRecentWindow: clampedKeep,
@@ -829,6 +844,7 @@ struct SettingsView: View {
     }
 
     private func syncContextDrafts() {
+        ui.draftMaxContextTokens = vm.contextMaxTokens
         ui.draftSummaryThreshold = vm.contextSummaryThreshold
         ui.draftCharThreshold = vm.contextCharThreshold
         ui.draftKeepRecentWindow = vm.contextKeepRecentWindow

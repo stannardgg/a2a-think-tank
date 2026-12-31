@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -43,11 +44,30 @@ type CompactResult struct {
 }
 
 // ContextPolicy defines runtime thresholds controlling short-term context window compaction.
+// MaxContextTokens is the primary (token-based) budget; the count/char thresholds are kept
+// for backwards compatibility, and compaction triggers when ANY of them is exceeded.
 type ContextPolicy struct {
+	MaxContextTokens     int `json:"context_max_tokens"`
 	SummaryThreshold     int `json:"summary_threshold"`
 	SummaryCharThreshold int `json:"summary_char_threshold"`
 	KeepRecentWindow     int `json:"keep_recent_window"`
 }
+
+const (
+	defaultContextMaxTokens     = domain.DefaultContextMaxTokens
+	defaultSummaryThreshold     = 160
+	defaultSummaryCharThreshold = 500000
+	defaultKeepRecentWindow     = 40
+
+	minSummaryThreshold     = 4
+	maxSummaryThreshold     = 1000
+	minSummaryCharThreshold = 2000
+	maxSummaryCharThreshold = domain.MaxContextMaxTokens
+	minKeepRecentWindow     = 2
+	maxKeepRecentWindow     = 400
+	// maxCompactionScanMessages bounds how many uncompressed messages a compaction pass pulls.
+	maxCompactionScanMessages = 1000
+)
 
 // MemoryService manages both short-term rolling summaries and long-term memory extraction/recall.
 type MemoryService struct {
@@ -57,6 +77,7 @@ type MemoryService struct {
 	settingRepo domain.SettingRepository
 	llm         *llm.EinoProvider
 
+	MaxContextTokens     int // trigger rolling summary when uncompressed text exceeds this token budget
 	SummaryThreshold     int // trigger rolling summary when uncompressed messages exceed this count
 	SummaryCharThreshold int // trigger rolling summary when uncompressed text exceeds this rune count
 	KeepRecentWindow     int // number of most recent messages left uncompressed
@@ -69,31 +90,44 @@ func (s *MemoryService) SetSettingRepo(repo domain.SettingRepository) {
 // EffectiveContextPolicy resolves active context window thresholds from persisted settings, falling back to struct defaults.
 func (s *MemoryService) EffectiveContextPolicy(ctx context.Context) ContextPolicy {
 	p := ContextPolicy{
+		MaxContextTokens:     s.MaxContextTokens,
 		SummaryThreshold:     s.SummaryThreshold,
 		SummaryCharThreshold: s.SummaryCharThreshold,
 		KeepRecentWindow:     s.KeepRecentWindow,
 	}
+	if p.MaxContextTokens <= 0 {
+		p.MaxContextTokens = defaultContextMaxTokens
+	}
 	if p.SummaryThreshold <= 0 {
-		p.SummaryThreshold = 32
+		p.SummaryThreshold = defaultSummaryThreshold
 	}
 	if p.SummaryCharThreshold <= 0 {
-		p.SummaryCharThreshold = 48000
+		p.SummaryCharThreshold = defaultSummaryCharThreshold
 	}
 	if p.KeepRecentWindow <= 0 {
-		p.KeepRecentWindow = 12
+		p.KeepRecentWindow = defaultKeepRecentWindow
 	}
 	if s.settingRepo != nil {
 		if kv, err := s.settingRepo.GetAll(ctx); err == nil {
-			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_summary_threshold"])); err == nil && v >= 4 && v <= 200 {
+			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_max_tokens"])); err == nil && v >= domain.MinContextMaxTokens && v <= domain.MaxContextMaxTokens {
+				p.MaxContextTokens = v
+			}
+			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_summary_threshold"])); err == nil && v >= minSummaryThreshold && v <= maxSummaryThreshold {
 				p.SummaryThreshold = v
 			}
-			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_char_threshold"])); err == nil && v >= 2000 && v <= 250000 {
+			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_char_threshold"])); err == nil && v >= minSummaryCharThreshold && v <= maxSummaryCharThreshold {
 				p.SummaryCharThreshold = v
 			}
-			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_keep_recent_window"])); err == nil && v >= 2 && v <= 100 {
+			if v, err := strconv.Atoi(strings.TrimSpace(kv["context_keep_recent_window"])); err == nil && v >= minKeepRecentWindow && v <= maxKeepRecentWindow {
 				p.KeepRecentWindow = v
 			}
 		}
+	}
+	if p.MaxContextTokens < domain.MinContextMaxTokens {
+		p.MaxContextTokens = domain.MinContextMaxTokens
+	}
+	if p.MaxContextTokens > domain.MaxContextMaxTokens {
+		p.MaxContextTokens = domain.MaxContextMaxTokens
 	}
 	if p.KeepRecentWindow >= p.SummaryThreshold {
 		p.KeepRecentWindow = max(2, p.SummaryThreshold/2)
@@ -112,9 +146,10 @@ func NewMemoryService(
 		convRepo:             convRepo,
 		msgRepo:              msgRepo,
 		llm:                  llmProvider,
-		SummaryThreshold:     32,
-		SummaryCharThreshold: 48000,
-		KeepRecentWindow:     12,
+		MaxContextTokens:     defaultContextMaxTokens,
+		SummaryThreshold:     defaultSummaryThreshold,
+		SummaryCharThreshold: defaultSummaryCharThreshold,
+		KeepRecentWindow:     defaultKeepRecentWindow,
 	}
 }
 
@@ -242,29 +277,94 @@ func (s *MemoryService) ClearRollingSummary(ctx context.Context, conversationID 
 	return conv, nil
 }
 
+// listCompactionCandidates pulls up to maxCompactionScanMessages uncompressed messages in
+// ascending chronological order, paging past domain.MaxPageLimit so long conversations are
+// never clipped at a single page.
+func (s *MemoryService) listCompactionCandidates(ctx context.Context, conversationID, watermark string) ([]domain.Message, error) {
+	if watermark != "" {
+		msgs, err := s.listMessagesAfterPaged(ctx, conversationID, watermark, maxCompactionScanMessages)
+		if err == nil {
+			return msgs, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, err
+		}
+		// Watermark message no longer exists: fall through to the newest window.
+	}
+	return s.listLatestMessagesPaged(ctx, conversationID, maxCompactionScanMessages)
+}
+
+func (s *MemoryService) listMessagesAfterPaged(ctx context.Context, conversationID, afterID string, maxMessages int) ([]domain.Message, error) {
+	var all []domain.Message
+	cursor := afterID
+	for len(all) < maxMessages {
+		limit := domain.MaxPageLimit
+		if rem := maxMessages - len(all); rem < limit {
+			limit = rem
+		}
+		page, hasMore, err := s.msgRepo.ListAfterMessage(ctx, conversationID, cursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		all = append(all, page...)
+		cursor = page[len(page)-1].ID
+		if !hasMore || len(page) < limit {
+			break
+		}
+	}
+	return all, nil
+}
+
+func (s *MemoryService) listLatestMessagesPaged(ctx context.Context, conversationID string, maxMessages int) ([]domain.Message, error) {
+	limit := domain.MaxPageLimit
+	if maxMessages < limit {
+		limit = maxMessages
+	}
+	newest, hasOlder, err := s.msgRepo.ListLatestByConversation(ctx, conversationID, limit)
+	if err != nil {
+		return nil, err
+	}
+	all := newest
+	for hasOlder && len(all) < maxMessages {
+		olderLimit := domain.MaxPageLimit
+		if rem := maxMessages - len(all); rem < olderLimit {
+			olderLimit = rem
+		}
+		older, more, err := s.msgRepo.ListBeforeMessage(ctx, conversationID, all[0].ID, olderLimit)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				break
+			}
+			return nil, err
+		}
+		if len(older) == 0 {
+			break
+		}
+		all = append(older, all...)
+		hasOlder = more
+	}
+	if len(all) > maxMessages {
+		all = all[len(all)-maxMessages:]
+	}
+	return all, nil
+}
+
 func (s *MemoryService) compactContext(ctx context.Context, conversationID string, force bool) (*CompactResult, error) {
 	conv, err := s.convRepo.GetByID(ctx, conversationID)
 	if err != nil {
 		return nil, err
 	}
 	var uncompressed []domain.Message
-	if conv.SummaryUptoMsgID != nil && *conv.SummaryUptoMsgID != "" {
-		afterMsgs, _, err := s.msgRepo.ListAfterMessage(ctx, conversationID, *conv.SummaryUptoMsgID, domain.MaxPageLimit)
-		if err == nil {
-			uncompressed = afterMsgs
-		} else {
-			msgs, _, err := s.msgRepo.ListLatestByConversation(ctx, conversationID, domain.MaxPageLimit)
-			if err != nil {
-				return nil, err
-			}
-			uncompressed = msgs
-		}
-	} else {
-		msgs, _, err := s.msgRepo.ListLatestByConversation(ctx, conversationID, domain.MaxPageLimit)
-		if err != nil {
-			return nil, err
-		}
-		uncompressed = msgs
+	watermark := ""
+	if conv.SummaryUptoMsgID != nil {
+		watermark = strings.TrimSpace(*conv.SummaryUptoMsgID)
+	}
+	uncompressed, err = s.listCompactionCandidates(ctx, conversationID, watermark)
+	if err != nil {
+		return nil, err
 	}
 	if len(uncompressed) <= 2 {
 		return &CompactResult{
@@ -276,21 +376,27 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 
 	policy := s.EffectiveContextPolicy(ctx)
 
-	// Parse PartsJSON exactly once per message; rune counts and transcript text reuse the result.
+	// Parse PartsJSON exactly once per message; rune counts, token estimates and transcript text reuse the result.
 	texts := make([]string, len(uncompressed))
 	runeCounts := make([]int, len(uncompressed))
+	tokenCounts := make([]int, len(uncompressed))
 	totalRunes := 0
+	totalTokens := 0
 	for i, m := range uncompressed {
 		text := extractPartsText(m.PartsJSON)
 		texts[i] = text
 		n := utf8.RuneCountInString(text)
 		runeCounts[i] = n
 		totalRunes += n
+		tok := int(llm.EstimateTextTokens(text)) + 4
+		tokenCounts[i] = tok
+		totalTokens += tok
 	}
 
 	exceedsCount := policy.SummaryThreshold > 0 && len(uncompressed) >= policy.SummaryThreshold
 	exceedsChars := policy.SummaryCharThreshold > 0 && totalRunes >= policy.SummaryCharThreshold
-	if !force && !exceedsCount && !exceedsChars {
+	exceedsTokens := policy.MaxContextTokens > 0 && totalTokens >= policy.MaxContextTokens
+	if !force && !exceedsCount && !exceedsChars && !exceedsTokens {
 		return &CompactResult{
 			Compressed:       false,
 			RollingSummary:   conv.RollingSummary,
@@ -305,18 +411,24 @@ func (s *MemoryService) compactContext(ctx context.Context, conversationID strin
 	if keep >= len(uncompressed) {
 		keep = 2
 	}
-	// When triggered by character length, shrink kept window further if recent messages alone still exceed budget.
-	if (exceedsChars || force) && policy.SummaryCharThreshold > 0 {
-		// Sliding suffix sum: shrinking keep by one only subtracts the dropped message's rune count.
+	// When triggered by length/token budget, shrink kept window further if recent messages alone
+	// still exceed two-thirds of the active budget.
+	if exceedsChars || exceedsTokens || force {
 		recentRunes := 0
+		recentTokens := 0
 		for i := len(uncompressed) - keep; i < len(uncompressed); i++ {
 			recentRunes += runeCounts[i]
+			recentTokens += tokenCounts[i]
 		}
 		for keep > 2 {
-			if recentRunes <= policy.SummaryCharThreshold*2/3 {
+			overChars := policy.SummaryCharThreshold > 0 && recentRunes > policy.SummaryCharThreshold*2/3
+			overTokens := policy.MaxContextTokens > 0 && recentTokens > policy.MaxContextTokens*2/3
+			if !overChars && !overTokens {
 				break
 			}
-			recentRunes -= runeCounts[len(uncompressed)-keep]
+			idx := len(uncompressed) - keep
+			recentRunes -= runeCounts[idx]
+			recentTokens -= tokenCounts[idx]
 			keep--
 		}
 	}

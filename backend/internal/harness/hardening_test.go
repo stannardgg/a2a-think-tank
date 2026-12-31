@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,4 +178,41 @@ func strPtr(s string) *string { return &s }
 func quoteJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestHarnessContextBudgetScalesWithTokens(t *testing.T) {
+	if got := harnessContextRuneBudget(0); got != 360000 {
+		t.Fatalf("expected default 240K-token budget → 360000 rune-weight, got %d", got)
+	}
+	if got := harnessContextRuneBudget(300000); got != 450000 {
+		t.Fatalf("expected 300K-token budget → 450000 rune-weight, got %d", got)
+	}
+	if got := harnessSummaryTranscriptBudget(0); got != 180000 {
+		t.Fatalf("expected default transcript budget 180000 runes, got %d", got)
+	}
+	if got := harnessSummaryTranscriptBudget(120000); got != 90000 {
+		t.Fatalf("expected 120K-token transcript budget 90000 runes, got %d", got)
+	}
+
+	// A trace that would have exceeded the legacy 32K rune cap must survive under the new budget.
+	msgs := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.UserMessage("user"),
+	}
+	for i := 0; i < 8; i++ {
+		msgs = append(msgs, schema.ToolMessage(strings.Repeat("工具输出", 2000), fmt.Sprintf("call%d", i)))
+	}
+	msgs = append(msgs, schema.AssistantMessage("recent", nil))
+	compacted, saved := compactHarnessMessages(msgs, harnessContextRuneBudget(0))
+	if saved != 0 {
+		t.Fatalf("expected trace under new default budget to be preserved, saved=%d", saved)
+	}
+	if len(compacted) != len(msgs) {
+		t.Fatalf("expected message count preserved")
+	}
+	// The legacy 32K rune budget would still trigger compaction on the same trace.
+	_, legacySaved := compactHarnessMessages(msgs, 32000)
+	if legacySaved <= 0 {
+		t.Fatalf("expected legacy 32K budget to trim the same trace")
+	}
 }

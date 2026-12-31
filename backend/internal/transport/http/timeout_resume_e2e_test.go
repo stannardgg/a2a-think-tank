@@ -22,8 +22,8 @@ import (
 )
 
 type timeoutThenResumeLLM struct {
-	mu               sync.Mutex
-	calls            int
+	mu                 sync.Mutex
+	calls              int
 	receivedSysPrompts []string
 }
 
@@ -89,7 +89,7 @@ func TestHostedAgentSoftTimeoutFallbackAndContinueResumeE2E(t *testing.T) {
 	chatSvc := service.NewChatService(agentSvc, convRepo, msgRepo, runRepo, fileSvc, nil, inProcClient, pub)
 	chatSvc.SetCheckpointRepo(cpRepo)
 	chatSvc.SetSettingRepo(settingRepo)
-	hostedSrv.SetHistoryLoader(chatSvc.BuildConversationContext)
+	hostedSrv.SetHistoryLoader(chatSvc.BuildConversationContextWithBudget)
 	t.Cleanup(func() { chatSvc.Shutdown(context.Background()) })
 
 	router := NewRouter(Dependencies{
