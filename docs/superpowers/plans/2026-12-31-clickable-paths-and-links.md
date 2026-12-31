@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-31-clickable-paths-and-links-design.md`
 
+**Batch Docs (Chinese, self-contained per batch):** `docs/superpowers/specs/clickable-paths-and-links/00-INDEX.md` (`batch-01` .. `batch-05`)
+
 ## Global Constraints
 
 - Zero Go backend API or SQLite schema changes; zero new `SettingsView` UI toggles.
