@@ -195,6 +195,160 @@ func RejectDangerousIP(ip net.IP) error {
 	return nil
 }
 
+// RemoteURLPolicy controls which remote A2A / catalog endpoints may be contacted.
+// Local mode (default) permits loopback addresses for local debugging. Server mode
+// (THINKTANK_DEPLOY_MODE=server) rejects loopback, cloud metadata and link-local
+// addresses unless the resolved IP matches an explicit AllowedCIDRs entry.
+type RemoteURLPolicy struct {
+	AllowLoopback bool
+	AllowedCIDRs  []string
+	DeniedCIDRs   []string
+}
+
+// DefaultRemoteURLPolicy returns the local-mode policy (loopback allowed).
+func DefaultRemoteURLPolicy() RemoteURLPolicy {
+	return RemoteURLPolicy{AllowLoopback: true}
+}
+
+// RemoteURLPolicyFromEnv builds a policy from THINKTANK_DEPLOY_MODE,
+// THINKTANK_REMOTE_AGENT_ALLOWED_CIDRS and THINKTANK_REMOTE_AGENT_DENIED_CIDRS.
+func RemoteURLPolicyFromEnv() RemoteURLPolicy {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("THINKTANK_DEPLOY_MODE")))
+	return RemoteURLPolicy{
+		AllowLoopback: mode != "server",
+		AllowedCIDRs:  splitCIDRList(os.Getenv("THINKTANK_REMOTE_AGENT_ALLOWED_CIDRS")),
+		DeniedCIDRs:   splitCIDRList(os.Getenv("THINKTANK_REMOTE_AGENT_DENIED_CIDRS")),
+	}
+}
+
+func splitCIDRList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func parseCIDRList(list []string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(list))
+	for _, raw := range list {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if _, network, err := net.ParseCIDR(entry); err == nil {
+			out = append(out, network)
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			bits := 128
+			if ip.To4() != nil {
+				bits = 32
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return out
+}
+
+// CheckIP validates a resolved or literal IP against the policy.
+func (p RemoteURLPolicy) CheckIP(ip net.IP) error {
+	if ip == nil {
+		return fmt.Errorf("目标地址无效")
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return fmt.Errorf("目标解析地址 %s 属于禁止访问的保留网段", ip.String())
+	}
+	if v4 := ip.To4(); v4 != nil && v4.Equal(net.IPv4bcast) {
+		return fmt.Errorf("目标解析地址 %s 属于禁止访问的广播地址", ip.String())
+	}
+	if isCloudMetadataIP(ip) {
+		return fmt.Errorf("目标解析地址 %s 属于云元数据地址，禁止访问", ip.String())
+	}
+	for _, network := range parseCIDRList(p.DeniedCIDRs) {
+		if network.Contains(ip) {
+			return fmt.Errorf("目标解析地址 %s 命中拒绝访问网段 %s", ip.String(), network.String())
+		}
+	}
+	for _, network := range parseCIDRList(p.AllowedCIDRs) {
+		if network.Contains(ip) {
+			return nil
+		}
+	}
+	// Link-local / loopback are denied unless explicitly whitelisted above.
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("目标解析地址 %s 属于链路本地网段，未授权访问", ip.String())
+	}
+	if ip.IsLoopback() && !p.AllowLoopback {
+		return fmt.Errorf("目标解析地址 %s 属于回环地址，服务端模式禁止访问", ip.String())
+	}
+	return nil
+}
+
+// isCloudMetadataIP matches well-known cloud instance metadata endpoints that must
+// never be reachable through user supplied remote agent URLs, even with CIDR whitelists.
+func isCloudMetadataIP(ip net.IP) bool {
+	for _, raw := range []string{"169.254.169.254", "169.254.170.2", "fd00:ec2::254"} {
+		if ip.Equal(net.ParseIP(raw)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IPPolicy adapts the policy to the dial-time IPPolicy used by NewSafeTransport.
+func (p RemoteURLPolicy) IPPolicy() IPPolicy {
+	return func(ip net.IP) error { return p.CheckIP(ip) }
+}
+
+// ValidateURL checks scheme, host and literal IP / localhost hostname against the policy.
+func (p RemoteURLPolicy) ValidateURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("无效的 URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("仅支持 http 或 https 协议的远程 A2A 端点")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("远程 URL 缺少主机名")
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
+		if !p.AllowLoopback {
+			return fmt.Errorf("远程 URL 主机 %s 属于回环地址，服务端模式禁止访问", host)
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if err := p.CheckIP(ip); err != nil {
+			return fmt.Errorf("远程 URL 主机地址不被允许: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidateRemoteURLWithPolicy validates rawURL against an explicit RemoteURLPolicy.
+func ValidateRemoteURLWithPolicy(rawURL string, policy RemoteURLPolicy) error {
+	return policy.ValidateURL(rawURL)
+}
+
+// NewPolicyTransport builds a DNS-rebinding-safe transport that enforces the URL policy
+// on every resolved dial address.
+func NewPolicyTransport(base *http.Transport, policy RemoteURLPolicy) *http.Transport {
+	return NewSafeTransport(base, policy.IPPolicy())
+}
+
 // NewSafeTransport clones base (or http.DefaultTransport) and installs a DialContext that
 // validates every resolved IP before dialing that literal IP, preventing DNS rebinding / SSRF bypasses.
 func NewSafeTransport(base *http.Transport, check IPPolicy) *http.Transport {
@@ -210,6 +364,9 @@ func NewSafeTransport(base *http.Transport, check IPPolicy) *http.Transport {
 	if check == nil {
 		check = RejectDangerousIP
 	}
+	// Environment proxies would route dialing through a proxy IP and bypass the policy check
+	// on the actual target, so the safe transport always dials targets directly.
+	base.Proxy = nil
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)

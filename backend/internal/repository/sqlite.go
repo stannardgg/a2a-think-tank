@@ -185,6 +185,8 @@ func autoMigrate(db *gorm.DB) error {
 		&domain.ScheduledAgentTask{},
 		&domain.ScheduledAgentRun{},
 		&domain.ConclusionCard{},
+		&domain.RemoteAgentCatalogSource{},
+		&domain.RemoteAgentCatalogEntry{},
 	); err != nil {
 		return fmt.Errorf("auto migrate tables: %w", err)
 	}
@@ -236,6 +238,10 @@ var additionalIndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_tool_executions_attachment_id ON tool_executions (attachment_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_conclusion_cards_conv_created ON conclusion_cards (conversation_id, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_conclusion_cards_ws_conv ON conclusion_cards (workspace_id, conversation_id, created_at)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_entries_ws_source_slug ON remote_agent_catalog_entries (workspace_id, source_id, slug)`,
+	`CREATE INDEX IF NOT EXISTS idx_catalog_entries_ws_health ON remote_agent_catalog_entries (workspace_id, health_status)`,
+	`CREATE INDEX IF NOT EXISTS idx_catalog_entries_ws_category ON remote_agent_catalog_entries (workspace_id, category)`,
+	`CREATE INDEX IF NOT EXISTS idx_agents_catalog_entry ON agents (catalog_entry_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_created_at ON attachments (created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_tool_executions_conv_created ON tool_executions (conversation_id, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_token_usage_records_conv_created ON token_usage_records (conversation_id, created_at)`,

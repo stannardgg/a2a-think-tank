@@ -33,6 +33,8 @@ type CreateAgentInput struct {
 	EndpointURL   string                  `json:"endpoint_url"`
 	AuthHeader    string                  `json:"auth_header"`
 	InputModes    []string                `json:"input_modes"`
+	// CatalogEntryID links the created agent back to the catalog entry it was installed from.
+	CatalogEntryID string `json:"catalog_entry_id,omitempty"`
 }
 
 // UpdateAgentInput defines editable fields for an agent.
@@ -258,20 +260,21 @@ func (s *AgentService) Create(ctx context.Context, in CreateAgentInput) (*domain
 	}
 
 	agent := &domain.Agent{
-		ID:            id,
-		Type:          agentType,
-		Role:          role,
-		PresetKey:     strings.TrimSpace(in.PresetKey),
-		Name:          name,
-		Avatar:        avatar,
-		Description:   strings.TrimSpace(in.Description),
-		SystemPrompt:  in.SystemPrompt,
-		ModelProvider: strings.TrimSpace(in.ModelProvider),
-		ModelBaseURL:  strings.TrimSpace(in.ModelBaseURL),
-		ModelName:     strings.TrimSpace(in.ModelName),
-		ModelParams:   in.ModelParams,
-		EndpointURL:   strings.TrimSpace(in.EndpointURL),
-		Status:        domain.AgentStatusActive,
+		ID:             id,
+		Type:           agentType,
+		Role:           role,
+		PresetKey:      strings.TrimSpace(in.PresetKey),
+		Name:           name,
+		Avatar:         avatar,
+		Description:    strings.TrimSpace(in.Description),
+		SystemPrompt:   in.SystemPrompt,
+		ModelProvider:  strings.TrimSpace(in.ModelProvider),
+		ModelBaseURL:   strings.TrimSpace(in.ModelBaseURL),
+		ModelName:      strings.TrimSpace(in.ModelName),
+		ModelParams:    in.ModelParams,
+		EndpointURL:    strings.TrimSpace(in.EndpointURL),
+		CatalogEntryID: strings.TrimSpace(in.CatalogEntryID),
+		Status:         domain.AgentStatusActive,
 	}
 
 	if len(in.Skills) > 0 {

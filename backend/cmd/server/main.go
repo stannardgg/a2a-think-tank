@@ -108,6 +108,11 @@ func main() {
 		agentSvc, memorySvc, llmProvider, hub,
 	)
 	replaySvc := service.NewConversationReplayService(convRepo, msgRepo, runRepo, toolExecRepo, qaRunRepo, conclusionCardRepo, agentSvc)
+	catalogRepo := repository.NewCatalogRepo(db)
+	catalogSvc := service.NewCatalogService(catalogRepo, agentRepo, agentSvc, chatSvc, secretBox)
+	if err := catalogSvc.EnsureBuiltinSource(context.Background()); err != nil {
+		slog.Warn("seed builtin agent catalog failed", "error", err)
+	}
 	chatSvc.SetConclusionCardService(conclusionCardSvc)
 	chatSvc.SetUsageRecorder(tokenUsageSvc)
 	chatSvc.SetOnCancelConversation(func(conversationID string) {
@@ -151,6 +156,8 @@ func main() {
 		slog.Warn("seed default scheduled sandbox cleanup agent failed", "error", err)
 	}
 	schedDone := scheduledSvc.StartLoop(bgCtx)
+	// Periodic catalog manifest sync for enabled sources (interval checked per source).
+	catalogSvc.StartSyncLoop(bgCtx, time.Minute)
 
 	authToken := strings.TrimSpace(os.Getenv("THINKTANK_AUTH_TOKEN"))
 	if authToken == "" {
@@ -181,6 +188,7 @@ func main() {
 		GlobalSkillSvc:    globalSkillSvc,
 		ConclusionCardSvc: conclusionCardSvc,
 		ReplaySvc:         replaySvc,
+		CatalogSvc:        catalogSvc,
 		SettingRepo:       settingRepo,
 		SecretBox:         secretBox,
 		AuthToken:         authToken,

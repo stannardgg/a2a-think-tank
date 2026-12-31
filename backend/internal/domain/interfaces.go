@@ -17,6 +17,27 @@ type AgentRepository interface {
 	List(ctx context.Context, agentType *AgentType, status *AgentStatus) ([]Agent, error)
 	Update(ctx context.Context, agent *Agent) error
 	SoftDelete(ctx context.Context, id string) error
+	// FindByCatalogEntryID returns the active agent installed from the given catalog entry, if any.
+	FindByCatalogEntryID(ctx context.Context, catalogEntryID string) (*Agent, error)
+	// ListByCatalogEntryIDs batch-loads agents mapped to the given catalog entry IDs.
+	ListByCatalogEntryIDs(ctx context.Context, catalogEntryIDs []string) ([]Agent, error)
+}
+
+// CatalogRepository abstracts persistence for remote A2A agent catalog sources and entries.
+type CatalogRepository interface {
+	CreateSource(ctx context.Context, src *RemoteAgentCatalogSource) error
+	UpdateSource(ctx context.Context, src *RemoteAgentCatalogSource) error
+	GetSourceByID(ctx context.Context, id string) (*RemoteAgentCatalogSource, error)
+	ListSources(ctx context.Context, workspaceID string) ([]RemoteAgentCatalogSource, error)
+	DeleteSource(ctx context.Context, id string) error
+
+	CountEntriesBySource(ctx context.Context, sourceID string) (int64, error)
+	UpsertEntries(ctx context.Context, entries []*RemoteAgentCatalogEntry) (created int, updated int, err error)
+	ListEntries(ctx context.Context, filter CatalogEntryFilter) ([]RemoteAgentCatalogEntry, error)
+	GetEntryByID(ctx context.Context, id string) (*RemoteAgentCatalogEntry, error)
+	GetEntryBySourceSlug(ctx context.Context, workspaceID, sourceID, slug string) (*RemoteAgentCatalogEntry, error)
+	UpdateEntryProbe(ctx context.Context, id, healthStatus string, latencyMS int64, checkedAt time.Time, protocolVersion, cardURL, agentCardJSON string) error
+	DeleteEntriesBySource(ctx context.Context, sourceID string) (int64, error)
 }
 
 // ConversationRepository abstracts persistence for direct and group conversations.

@@ -79,6 +79,37 @@ func (r *AgentRepo) SoftDelete(ctx context.Context, id string) error {
 	return nil
 }
 
+// FindByCatalogEntryID returns the earliest active agent installed from the given catalog entry.
+func (r *AgentRepo) FindByCatalogEntryID(ctx context.Context, catalogEntryID string) (*domain.Agent, error) {
+	entryID := strings.TrimSpace(catalogEntryID)
+	if entryID == "" {
+		return nil, ErrNotFound
+	}
+	var agent domain.Agent
+	err := r.db.WithContext(ctx).
+		Where("catalog_entry_id = ?", entryID).
+		Order("created_at ASC").
+		First(&agent).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	return &agent, err
+}
+
+// ListByCatalogEntryIDs batch-loads active agents mapped to any of the given catalog entry IDs.
+func (r *AgentRepo) ListByCatalogEntryIDs(ctx context.Context, catalogEntryIDs []string) ([]domain.Agent, error) {
+	if len(catalogEntryIDs) == 0 {
+		return nil, nil
+	}
+	var agents []domain.Agent
+	if err := r.db.WithContext(ctx).
+		Where("catalog_entry_id IN ?", catalogEntryIDs).
+		Find(&agents).Error; err != nil {
+		return nil, err
+	}
+	return agents, nil
+}
+
 // ConversationRepo implements domain.ConversationRepository.
 type ConversationRepo struct {
 	db       *gorm.DB

@@ -35,6 +35,7 @@ type Dependencies struct {
 	GlobalSkillSvc    *service.GlobalSkillService
 	ConclusionCardSvc *service.ConclusionCardService
 	ReplaySvc         *service.ConversationReplayService
+	CatalogSvc        *service.CatalogService
 	SettingRepo       *repository.SettingRepo
 	SecretBox         *security.SecretBox
 	AuthToken         string
@@ -67,6 +68,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	registerSkills(v1, deps)
 	registerSettings(v1, deps)
 	registerConclusionCards(v1, deps)
+	registerCatalog(v1, deps)
 
 	return r
 }

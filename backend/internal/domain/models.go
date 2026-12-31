@@ -152,6 +152,7 @@ type Agent struct {
 	GlobalSkillsJSON     string           `gorm:"type:text" json:"global_skills_json,omitempty"`
 	GlobalSkills         []string         `gorm:"-" json:"global_skills,omitempty"`
 	AgentCardJSON        string           `gorm:"type:text" json:"agent_card_json"`
+	CatalogEntryID       string           `gorm:"type:text;index" json:"catalog_entry_id,omitempty"`
 	Status               AgentStatus      `gorm:"type:text;not null;default:active;index" json:"status"`
 	CreatedAt            time.Time        `json:"created_at"`
 	UpdatedAt            time.Time        `json:"updated_at"`
