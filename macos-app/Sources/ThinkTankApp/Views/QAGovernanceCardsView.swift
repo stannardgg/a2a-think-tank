@@ -2,6 +2,7 @@ import SwiftUI
 
 struct QAGovernanceEventsView: View {
     let events: [QAGovernanceEventModel]
+    var workingDir: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -52,17 +53,17 @@ struct QAGovernanceEventsView: View {
             }
 
             if let stageName = ev.stageName, !stageName.isEmpty {
-                Text(stageName)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: stageName, workingDir: workingDir))
                     .font(.caption)
                     .foregroundStyle(.primary)
             }
 
             if let reason = ev.reason, !reason.isEmpty {
-                Text(reason)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: reason, workingDir: workingDir))
                     .font(.caption)
                     .foregroundStyle(ev.eventType == "scope_blocked" || ev.eventType == "circuit_breaker_tripped" ? .red : .secondary)
             } else if let summary = ev.summary, !summary.isEmpty {
-                Text(summary)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: summary, workingDir: workingDir))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -115,6 +116,7 @@ final class QAFindingCardUIState: ObservableObject {
 
 struct QAFindingCardView: View {
     let finding: QAFindingModel
+    var workingDir: String? = nil
     @StateObject private var ui = QAFindingCardUIState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -174,7 +176,7 @@ struct QAFindingCardView: View {
             }
 
             if !finding.description.isEmpty {
-                Text(finding.description)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: finding.description, workingDir: workingDir))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(ui.isExpanded ? nil : 2)
@@ -212,7 +214,7 @@ struct QAFindingCardView: View {
                             Text("修复建议")
                                 .font(.caption.bold())
                                 .foregroundStyle(.secondary)
-                            Text(rec)
+                            Text(MessageRenderCache.shared.linkifiedPlainText(for: rec, workingDir: workingDir))
                                 .font(.caption)
                                 .textSelection(.enabled)
                         }
@@ -256,7 +258,7 @@ struct QAFindingCardView: View {
             }
 
             if let path = ev.artifactPath, !path.isEmpty {
-                Text("证据文件：\(path)")
+                (Text("证据文件：") + Text(MessageRenderCache.shared.linkifiedArtifactPath(path, workingDir: workingDir)))
                     .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
             }
@@ -266,19 +268,19 @@ struct QAFindingCardView: View {
                     .textSelection(.enabled)
             }
             if let req = ev.httpRequest, !req.isEmpty {
-                Text("请求：\(req)")
+                (Text("请求：") + Text(MessageRenderCache.shared.linkifiedPlainText(for: req, workingDir: workingDir)))
                     .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(3)
             }
             if let resp = ev.httpResponse, !resp.isEmpty {
-                Text("响应：\(resp)")
+                (Text("响应：") + Text(MessageRenderCache.shared.linkifiedPlainText(for: resp, workingDir: workingDir)))
                     .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(3)
             }
             if let script = ev.reproScript, !script.isEmpty {
-                Text("复现脚本：\(script)")
+                (Text("复现脚本：") + Text(MessageRenderCache.shared.linkifiedPlainText(for: script, workingDir: workingDir)))
                     .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(4)

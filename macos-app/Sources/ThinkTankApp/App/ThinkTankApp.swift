@@ -329,6 +329,7 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $vm.showQASuiteManager) {
             QASuiteView(vm: vm)
+                .conversationLinkHandler(vm: vm, hostSheetToastOverlay: true)
         }
         .sheet(isPresented: $vm.showScheduledAgentsSheet) {
             ScheduledAgentsView(vm: vm)
@@ -353,7 +354,10 @@ struct MainContentView: View {
                 }
             )
         }
+        .conversationLinkHandler(vm: vm)
     }
+
+    // MARK: - Sidebar
 
     private var sidebarView: some View {
         VStack(spacing: 0) {

@@ -379,7 +379,7 @@ struct QASuiteView: View {
                     .font(.system(.caption, design: .monospaced).bold())
 
                 if !run.targetURL.isEmpty {
-                    Text(run.targetURL)
+                    Text(MessageRenderCache.shared.linkifiedPlainText(for: run.targetURL, workingDir: nil))
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -402,7 +402,7 @@ struct QASuiteView: View {
             }
 
             if !run.summary.isEmpty {
-                Text(run.summary)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: run.summary, workingDir: nil))
                     .font(.caption)
                     .foregroundStyle(.primary)
             }

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ThinkTankLinkCore
 
 struct PendingApprovalItem: Identifiable, Equatable {
     let approvalID: String
@@ -14,6 +15,7 @@ struct PendingApprovalItem: Identifiable, Equatable {
 struct PendingApprovalDockView: View {
     let items: [PendingApprovalItem]
     let resolvingApprovalIDs: Set<String>
+    var workingDir: String? = nil
     let onApprove: (String) -> Void
     let onApproveSession: (String) -> Void
     let onReject: (String) -> Void
@@ -39,6 +41,7 @@ struct PendingApprovalDockView: View {
                         PendingApprovalRowView(
                             item: item,
                             isResolving: resolvingApprovalIDs.contains(item.approvalID),
+                            workingDir: workingDir,
                             onApprove: onApprove,
                             onApproveSession: onApproveSession,
                             onReject: onReject
@@ -64,6 +67,7 @@ private final class PendingApprovalRowUIState: ObservableObject {
 private struct PendingApprovalRowView: View {
     let item: PendingApprovalItem
     let isResolving: Bool
+    var workingDir: String? = nil
     let onApprove: (String) -> Void
     let onApproveSession: (String) -> Void
     let onReject: (String) -> Void
@@ -107,7 +111,7 @@ private struct PendingApprovalRowView: View {
                     }
 
                     if !item.event.summary.isEmpty {
-                        Text(item.event.summary)
+                        Text(MessageRenderCache.shared.linkifiedPlainText(for: item.event.summary, workingDir: workingDir))
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
@@ -144,7 +148,10 @@ private struct PendingApprovalRowView: View {
 
             if ui.showArguments && hasArguments {
                 ScrollView {
-                    Text(AppTheme.prettyFormatJSON(item.event.argumentsJSON))
+                    Text(MessageRenderCache.shared.linkifiedPlainText(
+                        for: AppTheme.prettyFormatJSON(item.event.argumentsJSON),
+                        workingDir: workingDir
+                    ))
                         .font(.system(size: 11.5, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -251,6 +258,7 @@ struct ToolEventCardView: View {
     let isResolving: Bool
     var isParentMessageActive: Bool = true
     var showInlineApprovalActions: Bool = false
+    var workingDir: String? = nil
     let onApprove: (String) -> Void
     let onApproveSession: (String) -> Void
     let onReject: (String) -> Void
@@ -295,7 +303,7 @@ struct ToolEventCardView: View {
                             .foregroundStyle(.tertiary)
                     }
                     if !event.summary.isEmpty {
-                        Text(event.summary)
+                        Text(MessageRenderCache.shared.linkifiedPlainText(for: event.summary, workingDir: workingDir))
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(shouldShowDetails ? 4 : 1)
@@ -438,7 +446,10 @@ struct ToolEventCardView: View {
                         Text("参数")
                             .font(.caption.bold())
                             .foregroundStyle(.secondary)
-                        Text(AppTheme.prettyFormatJSON(event.argumentsJSON))
+                        Text(MessageRenderCache.shared.linkifiedPlainText(
+                            for: AppTheme.prettyFormatJSON(event.argumentsJSON),
+                            workingDir: workingDir
+                        ))
                             .font(.system(size: 11.5, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(8)
@@ -451,7 +462,7 @@ struct ToolEventCardView: View {
                             .font(.caption.bold())
                             .foregroundStyle(.secondary)
                         ScrollView {
-                            Text(out)
+                            Text(MessageRenderCache.shared.linkifiedPlainText(for: out, workingDir: workingDir))
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -460,7 +471,7 @@ struct ToolEventCardView: View {
                         .padding(8)
                         .background(AppTheme.codeSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
                     } else if let err = event.error, !err.isEmpty, effectiveStatus != "awaiting_approval" {
-                        Text(err)
+                        Text(MessageRenderCache.shared.linkifiedPlainText(for: err, workingDir: workingDir))
                             .font(.caption)
                             .foregroundStyle(.red)
                     }

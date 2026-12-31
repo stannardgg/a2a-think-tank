@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ThinkTankLinkCore
 import UniformTypeIdentifiers
 
 @MainActor
@@ -91,6 +92,17 @@ struct ChatView: View {
 
     private var directAgent: AgentModel? {
         conversation.isGroup ? nil : vm.selectedAgent
+    }
+
+    /// Mirrors `workspaceBar` priority: conversation workingDir -> direct agent default -> user home.
+    private var effectiveWorkingDir: String {
+        if let custom = ConversationLinkDetector.normalizeWorkingDir(conversation.workingDir) {
+            return custom
+        }
+        if let agentDir = ConversationLinkDetector.normalizeWorkingDir(directAgent?.harnessConfig?.workingDir) {
+            return agentDir
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.path
     }
 
     private var isComposerDropTargeted: Bool {
@@ -189,6 +201,7 @@ struct ChatView: View {
                 PendingApprovalDockView(
                     items: pendingApprovals,
                     resolvingApprovalIDs: vm.resolvingApprovalIDs,
+                    workingDir: effectiveWorkingDir,
                     onApprove: { apprID in
                         Task { await vm.respondApproval(approvalID: apprID, decision: "approve") }
                     },
@@ -764,7 +777,7 @@ struct ChatView: View {
                                     Text("早期对话摘要（短期记忆压缩）")
                                         .font(.caption.bold())
                                         .foregroundStyle(.secondary)
-                                    Text(summary)
+                                    Text(MessageRenderCache.shared.linkifiedPlainText(for: summary, workingDir: effectiveWorkingDir))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
@@ -857,6 +870,7 @@ struct ChatView: View {
                                     isSummaryExpanded: vm.isMessageSummaryExpanded(msg.id),
                                     highlightQuery: vm.activeHighlightQuery,
                                     isSearchHighlighted: vm.highlightedMessageID == msg.id,
+                                    workingDir: effectiveWorkingDir,
                                     resolvingApprovalIDs: msgResolvingIDs,
                                     onApproveTool: { apprID in
                                         Task { await vm.respondApproval(approvalID: apprID, decision: "approve") }
@@ -2538,6 +2552,7 @@ struct MessageBubbleView: View, Equatable {
     let isSummaryExpanded: Bool
     let highlightQuery: String
     let isSearchHighlighted: Bool
+    let workingDir: String
     let resolvingApprovalIDs: Set<String>
     let onApproveTool: (String) -> Void
     let onApproveSessionTool: (String) -> Void
@@ -2580,6 +2595,7 @@ struct MessageBubbleView: View, Equatable {
             && lhs.isSummaryExpanded == rhs.isSummaryExpanded
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.isSearchHighlighted == rhs.isSearchHighlighted
+            && lhs.workingDir == rhs.workingDir
             && lhs.resolvingApprovalIDs == rhs.resolvingApprovalIDs
     }
 
@@ -3058,7 +3074,7 @@ struct MessageBubbleView: View, Equatable {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.primary)
                     if !tool.summary.isEmpty {
-                        Text(tool.summary)
+                        Text(MessageRenderCache.shared.linkifiedPlainText(for: tool.summary, workingDir: workingDir))
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -3085,7 +3101,7 @@ struct MessageBubbleView: View, Equatable {
                             Text("•")
                                 .font(.caption.bold())
                                 .foregroundStyle(summaryAccent)
-                            Text(point)
+                            Text(MessageRenderCache.shared.linkifiedPlainText(for: point, workingDir: workingDir))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -3097,7 +3113,7 @@ struct MessageBubbleView: View, Equatable {
                 .padding(.vertical, 7)
                 .background(AppTheme.codeSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
             } else if !summary.liveExcerpt.isEmpty {
-                Text(summary.liveExcerpt)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: summary.liveExcerpt, workingDir: workingDir))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
@@ -3223,7 +3239,7 @@ struct MessageBubbleView: View, Equatable {
                             Text("•")
                                 .font(.caption.bold())
                                 .foregroundStyle(summaryAccent)
-                            Text(point)
+                            Text(MessageRenderCache.shared.linkifiedPlainText(for: point, workingDir: workingDir))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -3232,7 +3248,7 @@ struct MessageBubbleView: View, Equatable {
                 }
                 .textSelection(.enabled)
             } else if !summary.headline.isEmpty {
-                Text(summary.headline)
+                Text(MessageRenderCache.shared.linkifiedPlainText(for: summary.headline, workingDir: workingDir))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3279,7 +3295,7 @@ struct MessageBubbleView: View, Equatable {
         }
 
         if !message.qaGovernanceEvents.isEmpty {
-            QAGovernanceEventsView(events: message.qaGovernanceEvents)
+            QAGovernanceEventsView(events: message.qaGovernanceEvents, workingDir: workingDir)
         }
 
         if !message.toolEvents.isEmpty {
@@ -3291,6 +3307,7 @@ struct MessageBubbleView: View, Equatable {
                         isResolving: toolEv.approvalID.map { resolvingApprovalIDs.contains($0) } ?? false,
                         isParentMessageActive: isActiveMsg,
                         showInlineApprovalActions: false,
+                        workingDir: workingDir,
                         onApprove: onApproveTool,
                         onApproveSession: onApproveSessionTool,
                         onReject: onRejectTool
@@ -3302,7 +3319,7 @@ struct MessageBubbleView: View, Equatable {
         if !message.qaFindings.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(message.qaFindings) { finding in
-                    QAFindingCardView(finding: finding)
+                    QAFindingCardView(finding: finding, workingDir: workingDir)
                 }
             }
         }
@@ -3318,7 +3335,8 @@ struct MessageBubbleView: View, Equatable {
                                 text: message.displayText,
                                 highlightQuery: highlightQuery,
                                 visibleBlockLimit: decodingVisibleBlockLimit,
-                                cacheKey: "\(message.id)#\(message.contentVersion)#\(message.displayText.utf8.count)"
+                                cacheKey: "\(message.id)#\(message.contentVersion)#\(message.displayText.utf8.count)",
+                                workingDir: workingDir
                             )
                             .equatable()
                         }
@@ -3327,7 +3345,7 @@ struct MessageBubbleView: View, Equatable {
                                 .font(.caption)
                                 .foregroundStyle(.red)
                                 .accessibilityHidden(true)
-                            Text(message.errorMessage ?? "执行失败")
+                            Text(MessageRenderCache.shared.linkifiedPlainText(for: message.errorMessage ?? "执行失败", workingDir: workingDir))
                                 .font(.callout)
                                 .foregroundStyle(.red)
                                 .textSelection(.enabled)
@@ -3364,7 +3382,8 @@ struct MessageBubbleView: View, Equatable {
                             text: message.displayText,
                             highlightQuery: highlightQuery,
                             visibleBlockLimit: decodingVisibleBlockLimit,
-                            cacheKey: "\(message.id)#\(message.contentVersion)#\(message.displayText.utf8.count)"
+                            cacheKey: "\(message.id)#\(message.contentVersion)#\(message.displayText.utf8.count)",
+                            workingDir: workingDir
                         )
                         .equatable()
 
