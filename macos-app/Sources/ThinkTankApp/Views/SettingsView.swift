@@ -81,6 +81,7 @@ struct SettingsView: View {
                 Text("上下文窗口策略").tag(1)
                 Text("缓存与清理").tag(2)
                 Text("界面与通知").tag(3)
+                Text("全局 Skills").tag(4)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -97,17 +98,21 @@ struct SettingsView: View {
                 contextPolicyTab
             } else if ui.selectedTab == 2 {
                 storageAndCacheTab
-            } else {
+            } else if ui.selectedTab == 3 {
                 appearanceAndNotificationTab
+            } else {
+                GlobalSkillsSettingsView(vm: vm)
             }
         }
         .padding(20)
-        .frame(minWidth: 520, idealWidth: 600, maxWidth: 680)
+        .frame(minWidth: 580, idealWidth: 660, maxWidth: 760)
         .onAppear {
             syncContextDrafts()
             notificationService.refreshAuthorizationStatus()
             if ui.selectedTab == 2 {
                 Task { await refreshStorageGC(syncDraft: true) }
+            } else if ui.selectedTab == 4 {
+                Task { await vm.refreshGlobalSkills() }
             }
         }
         .onChange(of: ui.selectedTab) { _, newTab in
@@ -115,6 +120,8 @@ struct SettingsView: View {
                 Task { await refreshStorageGC(syncDraft: !ui.hasSyncedGCPolicy) }
             } else if newTab == 3 {
                 notificationService.refreshAuthorizationStatus()
+            } else if newTab == 4 {
+                Task { await vm.refreshGlobalSkills() }
             }
         }
         .sheet(isPresented: $ui.showGlobalBackgroundSheet) {

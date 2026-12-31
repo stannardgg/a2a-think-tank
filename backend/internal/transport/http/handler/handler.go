@@ -32,7 +32,8 @@ type Dependencies struct {
 	StorageGCSvc      *service.StorageGCService
 	ScheduledAgentSvc *service.ScheduledAgentService
 	TokenUsageSvc     *service.TokenUsageService
-	SettingRepo   *repository.SettingRepo
+	GlobalSkillSvc    *service.GlobalSkillService
+	SettingRepo       *repository.SettingRepo
 	SecretBox     *security.SecretBox
 	AuthToken     string
 	Debug         bool
@@ -61,6 +62,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	registerStorageGC(v1, deps)
 	registerScheduler(v1, deps)
 	registerUsage(v1, deps)
+	registerSkills(v1, deps)
 	registerSettings(v1, deps)
 
 	return r

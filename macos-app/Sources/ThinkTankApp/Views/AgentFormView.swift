@@ -16,6 +16,7 @@ struct AgentFormSubmission: Sendable {
     let modelName: String
     let harnessConfig: HarnessConfigModel?
     let skills: [AgentSkillModel]?
+    let globalSkills: [String]?
     let endpointURL: String
     let authHeader: String
     let inputModes: [String]
@@ -45,6 +46,11 @@ final class AgentFormState: ObservableObject {
     @Published var newSkillID: String = ""
     @Published var newSkillName: String = ""
     @Published var newSkillDescription: String = ""
+
+    // Equipped Global Skills (SKILL.md packages from global skills directory)
+    @Published var selectedGlobalSkills: Set<String>
+    @Published var globalSkillSearchText: String = ""
+    @Published var showOnlySelectedGlobalSkills: Bool = false
 
     // Harness configuration fields
     @Published var harnessEnabled: Bool
@@ -78,6 +84,7 @@ final class AgentFormState: ObservableObject {
         self.description = agent?.description ?? ""
         self.systemPrompt = agent?.systemPrompt ?? ""
         self.skills = agent?.skills ?? []
+        self.selectedGlobalSkills = Set(agent?.globalSkills ?? [])
         if let agent {
             if !agent.modelProvider.isEmpty {
                 self.modelProvider = agent.modelProvider
@@ -134,6 +141,22 @@ final class AgentFormState: ObservableObject {
 
     func removeSkill(_ id: String) {
         skills.removeAll { $0.id == id }
+    }
+
+    func toggleGlobalSkill(_ id: String) {
+        if selectedGlobalSkills.contains(id) {
+            selectedGlobalSkills.remove(id)
+        } else {
+            selectedGlobalSkills.insert(id)
+        }
+    }
+
+    func selectGlobalSkills(_ ids: [String]) {
+        selectedGlobalSkills.formUnion(ids)
+    }
+
+    func clearGlobalSkills() {
+        selectedGlobalSkills.removeAll()
     }
 
     var builtInputModes: [String] {
@@ -204,6 +227,7 @@ final class AgentFormState: ObservableObject {
             modelName: modelProvider == "mock" ? "" : modelName,
             harnessConfig: harnessCfg,
             skills: agentType == "hosted" ? skills : nil,
+            globalSkills: agentType == "hosted" ? Array(selectedGlobalSkills).sorted() : nil,
             endpointURL: endpointURL,
             authHeader: authHeader,
             inputModes: builtInputModes
@@ -213,6 +237,8 @@ final class AgentFormState: ObservableObject {
 
 struct AgentFormView: View {
     @StateObject private var form: AgentFormState
+    let availableGlobalSkills: [GlobalSkillModel]
+    let onRefreshGlobalSkills: () -> Void
     let isSaving: Bool
     let errorMessage: String?
     let onDismissError: () -> Void
@@ -222,6 +248,8 @@ struct AgentFormView: View {
 
     init(
         agent: AgentModel?,
+        availableGlobalSkills: [GlobalSkillModel] = [],
+        onRefreshGlobalSkills: @escaping () -> Void = {},
         isSaving: Bool = false,
         errorMessage: String? = nil,
         onDismissError: @escaping () -> Void = {},
@@ -230,6 +258,8 @@ struct AgentFormView: View {
         onSave: @escaping (AgentFormSubmission) -> Void
     ) {
         _form = StateObject(wrappedValue: AgentFormState(agent: agent))
+        self.availableGlobalSkills = availableGlobalSkills
+        self.onRefreshGlobalSkills = onRefreshGlobalSkills
         self.isSaving = isSaving
         self.errorMessage = errorMessage
         self.onDismissError = onDismissError
@@ -269,7 +299,7 @@ struct AgentFormView: View {
                 Picker("", selection: $form.selectedTab) {
                     Text("基础与人设").tag(0)
                     Text("模型与 API").tag(1)
-                    Text("工具与技能 (\(form.skills.count))").tag(2)
+                    Text("工具与技能 (\(form.selectedGlobalSkills.count + form.skills.count))").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -310,7 +340,7 @@ struct AgentFormView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 540, idealWidth: 620, maxWidth: 700, minHeight: 480, idealHeight: 560, maxHeight: 700)
+        .frame(minWidth: 560, idealWidth: 640, maxWidth: 740, minHeight: 500, idealHeight: 620, maxHeight: 760)
     }
 
     // MARK: - Hosted Tab 0: Basic Info + Visual Avatar Grid + System Prompt
@@ -484,6 +514,10 @@ struct AgentFormView: View {
                 }
             }
 
+            Section("全局 Skills 装备（已选 \(form.selectedGlobalSkills.count) / \(availableGlobalSkills.count)）") {
+                globalSkillsSelectionSection
+            }
+
             Section("A2A 声明技能（用于主持人自动分诊与 Agent Card）") {
                 if !form.skills.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -536,6 +570,197 @@ struct AgentFormView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var filteredAvailableGlobalSkills: [GlobalSkillModel] {
+        let q = form.globalSkillSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return availableGlobalSkills.filter { sk in
+            if form.showOnlySelectedGlobalSkills && !form.selectedGlobalSkills.contains(sk.id) {
+                return false
+            }
+            guard !q.isEmpty else { return true }
+            return sk.id.lowercased().contains(q) ||
+                sk.name.lowercased().contains(q) ||
+                sk.description.lowercased().contains(q)
+        }
+    }
+
+    private var missingSelectedGlobalSkills: [String] {
+        let installedIDs = Set(availableGlobalSkills.map(\.id))
+        return form.selectedGlobalSkills.filter { !installedIDs.contains($0) }.sorted()
+    }
+
+    @ViewBuilder
+    private var globalSkillsSelectionSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: form.harnessEnabled ? "bolt.badge.checkmark" : "doc.text")
+                    .foregroundStyle(form.harnessEnabled ? Color.accentColor : .orange)
+                Text(
+                    form.harnessEnabled
+                        ? "渐进式按需加载：仅注入已选技能索引，对话中按需调用免审批只读工具加载完整 SKILL.md 与附属文档。"
+                        : "纯对话内联模式：已选技能的 SKILL.md 将按预算（24,000 字）直接注入 System Prompt；勾选多项时建议开启上方工具执行。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !missingSelectedGlobalSkills.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("以下已选技能在当前全局目录中未找到（可能已移除）：")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(missingSelectedGlobalSkills, id: \.self) { staleID in
+                                HStack(spacing: 4) {
+                                    Text(staleID)
+                                        .font(.system(.caption2, design: .monospaced))
+                                    Button {
+                                        form.toggleGlobalSkill(staleID)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("移除失效技能引用")
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索全局 Skills…", text: $form.globalSkillSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                    if !form.globalSkillSearchText.isEmpty {
+                        Button {
+                            form.globalSkillSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
+
+                Toggle("仅看已选", isOn: $form.showOnlySelectedGlobalSkills)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                Button("全选当前") {
+                    form.selectGlobalSkills(filteredAvailableGlobalSkills.map(\.id))
+                }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .mini))
+                .disabled(filteredAvailableGlobalSkills.isEmpty)
+
+                Button("清空") {
+                    form.clearGlobalSkills()
+                }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .mini))
+                .disabled(form.selectedGlobalSkills.isEmpty)
+
+                Button {
+                    onRefreshGlobalSkills()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .mini))
+                .help("重新扫描全局 Skills 目录")
+            }
+
+            if availableGlobalSkills.isEmpty {
+                Text("尚未扫描到已安装的全局 Skills，请先在「全局设置 → 全局 Skills」中确认目录或点击同步。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else if filteredAvailableGlobalSkills.isEmpty {
+                Text(form.showOnlySelectedGlobalSkills ? "尚未勾选任何全局 Skill。" : "未找到匹配的全局 Skill。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(filteredAvailableGlobalSkills) { sk in
+                            let isSelected = form.selectedGlobalSkills.contains(sk.id)
+                            Button {
+                                form.toggleGlobalSkill(sk.id)
+                            } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                        .padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(sk.name)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if sk.name.lowercased() != sk.id.lowercased() {
+                                                Text(sk.id)
+                                                    .font(.system(.caption2, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: AppTheme.Radius.xs))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            if sk.hasScripts {
+                                                Text("scripts")
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(.blue)
+                                            }
+                                            if sk.hasReferences {
+                                                Text("refs")
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(.purple)
+                                            }
+                                            Spacer()
+                                        }
+                                        if !sk.description.isEmpty {
+                                            Text(sk.description)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.08) : AppTheme.subtleFill.opacity(0.45),
+                                    in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppTheme.Radius.sm)
+                                        .strokeBorder(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(minHeight: 150, maxHeight: 230)
+            }
+        }
     }
 
     // MARK: - Remote Agent Form

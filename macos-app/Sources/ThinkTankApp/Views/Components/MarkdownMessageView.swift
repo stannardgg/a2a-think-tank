@@ -281,6 +281,15 @@ enum MarkdownInlineRenderer {
             result = AttributedString(text)
         }
 
+        // Style inline backtick code spans cleanly without mutating copyable text content.
+        for run in result.runs {
+            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                result[run.range].font = .system(.callout, design: .monospaced)
+                result[run.range].foregroundColor = AppTheme.Surface.inlineCodeFg
+                result[run.range].backgroundColor = AppTheme.Surface.inlineCodeBg
+            }
+        }
+
         let tokens = highlightQuery
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace })
@@ -306,6 +315,126 @@ enum MarkdownInlineRenderer {
     }
 }
 
+// MARK: - Lightweight Cached Code & Diagnostic Log Highlighter
+
+enum CodeSyntaxHighlighter {
+    private static let keywordRegex = try? NSRegularExpression(
+        pattern: #"\b(func|let|var|struct|enum|class|protocol|extension|import|return|if|else|for|while|switch|case|default|guard|defer|async|await|try|catch|throw|throws|private|public|internal|static|final|const|function|export|from|def|lambda|yield|package|type|interface|chan|go|select|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|ORDER|GROUP|LIMIT|true|false|null|nil|None|True|False)\b"#
+    )
+    private static let numberOrIPRegex = try? NSRegularExpression(
+        pattern: #"(?:(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?|::1(?:/\d{1,3})?|\b\d+(?:\.\d+)?\b)"#
+    )
+    private static let hostOrFlagRegex = try? NSRegularExpression(
+        pattern: #"(?:https?://[^\s"'`<>\]\)]+|\*\.[a-zA-Z0-9.-]+|\blocalhost\b|(?:^|(?<=\s))--?[a-zA-Z][a-zA-Z0-9-]*)"#
+    )
+    private static let labelPrefixRegex = try? NSRegularExpression(
+        pattern: #"(?m)^[\t ]*([^\s:\[\]{}"'][^:\n]{0,24})(?=[：:])"#
+    )
+    private static let stringRegex = try? NSRegularExpression(
+        pattern: #""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"#
+    )
+    private static let jsonKeyRegex = try? NSRegularExpression(
+        pattern: #"("(?:\\.|[^"\\\n])*")\s*:"#
+    )
+    private static let commentRegex = try? NSRegularExpression(
+        pattern: #"(?m)(?://[^\n]*$|(?<=^|\s)#[^\n]*$)"#
+    )
+
+    static func buildPlainAttributedString(code: String, highlightQuery: String) -> AttributedString {
+        var attributed = AttributedString(code)
+        attributed.foregroundColor = AppTheme.Syntax.plain
+        applySearchHighlight(to: &attributed, query: highlightQuery)
+        return attributed
+    }
+
+    static func highlight(code: String, language: String?, highlightQuery: String) -> AttributedString {
+        var attributed = AttributedString(code)
+        attributed.foregroundColor = AppTheme.Syntax.plain
+
+        let nsText = code as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let lang = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isPlainOrLog = lang.isEmpty || ["text", "plaintext", "txt", "log", "output", "console"].contains(lang)
+        let isKeyValueStyle = isPlainOrLog || ["yaml", "yml", "http", "ini", "toml"].contains(lang)
+
+        // 1. Key/label prefixes in logs, YAML, and key-value diagnostic output
+        if isKeyValueStyle {
+            apply(labelPrefixRegex, in: code, fullRange: fullRange, captureGroup: 1, color: AppTheme.Syntax.identifier, to: &attributed)
+        }
+
+        // 2. Numbers, IPv4, CIDR, and IPv6 addresses
+        apply(numberOrIPRegex, in: code, fullRange: fullRange, captureGroup: 0, color: AppTheme.Syntax.number, to: &attributed)
+
+        // 3. URLs, wildcard domains, localhost, and CLI flags
+        apply(hostOrFlagRegex, in: code, fullRange: fullRange, captureGroup: 0, color: AppTheme.Syntax.identifier, to: &attributed)
+
+        // 4. Programming language keywords (skip for plain prose/logs to avoid false highlights)
+        if !isPlainOrLog {
+            apply(keywordRegex, in: code, fullRange: fullRange, captureGroup: 0, color: AppTheme.Syntax.keyword, to: &attributed)
+        }
+
+        // 5. Quoted strings
+        apply(stringRegex, in: code, fullRange: fullRange, captureGroup: 0, color: AppTheme.Syntax.string, to: &attributed)
+
+        // 6. JSON property keys take identifier tone over generic string tone
+        apply(jsonKeyRegex, in: code, fullRange: fullRange, captureGroup: 1, color: AppTheme.Syntax.identifier, to: &attributed)
+
+        // 7. Line comments (highest syntax priority)
+        if !isPlainOrLog {
+            apply(commentRegex, in: code, fullRange: fullRange, captureGroup: 0, color: AppTheme.Syntax.comment, to: &attributed)
+        }
+
+        applySearchHighlight(to: &attributed, query: highlightQuery)
+        return attributed
+    }
+
+    private static func apply(
+        _ regex: NSRegularExpression?,
+        in source: String,
+        fullRange: NSRange,
+        captureGroup: Int,
+        color: Color,
+        to attributed: inout AttributedString
+    ) {
+        guard let regex else { return }
+        for match in regex.matches(in: source, options: [], range: fullRange) {
+            guard captureGroup < match.numberOfRanges else { continue }
+            let nsRange = match.range(at: captureGroup)
+            guard nsRange.location != NSNotFound,
+                  nsRange.length > 0,
+                  let swiftRange = Range(nsRange, in: source),
+                  let lower = AttributedString.Index(swiftRange.lowerBound, within: attributed),
+                  let upper = AttributedString.Index(swiftRange.upperBound, within: attributed) else {
+                continue
+            }
+            attributed[lower..<upper].foregroundColor = color
+        }
+    }
+
+    private static func applySearchHighlight(to attributed: inout AttributedString, query: String) {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return }
+
+        let highlightColor = Color.yellow.opacity(0.45)
+        for token in tokens {
+            var searchStart = attributed.startIndex
+            while searchStart < attributed.endIndex,
+                  let range = attributed[searchStart..<attributed.endIndex].range(
+                      of: token,
+                      options: [.caseInsensitive, .diacriticInsensitive]
+                  ) {
+                attributed[range].backgroundColor = highlightColor
+                attributed[range].foregroundColor = .primary
+                searchStart = range.upperBound
+            }
+        }
+    }
+}
+
 // MARK: - SwiftUI Markdown View
 
 struct MarkdownMessageView: View, Equatable {
@@ -313,6 +442,8 @@ struct MarkdownMessageView: View, Equatable {
     var highlightQuery: String = ""
     var visibleBlockLimit: Int? = nil
     var cacheKey: String? = nil
+
+    @ScaledMetric(relativeTo: .body) private var bodyFontSize: CGFloat = 14
 
     nonisolated static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
         guard lhs.text.utf8.count == rhs.text.utf8.count,
@@ -338,83 +469,122 @@ struct MarkdownMessageView: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(displayedBlocks.enumerated()), id: \.offset) { index, block in
-                blockView(block, isFirst: index == 0)
+        let rendered = displayedBlocks
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(rendered.enumerated()), id: \.offset) { index, block in
+                let prev: MarkdownBlock? = index > 0 ? rendered[index - 1] : nil
+                blockView(block)
+                    .padding(.top, index == 0 ? 0 : topSpacing(before: block, after: prev))
             }
         }
         .textSelection(.enabled)
     }
 
+    /// Context-aware vertical rhythm: tighter coupling between a heading or lead-in line and its
+    /// following list, and generous breathing room around code wells, tables, and new sections.
+    private func topSpacing(before block: MarkdownBlock, after previous: MarkdownBlock?) -> CGFloat {
+        switch block {
+        case .heading(let level, _):
+            return level <= 2 ? 18 : 14
+        case .thematicBreak:
+            return 14
+        case .codeBlock, .table:
+            if case .heading = previous { return 8 }
+            return 12
+        case .blockquote:
+            if case .heading = previous { return 8 }
+            return 12
+        case .unorderedList, .orderedList:
+            if case .heading = previous { return 6 }
+            if case .paragraph(let prevText) = previous {
+                let trimmed = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasSuffix("：") || trimmed.hasSuffix(":") {
+                    return 6
+                }
+            }
+            return 10
+        case .paragraph:
+            switch previous {
+            case .heading:
+                return 6
+            case .codeBlock, .table, .blockquote, .thematicBreak:
+                return 12
+            default:
+                return 10
+            }
+        }
+    }
+
     @ViewBuilder
-    private func blockView(_ block: MarkdownBlock, isFirst: Bool) -> some View {
+    private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let content):
             Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery))
                 .font(headingFont(for: level))
                 .foregroundStyle(.primary)
-                .padding(.top, isFirst ? 0 : 6)
-                .padding(.bottom, 1)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
 
         case .paragraph(let content):
             Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery))
-                .font(.body)
+                .font(.system(size: bodyFontSize))
                 .foregroundStyle(.primary)
-                .lineSpacing(3)
+                .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .codeBlock(let language, let code):
             MarkdownCodeBlockView(language: language, code: code, highlightQuery: highlightQuery)
 
         case .blockquote(let content):
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "quote.opening")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 3)
+            HStack(alignment: .top, spacing: 12) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.38))
+                    .frame(width: 2.5)
                     .accessibilityHidden(true)
                 Text(MarkdownInlineRenderer.attributedString(for: content, highlightQuery: highlightQuery))
-                    .font(.callout)
+                    .font(.system(size: max(12.5, bodyFontSize - 0.5)))
                     .foregroundStyle(.secondary)
-                    .lineSpacing(2)
+                    .lineSpacing(4.5)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: AppTheme.Radius.md))
-            .overlay(
-                RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                    .strokeBorder(AppTheme.subtleBorder, lineWidth: 0.75)
-            )
+            .padding(.vertical, 2)
+            .padding(.leading, 2)
 
         case .unorderedList(let items):
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text("•")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.68))
+                            .frame(width: 5, height: 5)
+                            .padding(.top, max(6, bodyFontSize * 0.52))
+                            .accessibilityHidden(true)
                         Text(MarkdownInlineRenderer.attributedString(for: item, highlightQuery: highlightQuery))
-                            .font(.body)
-                            .lineSpacing(2)
+                            .font(.system(size: bodyFontSize))
+                            .foregroundStyle(.primary)
+                            .lineSpacing(4.5)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
-            .padding(.leading, 2)
+            .padding(.leading, 4)
 
         case .orderedList(let items):
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 9) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    HStack(alignment: .firstTextBaseline, spacing: 9) {
                         Text("\(pair.0).")
-                            .font(.callout.monospacedDigit().weight(.medium))
+                            .font(.system(size: max(12, bodyFontSize - 1), weight: .semibold).monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 18, alignment: .trailing)
+                            .frame(minWidth: 20, alignment: .trailing)
                         Text(MarkdownInlineRenderer.attributedString(for: pair.1, highlightQuery: highlightQuery))
-                            .font(.body)
-                            .lineSpacing(2)
+                            .font(.system(size: bodyFontSize))
+                            .foregroundStyle(.primary)
+                            .lineSpacing(4.5)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -423,20 +593,32 @@ struct MarkdownMessageView: View, Equatable {
             MarkdownTableView(headers: headers, rows: rows, highlightQuery: highlightQuery)
 
         case .thematicBreak:
-            Divider()
-                .padding(.vertical, 4)
+            Rectangle()
+                .fill(AppTheme.Border.hairline)
+                .frame(height: 1)
         }
     }
 
     private func headingFont(for level: Int) -> Font {
         switch level {
-        case 1: return .title3.bold()
-        case 2: return .headline.bold()
-        case 3: return .subheadline.bold()
-        case 4: return .callout.bold()
-        case 5: return .footnote.bold()
-        default: return .caption.bold()
+        case 1: return .system(size: bodyFontSize + 4, weight: .bold)
+        case 2: return .system(size: bodyFontSize + 2, weight: .semibold)
+        case 3: return .system(size: bodyFontSize + 0.5, weight: .semibold)
+        case 4: return .system(size: bodyFontSize, weight: .semibold)
+        case 5: return .system(size: max(12, bodyFontSize - 1), weight: .semibold)
+        default: return .system(size: max(11.5, bodyFontSize - 1.5), weight: .semibold)
         }
+    }
+}
+
+@MainActor
+private final class CodeBlockUIState: ObservableObject {
+    @Published var isWrapped: Bool
+    @Published var isExpanded: Bool = false
+    @Published var isHovered: Bool = false
+
+    init(defaultWrapped: Bool) {
+        self.isWrapped = defaultWrapped
     }
 }
 
@@ -444,66 +626,242 @@ private struct MarkdownCodeBlockView: View {
     let language: String?
     let code: String
     let highlightQuery: String
+
     @StateObject private var copyUI = CopyFeedbackUIState()
+    @StateObject private var ui: CodeBlockUIState
+    @ScaledMetric(relativeTo: .body) private var codeFontSize: CGFloat = 12.5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let collapseLineThreshold = 26
+    private static let collapsedPreviewLines = 20
+
+    init(language: String?, code: String, highlightQuery: String) {
+        self.language = language
+        self.code = code
+        self.highlightQuery = highlightQuery
+        let normalized = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let defaultWrapped = normalized.isEmpty || ["text", "plaintext", "txt", "log", "output", "console"].contains(normalized)
+        _ui = StateObject(wrappedValue: CodeBlockUIState(defaultWrapped: defaultWrapped))
+    }
+
+    private var headerPresentation: (icon: String, label: String) {
+        let raw = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            return ("doc.plaintext", "文本")
+        }
+        switch raw.lowercased() {
+        case "text", "plaintext", "txt":
+            return ("doc.plaintext", "文本")
+        case "log", "output", "console", "stderr", "stdout":
+            return ("terminal", "输出")
+        case "bash", "sh", "zsh", "shell":
+            return ("terminal", "Shell")
+        case "json", "jsonc":
+            return ("curlybraces", "JSON")
+        case "yaml", "yml":
+            return ("list.bullet.indent", "YAML")
+        case "swift":
+            return ("chevron.left.forwardslash.chevron.right", "Swift")
+        case "go", "golang":
+            return ("chevron.left.forwardslash.chevron.right", "Go")
+        case "python", "py":
+            return ("chevron.left.forwardslash.chevron.right", "Python")
+        case "typescript", "ts", "tsx":
+            return ("chevron.left.forwardslash.chevron.right", "TypeScript")
+        case "javascript", "js", "jsx":
+            return ("chevron.left.forwardslash.chevron.right", "JavaScript")
+        case "sql":
+            return ("cylinder", "SQL")
+        case "html":
+            return ("chevron.left.forwardslash.chevron.right", "HTML")
+        case "css", "scss":
+            return ("paintbrush", "CSS")
+        case "rust", "rs":
+            return ("chevron.left.forwardslash.chevron.right", "Rust")
+        case "diff":
+            return ("plus.forwardslash.minus", "Diff")
+        case "markdown", "md":
+            return ("doc.richtext", "Markdown")
+        default:
+            return ("chevron.left.forwardslash.chevron.right", raw)
+        }
+    }
+
+    private var totalLineCount: Int {
+        code.reduce(into: 1) { count, ch in
+            if ch == "\n" { count += 1 }
+        }
+    }
+
+    private var canCollapse: Bool {
+        totalLineCount > Self.collapseLineThreshold
+    }
+
+    private var displayedCode: String {
+        guard canCollapse && !ui.isExpanded else { return code }
+        return code.split(separator: "\n", omittingEmptySubsequences: false)
+            .prefix(Self.collapsedPreviewLines)
+            .joined(separator: "\n")
+    }
 
     var body: some View {
+        let header = headerPresentation
+        let renderedCode = MessageRenderCache.shared.highlightedCode(
+            for: displayedCode,
+            language: language,
+            highlightQuery: highlightQuery
+        )
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text((language?.isEmpty == false) ? language! : "code")
-                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    Image(systemName: header.icon)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary.opacity(0.85))
+                        .accessibilityHidden(true)
+                    Text(header.label)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    if canCollapse {
+                        Text("· \(totalLineCount) 行")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
                 Spacer()
+
+                HStack(spacing: 2) {
+                    Button {
+                        withAnimation(AppTheme.Motion.state(reduceMotion: reduceMotion)) {
+                            ui.isWrapped.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.turn.down.left")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(
+                        InteractiveGhostButtonStyle(
+                            tint: ui.isWrapped ? .accentColor : .primary,
+                            horizontalPadding: 6,
+                            verticalPadding: 3,
+                            isActive: ui.isWrapped,
+                            activeFill: Color.accentColor.opacity(0.10)
+                        )
+                    )
+                    .accessibilityLabel(ui.isWrapped ? "取消自动换行" : "开启自动换行")
+                    .help(ui.isWrapped ? "切换为横向滚动" : "自动换行")
+
+                    Button {
+                        copyUI.triggerCopy(code)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copyUI.copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                                .contentTransition(.symbolEffect(.replace))
+                                .symbolEffect(.bounce, value: copyUI.copied)
+                            Text(copyUI.copied ? "已复制" : "复制")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                    }
+                    .buttonStyle(
+                        InteractiveGhostButtonStyle(
+                            tint: copyUI.copied ? .green : .primary,
+                            horizontalPadding: 7,
+                            verticalPadding: 3,
+                            isActive: copyUI.copied,
+                            activeFill: Color.green.opacity(0.12)
+                        )
+                    )
+                    .accessibilityLabel(copyUI.copied ? "已复制内容" : "复制内容")
+                    .help("复制此段内容")
+                }
+                .opacity((ui.isHovered || copyUI.copied) ? 1.0 : 0.72)
+                .animation(AppTheme.Motion.hover, value: ui.isHovered)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(AppTheme.Surface.codeHeader)
+
+            Rectangle()
+                .fill(AppTheme.Border.codeWell)
+                .frame(height: 0.75)
+
+            ZStack(alignment: .bottom) {
+                Group {
+                    if ui.isWrapped {
+                        Text(renderedCode)
+                            .font(.system(size: codeFontSize, design: .monospaced))
+                            .lineSpacing(4.5)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            Text(renderedCode)
+                                .font(.system(size: codeFontSize, design: .monospaced))
+                                .lineSpacing(4.5)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: true, vertical: true)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+
+                if canCollapse && !ui.isExpanded {
+                    LinearGradient(
+                        colors: [AppTheme.Surface.codeWell.opacity(0), AppTheme.Surface.codeWell],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 44)
+                    .allowsHitTesting(false)
+                }
+            }
+
+            if canCollapse {
+                Rectangle()
+                    .fill(AppTheme.Border.codeWell)
+                    .frame(height: 0.75)
+
                 Button {
-                    copyUI.triggerCopy(code)
+                    withAnimation(AppTheme.Motion.state(reduceMotion: reduceMotion)) {
+                        ui.isExpanded.toggle()
+                    }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: copyUI.copied ? "checkmark" : "doc.on.doc")
-                            .contentTransition(.symbolEffect(.replace))
-                            .symbolEffect(.bounce, value: copyUI.copied)
-                        Text(copyUI.copied ? "已复制" : "复制代码")
+                        Image(systemName: ui.isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(ui.isExpanded ? "收起代码" : "展开全部 \(totalLineCount) 行")
+                            .font(.system(size: 11.5, weight: .medium))
                     }
-                    .font(.caption)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(
                     InteractiveGhostButtonStyle(
-                        tint: copyUI.copied ? .green : .primary,
-                        horizontalPadding: 7,
-                        verticalPadding: 3,
-                        isActive: copyUI.copied,
-                        activeFill: Color.green.opacity(0.12)
+                        tint: .accentColor,
+                        cornerRadius: 0,
+                        horizontalPadding: 0,
+                        verticalPadding: 0
                     )
                 )
-                .accessibilityLabel(copyUI.copied ? "已复制代码块" : "复制代码块")
-                .help("复制此代码块")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.secondary.opacity(0.10))
-
-            Divider()
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                Group {
-                    if !highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(SearchTextHighlighter.highlightedAttributedString(code, query: highlightQuery))
-                    } else {
-                        Text(code)
-                    }
-                }
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppTheme.Surface.codeHeader.opacity(0.65))
             }
         }
-        .background(AppTheme.codeSurface)
-        .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.md))
+        .background(AppTheme.Surface.codeWell)
+        .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                .strokeBorder(AppTheme.subtleBorder, lineWidth: 0.85)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous)
+                .strokeBorder(AppTheme.Border.codeWell, lineWidth: 0.75)
         )
+        .onHover { hovering in
+            ui.isHovered = hovering
+        }
     }
 }
 
@@ -512,49 +870,55 @@ private struct MarkdownTableView: View {
     let rows: [[String]]
     let highlightQuery: String
 
+    @ScaledMetric(relativeTo: .body) private var cellFontSize: CGFloat = 12.5
+
     private var columnCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0)
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
+        ScrollView(.horizontal, showsIndicators: false) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(0..<columnCount, id: \.self) { col in
                         let cell = col < headers.count ? headers[col] : ""
                         Text(MarkdownInlineRenderer.attributedString(for: cell, highlightQuery: highlightQuery))
-                            .font(.caption.bold())
+                            .font(.system(size: cellFontSize, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .frame(minWidth: 72, maxWidth: 260, alignment: .leading)
+                            .lineSpacing(3)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minWidth: 76, maxWidth: 260, alignment: .leading)
                     }
                 }
-                .background(Color.secondary.opacity(0.12))
+                .background(AppTheme.Surface.codeHeader)
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                    Divider()
+                    Rectangle()
+                        .fill(AppTheme.Border.codeWell)
+                        .frame(height: 0.75)
                         .gridCellUnsizedAxes(.horizontal)
                     GridRow {
                         ForEach(0..<columnCount, id: \.self) { col in
                             let cell = col < row.count ? row[col] : ""
                             Text(MarkdownInlineRenderer.attributedString(for: cell, highlightQuery: highlightQuery))
-                                .font(.caption)
+                                .font(.system(size: cellFontSize))
                                 .foregroundStyle(.primary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minWidth: 72, maxWidth: 260, alignment: .leading)
+                                .lineSpacing(3)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .frame(minWidth: 76, maxWidth: 260, alignment: .leading)
                         }
                     }
-                    .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.secondary.opacity(0.04))
+                    .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
                 }
             }
         }
-        .background(AppTheme.codeSurface.opacity(0.8))
-        .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.md))
+        .background(AppTheme.Surface.codeWell)
+        .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                .strokeBorder(AppTheme.subtleBorder, lineWidth: 0.85)
+            RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous)
+                .strokeBorder(AppTheme.Border.codeWell, lineWidth: 0.75)
         )
     }
 }

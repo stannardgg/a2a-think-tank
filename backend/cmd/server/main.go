@@ -89,9 +89,12 @@ func main() {
 	harness.WarmShellEnvAsync()
 	approvalMgr := harness.NewApprovalManager()
 	harnessRunner := harness.NewRunner(harnessRegistry, approvalMgr, toolExecRepo, llmProvider, fileSvc.Upload)
+	globalSkillSvc := service.NewGlobalSkillService(cfg.SkillsDir, settingRepo)
+	harnessRunner.SetSkillProvider(globalSkillSvc)
 	qaGovernance := service.NewQAGovernanceService(settingRepo, qaRunRepo, toolExecRepo, agentSvc, a2aClient, hub, cfg.QASandboxesDir())
 	harnessRunner.SetA2ABridge(service.NewA2AHarnessBridge(agentSvc, a2aClient, qaGovernance))
 	hostedSrv := hosted.NewServer(agentSvc, llmProvider, harnessRunner)
+	hostedSrv.SetSkillProvider(globalSkillSvc)
 	chatSvc := service.NewChatService(agentSvc, convRepo, msgRepo, runRepo, fileSvc, memorySvc, a2aClient, hub)
 	chatSvc.SetCheckpointRepo(checkpointRepo)
 	chatSvc.SetSettingRepo(settingRepo)
@@ -165,7 +168,8 @@ func main() {
 		StorageGCSvc:      storageGCSvc,
 		ScheduledAgentSvc: scheduledSvc,
 		TokenUsageSvc:     tokenUsageSvc,
-		SettingRepo:   settingRepo,
+		GlobalSkillSvc:    globalSkillSvc,
+		SettingRepo:       settingRepo,
 		SecretBox:     secretBox,
 		AuthToken:     authToken,
 		Debug:         cfg.Debug,

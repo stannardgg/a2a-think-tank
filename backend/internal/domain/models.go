@@ -142,6 +142,8 @@ type Agent struct {
 	HarnessConfig        *HarnessConfig   `gorm:"-" json:"harness_config,omitempty"`
 	SkillsJSON           string           `gorm:"type:text" json:"skills_json,omitempty"`
 	Skills               []AgentSkillSpec `gorm:"-" json:"skills,omitempty"`
+	GlobalSkillsJSON     string           `gorm:"type:text" json:"global_skills_json,omitempty"`
+	GlobalSkills         []string         `gorm:"-" json:"global_skills,omitempty"`
 	AgentCardJSON        string           `gorm:"type:text" json:"agent_card_json"`
 	Status               AgentStatus      `gorm:"type:text;not null;default:active;index" json:"status"`
 	CreatedAt            time.Time        `json:"created_at"`

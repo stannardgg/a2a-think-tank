@@ -14,6 +14,7 @@ private struct CreateAgentRequest: Encodable {
     let modelName: String
     let harnessConfig: HarnessConfigModel?
     let skills: [AgentSkillModel]?
+    let globalSkills: [String]?
     let endpointURL: String
     let authHeader: String
     let inputModes: [String]
@@ -26,6 +27,7 @@ private struct CreateAgentRequest: Encodable {
         case modelAPIKey = "model_api_key"
         case modelName = "model_name"
         case harnessConfig = "harness_config"
+        case globalSkills = "global_skills"
         case endpointURL = "endpoint_url"
         case authHeader = "auth_header"
         case inputModes = "input_modes"
@@ -45,6 +47,7 @@ private struct UpdateAgentRequest: Encodable {
     let modelName: String
     let harnessConfig: HarnessConfigModel?
     let skills: [AgentSkillModel]?
+    let globalSkills: [String]?
     let authHeader: String
     let inputModes: [String]
 
@@ -57,8 +60,28 @@ private struct UpdateAgentRequest: Encodable {
         case clearModelAPIKey = "clear_model_api_key"
         case modelName = "model_name"
         case harnessConfig = "harness_config"
+        case globalSkills = "global_skills"
         case authHeader = "auth_header"
         case inputModes = "input_modes"
+    }
+}
+
+private struct UpdateGlobalSkillsConfigRequest: Encodable {
+    let skillsDir: String
+
+    enum CodingKeys: String, CodingKey {
+        case skillsDir = "skills_dir"
+    }
+}
+
+private struct SyncGlobalSkillsRequest: Encodable {
+    let sourceDir: String
+    let overwrite: Bool
+    let exclude: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case overwrite, exclude
+        case sourceDir = "source_dir"
     }
 }
 
@@ -224,6 +247,7 @@ final class APIClient: Sendable {
         modelName: String,
         harnessConfig: HarnessConfigModel? = nil,
         skills: [AgentSkillModel]? = nil,
+        globalSkills: [String]? = nil,
         endpointURL: String = "",
         authHeader: String = "",
         inputModes: [String]
@@ -241,6 +265,7 @@ final class APIClient: Sendable {
             modelName: modelName,
             harnessConfig: harnessConfig,
             skills: skills,
+            globalSkills: globalSkills,
             endpointURL: endpointURL,
             authHeader: authHeader,
             inputModes: inputModes
@@ -262,6 +287,7 @@ final class APIClient: Sendable {
         modelName: String,
         harnessConfig: HarnessConfigModel? = nil,
         skills: [AgentSkillModel]? = nil,
+        globalSkills: [String]? = nil,
         authHeader: String = "",
         inputModes: [String]
     ) async throws -> AgentModel {
@@ -278,6 +304,7 @@ final class APIClient: Sendable {
             modelName: modelName,
             harnessConfig: harnessConfig,
             skills: skills,
+            globalSkills: globalSkills,
             authHeader: authHeader,
             inputModes: inputModes
         )
@@ -800,6 +827,33 @@ final class APIClient: Sendable {
             body: Optional<String>.none
         )
         return resp.items
+    }
+
+    // MARK: - Global Skills
+
+    func listGlobalSkills() async throws -> GlobalSkillsListResponse {
+        try await request("GET", path: "skills", body: Optional<String>.none)
+    }
+
+    func refreshGlobalSkills() async throws -> GlobalSkillsListResponse {
+        try await request("POST", path: "skills/refresh", body: Optional<String>.none)
+    }
+
+    func getGlobalSkillDetail(id: String) async throws -> GlobalSkillDetailModel {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return try await request("GET", path: "skills/\(encoded)", body: Optional<String>.none)
+    }
+
+    func updateGlobalSkillsDir(_ skillsDir: String) async throws -> GlobalSkillsListResponse {
+        try await request("PUT", path: "skills/config", body: UpdateGlobalSkillsConfigRequest(skillsDir: skillsDir))
+    }
+
+    func syncGlobalSkills(sourceDir: String = "", overwrite: Bool = false, exclude: [String] = ["design-taste-frontend"]) async throws -> GlobalSkillsSyncResponse {
+        try await request(
+            "POST",
+            path: "skills/sync",
+            body: SyncGlobalSkillsRequest(sourceDir: sourceDir, overwrite: overwrite, exclude: exclude)
+        )
     }
 
     // MARK: - Token Usage Analytics

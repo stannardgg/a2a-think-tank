@@ -21,6 +21,7 @@ final class MessageRenderCache: @unchecked Sendable {
 
     private let markdownBlocksCache = NSCache<NSString, Box<[MarkdownBlock]>>()
     private let inlineAttributedCache = NSCache<NSString, Box<AttributedString>>()
+    private let codeHighlightCache = NSCache<NSString, Box<AttributedString>>()
     private let summaryCache = NSCache<NSString, Box<AgentMessageSummary>>()
 
     private init() {
@@ -29,6 +30,9 @@ final class MessageRenderCache: @unchecked Sendable {
 
         inlineAttributedCache.countLimit = 2500
         inlineAttributedCache.totalCostLimit = 16 * 1024 * 1024
+
+        codeHighlightCache.countLimit = 600
+        codeHighlightCache.totalCostLimit = 12 * 1024 * 1024
 
         summaryCache.countLimit = 1000
         summaryCache.totalCostLimit = 8 * 1024 * 1024
@@ -64,6 +68,20 @@ final class MessageRenderCache: @unchecked Sendable {
         return built
     }
 
+    func highlightedCode(for code: String, language: String?, highlightQuery: String) -> AttributedString {
+        guard code.utf8.count <= 24_576 else {
+            return CodeSyntaxHighlighter.buildPlainAttributedString(code: code, highlightQuery: highlightQuery)
+        }
+        let langKey = (language ?? "").lowercased()
+        let key = Self.contentFingerprintKey(prefix: "cd", text: code, extra: "\(langKey)|\(highlightQuery)")
+        if let cached = codeHighlightCache.object(forKey: key) {
+            return cached.value
+        }
+        let built = CodeSyntaxHighlighter.highlight(code: code, language: language, highlightQuery: highlightQuery)
+        codeHighlightCache.setObject(Box(built), forKey: key, cost: max(1, code.utf8.count))
+        return built
+    }
+
     func summary(for message: MessageModel) -> AgentMessageSummary {
         let key = "\(message.id)#\(message.contentVersion)#\(message.status)#\(message.displayText.utf8.count)" as NSString
         if let cached = summaryCache.object(forKey: key) {
@@ -77,6 +95,7 @@ final class MessageRenderCache: @unchecked Sendable {
     func clearAll() {
         markdownBlocksCache.removeAllObjects()
         inlineAttributedCache.removeAllObjects()
+        codeHighlightCache.removeAllObjects()
         summaryCache.removeAllObjects()
     }
 

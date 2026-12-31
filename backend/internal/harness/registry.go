@@ -22,6 +22,7 @@ func NewRegistry() *Registry {
 	all = append(all, a2aTools()...)
 	all = append(all, qaTools()...)
 	all = append(all, maintenanceTools()...)
+	all = append(all, skillsTools()...)
 
 	byKey := make(map[string]*ToolSpec, len(all))
 	for _, t := range all {

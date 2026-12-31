@@ -100,6 +100,16 @@ func EvaluateSafetyWithContext(spec *ToolSpec, argsJSON string, policy domain.Ha
 		}
 	}
 
+	// Equipped global skill read tools are strictly read-only within user-authorized skill dirs
+	// and never require interactive approval prompts (even under always_ask or QA TestContext).
+	if spec.Group == ToolGroupSkills {
+		return SafetyDecision{
+			Allowed:          true,
+			RequiresApproval: false,
+			EffectiveRisk:    RiskRead,
+		}
+	}
+
 	effectiveRisk := spec.BaseRisk
 
 	// Inspect command/script payloads for hard-blocked or critical operations.

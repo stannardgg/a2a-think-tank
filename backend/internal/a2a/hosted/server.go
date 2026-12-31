@@ -47,11 +47,17 @@ type hostedHistoryCacheEntry struct {
 	lastAccess time.Time
 }
 
+// SkillPromptProvider formats inline skill instructions for non-Harness hosted agents.
+type SkillPromptProvider interface {
+	BuildInlinePrompt(ctx context.Context, enabledSkillIDs []string, maxRunes int) string
+}
+
 // Server dynamically serves A2A AgentCard and JSON-RPC endpoints for hosted agents.
 type Server struct {
 	agentSvc      *service.AgentService
 	llm           domain.LLMProvider
 	harnessRunner *harness.Runner
+	skillProvider SkillPromptProvider
 	historyLoader HistoryLoader
 
 	authToken       string
@@ -86,6 +92,13 @@ func NewServer(agentSvc *service.AgentService, llm domain.LLMProvider, harnessRu
 func (s *Server) SetHistoryLoader(loader HistoryLoader) {
 	s.mu.Lock()
 	s.historyLoader = loader
+	s.mu.Unlock()
+}
+
+// SetSkillProvider configures inline skill prompt injection for plain-chat (non-Harness) hosted agents.
+func (s *Server) SetSkillProvider(provider SkillPromptProvider) {
+	s.mu.Lock()
+	s.skillProvider = provider
 	s.mu.Unlock()
 }
 
@@ -607,6 +620,17 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 		}
 	}
 	if disableHarness || agent.HarnessConfig == nil || !agent.HarnessConfig.Enabled || e.server.harnessRunner == nil {
+		e.server.mu.Lock()
+		skillProvider := e.server.skillProvider
+		e.server.mu.Unlock()
+		if skillProvider != nil && len(agent.GlobalSkills) > 0 {
+			if skillSection := skillProvider.BuildInlinePrompt(execCtx, agent.GlobalSkills, service.DefaultInlineSkillPromptRunes); skillSection != "" {
+				if systemPrompt != "" {
+					systemPrompt += "\n\n"
+				}
+				systemPrompt += skillSection
+			}
+		}
 		if convWorkingDir != "" {
 			if systemPrompt != "" {
 				systemPrompt += "\n\n"

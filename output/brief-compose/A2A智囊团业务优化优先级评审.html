@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>A2A 智囊团业务优化方向与优先级评审</title>
+<meta name="docx-page-size" content="A4">
+<style>
+  @page {
+    margin: 2.2cm 2.2cm 2.2cm 2.2cm;
+  }
+  body {
+    font-family: "Songti SC", "SimSun", serif;
+    font-size: 12pt;
+    color: #1a1a1a;
+    line-height: 1.7;
+  }
+  h1 {
+    font-family: "Heiti SC", "SimHei", sans-serif;
+    font-size: 20pt;
+    color: #0f2b46;
+    margin: 0 0 6pt 0;
+    text-align: center;
+  }
+  p.subtitle {
+    font-size: 10.5pt;
+    color: #6b7280;
+    text-align: center;
+    margin: 0 0 18pt 0;
+  }
+  h2 {
+    font-family: "Heiti SC", "SimHei", sans-serif;
+    font-size: 14pt;
+    color: #0f2b46;
+    margin: 18pt 0 8pt 0;
+    padding-bottom: 3pt;
+    border-bottom: 1px solid #c9d6e2;
+  }
+  p {
+    font-size: 12pt;
+    margin: 0 0 8pt 0;
+    text-align: justify;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6pt 0 10pt 0;
+  }
+  th {
+    font-family: "Heiti SC", "SimHei", sans-serif;
+    font-size: 10.5pt;
+    background-color: #e8eef4;
+    color: #0f2b46;
+    border: 1px solid #b8c7d6;
+    padding: 6pt 6pt;
+    text-align: left;
+    vertical-align: middle;
+  }
+  td {
+    font-size: 10.5pt;
+    border: 1px solid #c9d6e2;
+    padding: 6pt 6pt;
+    vertical-align: top;
+    line-height: 1.55;
+  }
+  td.prio {
+    font-family: "Heiti SC", "SimHei", sans-serif;
+    font-size: 10.5pt;
+    font-weight: bold;
+    text-align: center;
+    vertical-align: middle;
+  }
+  td.p0 { color: #9b1c1c; }
+  td.p1 { color: #9a6700; }
+  td.p2 { color: #3f6212; }
+  ol {
+    margin: 4pt 0 8pt 0;
+    padding-left: 20pt;
+  }
+  li {
+    font-size: 12pt;
+    margin-bottom: 4pt;
+    line-height: 1.65;
+  }
+  p.note {
+    font-size: 10.5pt;
+    color: #6b7280;
+    margin-top: 14pt;
+  }
+</style>
+</head>
+<body>
+
+<h1>A2A 智囊团业务优化方向与优先级评审</h1>
+<p class="subtitle">内部评审稿 · 2026 年 12 月 31 日</p>
+
+<h2>一、背景与结论</h2>
+<p>当前项目在能力层面已较为完整：多 Agent 调度、记忆系统、多模态附件、工具治理、定时任务、用量统计与 QA Harness 均已落地。现状短板集中在业务闭环：用户完成一次多 Agent 研讨后，仍需自行提炼结论；成功经验难以复用；记忆以零散事实为主；成本与质量缺少统一衡量。</p>
+<p>本次评审聚焦六个业务优化方向，按“价值确定性 × 实现成本”划分为 P0、P1、P2 三级。建议本轮优先确认 P0 两项立项，P1 进入排期评估，P2 视商业化路线再定。</p>
+
+<h2>二、优化方向优先级表</h2>
+<table>
+  <tr>
+    <th style="width: 9%;">优先级</th>
+    <th style="width: 15%;">优化方向</th>
+    <th style="width: 34%;">关键动作</th>
+    <th style="width: 24%;">业务价值</th>
+    <th style="width: 18%;">主要依赖</th>
+  </tr>
+  <tr>
+    <td class="prio p0">P0</td>
+    <td>结论交付物化</td>
+    <td>群聊结束后生成结构化“结论卡”（结论、分歧、证据、待验证假设、行动项），支持引用溯源、导出与过程回放</td>
+    <td>直接提升结果价值与付费意愿，投入产出比最高</td>
+    <td>现有消息、附件与 harness 执行证据</td>
+  </tr>
+  <tr>
+    <td class="prio p0">P0</td>
+    <td>场景模板与可复用剧本</td>
+    <td>内置架构评审、产品评审、投研、合同审查等专家团模板；支持将成功群聊沉淀为参数化剧本</td>
+    <td>降低使用门槛，提升留存与使用频次</td>
+    <td>群聊调度、stage_planner、定时任务</td>
+  </tr>
+  <tr>
+    <td class="prio p1">P1</td>
+    <td>项目空间与知识接入</td>
+    <td>以“项目/议题”聚合会话、文档、记忆与产出物；接入 PDF、网页并支持引用标注</td>
+    <td>形成可积累的知识资产，构建长期壁垒</td>
+    <td>记忆与检索数据模型需扩展</td>
+  </tr>
+  <tr>
+    <td class="prio p1">P1</td>
+    <td>成本核算与预算治理</td>
+    <td>按模型单价折算人民币成本，支持 Agent 与定时任务的预算上限及超支告警</td>
+    <td>支撑重度用户与团队化运营的基础能力</td>
+    <td>token_usage 统计数据</td>
+  </tr>
+  <tr>
+    <td class="prio p2">P2</td>
+    <td>可信度评测与模型路由</td>
+    <td>用 QA Suite 沉淀真实问题评测集，引入反方意见与置信度，按质量与成本自动选择模型</td>
+    <td>提升输出可信度与性价比</td>
+    <td>评测样本的持续积累</td>
+  </tr>
+  <tr>
+    <td class="prio p2">P2</td>
+    <td>Agent 生态与团队版</td>
+    <td>建设远程 Agent 目录与一键接入；提供共享空间、RBAC、审计日志与私有化部署</td>
+    <td>打开生态与商业化空间</td>
+    <td>取决于商业化路线选择</td>
+  </tr>
+</table>
+
+<h2>三、分阶段推进建议</h2>
+<ol>
+  <li><strong>第一阶段（P0）：</strong>在现有群聊 round.done 之后增加“生成结论卡”可选动作，复用已有消息与证据，先做小范围验证；同步沉淀 2 至 3 个高频场景模板。</li>
+  <li><strong>第二阶段（P1）：</strong>引入项目空间与成本治理，完成数据模型和计费口径设计。</li>
+  <li><strong>第三阶段（P2）：</strong>在评测数据与用户反馈基础上，推进模型路由与生态能力。</li>
+</ol>
+
+<h2>四、待评审确认事项</h2>
+<ol>
+  <li>是否同意优先启动 P0 两项，并明确对应责任人。</li>
+  <li>项目空间的数据模型是否按“项目—会话—产出物”三层结构设计。</li>
+  <li>商业化路线优先面向个人专业版还是团队版，以决定 P2 的投入节奏。</li>
+</ol>
+
+<p class="note">注：本稿基于项目现状与既有能力盘点整理，优先级评估结论供评审讨论使用。</p>
+
+</body>
+</html>

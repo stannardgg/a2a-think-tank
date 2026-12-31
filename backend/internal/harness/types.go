@@ -19,6 +19,7 @@ const (
 	ToolGroupA2A         ToolGroup = "a2a"
 	ToolGroupQA          ToolGroup = "qa"
 	ToolGroupMaintenance ToolGroup = "maintenance"
+	ToolGroupSkills      ToolGroup = "skills"
 )
 
 // RiskLevel drives tiered safety confirmation decisions.
@@ -129,6 +130,13 @@ type SandboxCleaner interface {
 	CleanSandboxCache(ctx context.Context, maxAgeHours int, forceAll bool, includeOrphanTemp bool, includeUnboundAttachments bool) (SandboxCleanupResult, error)
 }
 
+// SkillProvider supplies progressive-disclosure global skill prompts and authorized read-only skill access.
+type SkillProvider interface {
+	BuildProgressivePrompt(ctx context.Context, enabledSkillIDs []string) string
+	ReadSkill(ctx context.Context, allowedSkillIDs []string, skillName string) (content string, dirPath string, files []string, err error)
+	ReadSkillFile(ctx context.Context, allowedSkillIDs []string, skillName, relPath string, startLine, endLine int) (string, error)
+}
+
 // ExecContext supplies per-invocation configuration and services to tools.
 type ExecContext struct {
 	ConversationID         string
@@ -146,6 +154,8 @@ type ExecContext struct {
 	SaveAttachment         AttachmentSaver
 	A2A                    A2ABridge
 	SandboxCleaner         SandboxCleaner
+	Skills                 SkillProvider
+	EnabledGlobalSkills    []string
 	NotifyToolEvent        func(ev ToolEvent)
 	EmitFinding            func(f domain.QAFinding)
 	EmitGovernance         func(data map[string]any)

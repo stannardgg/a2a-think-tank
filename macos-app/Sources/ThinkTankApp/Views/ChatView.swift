@@ -754,7 +754,7 @@ struct ChatView: View {
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         if let summary = conversation.rollingSummary, !summary.isEmpty {
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "clock.arrow.circlepath")
@@ -824,6 +824,7 @@ struct ChatView: View {
                                 allLoadedHistoryBanner
                             }
 
+                            let latestMessageID = vm.messages.last?.id
                             ForEach(vm.messages) { msg in
                                 let agentTint = AppTheme.agentTint(
                                     for: msg.senderAgentID,
@@ -843,6 +844,7 @@ struct ChatView: View {
                                     agentAvatar: vm.agentAvatar(for: msg.senderAgentID),
                                     agentTint: agentTint,
                                     isGroupConversation: conversation.isGroup,
+                                    isLatestMessage: msg.id == latestMessageID,
                                     isWaitingForPreviousMember: isWaitingForPreviousMember,
                                     usesFrostedBubbles: activeBackground.usesFrostedBubbles,
                                     taskStartedAt: msgTiming?.startedAt,
@@ -943,7 +945,8 @@ struct ChatView: View {
                                 .id(Self.bottomAnchorID)
                         }
                     }
-                    .padding(16)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .background(
                         ChatScrollObserver(
@@ -2522,6 +2525,7 @@ struct MessageBubbleView: View, Equatable {
     let agentAvatar: String
     let agentTint: Color
     let isGroupConversation: Bool
+    let isLatestMessage: Bool
     let isWaitingForPreviousMember: Bool
     let usesFrostedBubbles: Bool
     let taskStartedAt: Date?
@@ -2563,6 +2567,7 @@ struct MessageBubbleView: View, Equatable {
             && lhs.agentName == rhs.agentName
             && lhs.agentAvatar == rhs.agentAvatar
             && lhs.isGroupConversation == rhs.isGroupConversation
+            && lhs.isLatestMessage == rhs.isLatestMessage
             && lhs.isWaitingForPreviousMember == rhs.isWaitingForPreviousMember
             && lhs.usesFrostedBubbles == rhs.usesFrostedBubbles
             && lhs.taskStartedAt == rhs.taskStartedAt
@@ -2586,12 +2591,28 @@ struct MessageBubbleView: View, Equatable {
         message.senderType == "user"
     }
 
+    /// Direct-chat AI replies render on an open reading canvas (no muddy gray outer box)
+    /// unless a custom image/aurora wallpaper requires frosted card contrast.
+    private var usesOpenCanvasStyle: Bool {
+        !isUser && !isGroupConversation && !usesFrostedBubbles
+    }
+
     private var summaryAccent: Color {
         isGroupConversation ? agentTint : Color.accentColor
     }
 
     private var canShowActionBar: Bool {
         !isCollapsed && !isAutoCompressed && !message.isProcessing
+    }
+
+    private var shouldShowActionBarSubtle: Bool {
+        isLatestMessage && !isUser
+    }
+
+    private var actionBarOpacity: Double {
+        if ui.isHovered || isCopied { return 1.0 }
+        if shouldShowActionBarSubtle { return 0.62 }
+        return 0.0
     }
 
     private var canToggleBackToSummary: Bool {
@@ -2605,26 +2626,30 @@ struct MessageBubbleView: View, Equatable {
     var body: some View {
         let summary = message.messageSummary
 
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             if isUser {
-                Spacer(minLength: 48)
+                Spacer(minLength: 56)
             } else {
                 Button {
                     onAvatarTap()
                 } label: {
                     Image(systemName: agentAvatar)
-                        .font(.body)
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(agentTint)
                         .frame(width: 28, height: 28)
-                        .background(agentTint.opacity(0.14), in: Circle())
+                        .background(agentTint.opacity(0.12), in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(agentTint.opacity(0.22), lineWidth: 0.75)
+                        )
                 }
                 .buttonStyle(InteractiveAvatarButtonStyle(tint: agentTint))
-                .padding(.top, 2)
+                .padding(.top, 1)
                 .accessibilityLabel(isGroupConversation ? "点击进入与 \(agentName) 的私聊" : "点击查看 \(agentName) 的简介")
                 .help(isGroupConversation ? "点击进入与 \(agentName) 的私聊" : "点击查看 \(agentName) 的简介")
             }
 
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+            VStack(alignment: isUser ? .trailing : .leading, spacing: usesOpenCanvasStyle ? 6 : 7) {
                 headerRow(summary: summary)
 
                 if isCollapsed {
@@ -2644,72 +2669,15 @@ struct MessageBubbleView: View, Equatable {
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                 }
 
-                // Hover-revealed action bar (reserves fixed slot so hovering causes zero vertical jitter)
+                // Unified action bar: gently visible on latest AI reply, hover-revealed on historical messages
                 if canShowActionBar {
-                    HStack(spacing: 4) {
-                        if !message.displayText.isEmpty {
-                            Button {
-                                onCopy()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                                        .contentTransition(.symbolEffect(.replace))
-                                        .symbolEffect(.bounce, value: isCopied)
-                                    Text(isCopied ? "已复制" : "复制")
-                                }
-                                .font(.caption)
-                            }
-                            .buttonStyle(
-                                InteractiveGhostButtonStyle(
-                                    tint: isCopied ? .green : .primary,
-                                    horizontalPadding: 6,
-                                    verticalPadding: 3,
-                                    isActive: isCopied,
-                                    activeFill: Color.green.opacity(0.12)
-                                )
-                            )
-                            .accessibilityLabel(isCopied ? "已复制消息内容" : "复制消息内容")
-                            .help("复制此消息文本")
-                        }
-
-                        Button {
-                            onBranchFromHere()
-                        } label: {
-                            Label(isGroupConversation ? "转私聊新对话" : "从此新建对话", systemImage: "arrow.triangle.branch")
-                                .font(.caption)
-                        }
-                        .buttonStyle(InteractiveGhostButtonStyle(horizontalPadding: 6, verticalPadding: 3))
-                        .accessibilityLabel(isGroupConversation ? "从此位置转入私聊新对话" : "从此位置新建分支对话")
-                        .help(isGroupConversation ? "从此位置开启与该专家的私聊新对话" : "从此位置创建新的分支对话")
-
-                        Button {
-                            onReply()
-                        } label: {
-                            Label("回复", systemImage: "arrowshape.turn.up.left")
-                                .font(.caption)
-                        }
-                        .buttonStyle(InteractiveGhostButtonStyle(horizontalPadding: 6, verticalPadding: 3))
-                        .accessibilityLabel("引用此消息进行回复")
-                        .help("引用此消息进行回复")
-
-                        Button {
-                            onToggleCollapse()
-                        } label: {
-                            Label("收起", systemImage: "chevron.up")
-                                .font(.caption)
-                        }
-                        .buttonStyle(InteractiveGhostButtonStyle(horizontalPadding: 6, verticalPadding: 3))
-                        .accessibilityLabel("收起此条对话")
-                        .help("收起此条对话以减少页面长度")
-                    }
-                    .padding(.top, 1)
-                    .opacity(ui.isHovered || isCopied ? 1 : 0)
-                    .allowsHitTesting(ui.isHovered || isCopied)
-                    .animation(AppTheme.Motion.hover, value: ui.isHovered)
-                    .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: isCopied)
+                    messageActionBar
                 }
             }
-            .frame(maxWidth: AppTheme.Layout.bubbleMaxWidth, alignment: isUser ? .trailing : .leading)
+            .frame(
+                maxWidth: isUser ? AppTheme.Layout.userBubbleMaxWidth : AppTheme.Layout.bubbleMaxWidth,
+                alignment: isUser ? .trailing : .leading
+            )
             .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: isAutoCompressed)
             .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: isSummaryExpanded)
 
@@ -2735,11 +2703,109 @@ struct MessageBubbleView: View, Equatable {
         }
     }
 
+    private var messageActionBar: some View {
+        HStack(spacing: 2) {
+            if !message.displayText.isEmpty {
+                Button {
+                    onCopy()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .contentTransition(.symbolEffect(.replace))
+                            .symbolEffect(.bounce, value: isCopied)
+                        Text(isCopied ? "已复制" : "复制")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                }
+                .buttonStyle(
+                    InteractiveGhostButtonStyle(
+                        tint: isCopied ? .green : .primary,
+                        horizontalPadding: 7,
+                        verticalPadding: 4,
+                        isActive: isCopied,
+                        activeFill: Color.green.opacity(0.12)
+                    )
+                )
+                .accessibilityLabel(isCopied ? "已复制消息内容" : "复制消息内容")
+                .help("复制此消息文本")
+            }
+
+            Button {
+                onReply()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.turn.up.left")
+                        .font(.system(size: 11, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                    Text("回复")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .buttonStyle(InteractiveGhostButtonStyle(horizontalPadding: 7, verticalPadding: 4))
+            .accessibilityLabel("引用此消息进行回复")
+            .help("引用此消息进行回复")
+
+            Rectangle()
+                .fill(AppTheme.Border.hairline)
+                .frame(width: 1, height: 11)
+                .padding(.horizontal, 3)
+                .accessibilityHidden(true)
+
+            Button {
+                onBranchFromHere()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 11, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                    Text(isGroupConversation ? "转私聊" : "新建分支")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .buttonStyle(InteractiveGhostButtonStyle(horizontalPadding: 7, verticalPadding: 4))
+            .accessibilityLabel(isGroupConversation ? "从此位置转入私聊新对话" : "从此位置新建分支对话")
+            .help(isGroupConversation ? "从此位置开启与该专家的私聊新对话" : "从此位置创建新的分支对话")
+
+            Button {
+                onToggleCollapse()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                    Text("收起")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .buttonStyle(InteractiveGhostButtonStyle(horizontalPadding: 7, verticalPadding: 4))
+            .accessibilityLabel("收起此条对话")
+            .help("收起此条对话以减少页面长度")
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: AppTheme.Radius.md, style: .continuous)
+                .fill(ui.isHovered ? AppTheme.Surface.actionBar : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppTheme.Radius.md, style: .continuous)
+                .strokeBorder(ui.isHovered ? AppTheme.Border.hairline : Color.clear, lineWidth: 0.75)
+        )
+        .padding(.leading, isUser ? 0 : -4)
+        .padding(.top, usesOpenCanvasStyle ? 4 : 1)
+        .opacity(actionBarOpacity)
+        .allowsHitTesting(ui.isHovered || isCopied || shouldShowActionBarSubtle)
+        .animation(AppTheme.Motion.hover, value: ui.isHovered)
+        .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: isCopied)
+    }
+
     private func headerRow(summary: AgentMessageSummary) -> some View {
         HStack(spacing: 6) {
             Text(isUser ? "我" : agentName)
-                .font(.caption.bold())
-                .foregroundStyle(isUser ? Color.secondary : (isGroupConversation ? agentTint : Color.secondary))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(isUser ? Color.secondary : (isGroupConversation ? agentTint : Color.primary.opacity(0.84)))
 
             if isWaitingForPreviousMember {
                 PulsingTypingIndicator(tint: .secondary, dotSize: 4)
@@ -3242,16 +3308,11 @@ struct MessageBubbleView: View, Equatable {
         }
 
         if !message.displayText.isEmpty || (message.isProcessing && message.toolEvents.isEmpty && message.qaFindings.isEmpty && message.qaGovernanceEvents.isEmpty) || message.status == "failed" {
-            let bubbleFill: Color = isUser
-                ? Color.accentColor.opacity(0.14)
-                : (isGroupConversation ? agentTint.opacity(0.06) : AppTheme.subtleFill)
-            let bubbleBorder: Color = isSearchHighlighted
-                ? Color.accentColor
-                : (isUser ? Color.accentColor.opacity(0.24) : (isGroupConversation ? agentTint.opacity(0.22) : AppTheme.subtleBorder))
+            let isEmptyProcessingState = message.displayText.isEmpty && (message.status == "pending" || message.status == "streaming")
 
-            Group {
+            let contentBody = Group {
                 if message.status == "failed" {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         if !message.displayText.isEmpty {
                             MarkdownMessageView(
                                 text: message.displayText,
@@ -3261,9 +3322,27 @@ struct MessageBubbleView: View, Equatable {
                             )
                             .equatable()
                         }
-                        Text(message.errorMessage ?? "执行失败")
-                            .font(.body)
-                            .foregroundStyle(.red)
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .accessibilityHidden(true)
+                            Text(message.errorMessage ?? "执行失败")
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            Color.red.opacity(0.07),
+                            in: RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous)
+                                .strokeBorder(Color.red.opacity(0.24), lineWidth: 0.75)
+                        )
                     }
                 } else if message.displayText.isEmpty && message.status == "pending" {
                     HStack(spacing: 8) {
@@ -3280,7 +3359,7 @@ struct MessageBubbleView: View, Equatable {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         MarkdownMessageView(
                             text: message.displayText,
                             highlightQuery: highlightQuery,
@@ -3302,31 +3381,110 @@ struct MessageBubbleView: View, Equatable {
                                 }
                                 .buttonStyle(InteractiveActionButtonStyle(variant: .primary, tint: .orange, controlSize: .small))
                             }
-                            .padding(.top, 4)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                Color.orange.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppTheme.Radius.code, style: .continuous)
+                                    .strokeBorder(Color.orange.opacity(0.26), lineWidth: 0.75)
+                            )
                         }
                     }
                 }
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            .background {
-                if usesFrostedBubbles {
-                    RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
-                        .fill(.regularMaterial)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
-                                .fill(bubbleFill)
-                        )
-                } else {
-                    RoundedRectangle(cornerRadius: AppTheme.Radius.xl)
-                        .fill(bubbleFill)
-                }
+
+            if usesOpenCanvasStyle && !isEmptyProcessingState {
+                // Direct-chat open reading canvas: clean unboxed prose with zero gray-on-gray chrome
+                contentBody
+                    .padding(.top, 2)
+                    .padding(.bottom, 2)
+                    .background {
+                        if isSearchHighlighted {
+                            RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.06))
+                                .padding(-8)
+                                .searchHighlightBorder(
+                                    isHighlighted: true,
+                                    cornerRadius: AppTheme.Radius.card,
+                                    baseBorderColor: Color.accentColor
+                                )
+                        }
+                    }
+            } else if usesOpenCanvasStyle && isEmptyProcessingState {
+                // Anchored lightweight pill while waiting/thinking in open-canvas mode
+                contentBody
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        AppTheme.Surface.codeWell,
+                        in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppTheme.Radius.lg, style: .continuous)
+                            .strokeBorder(AppTheme.Border.hairline, lineWidth: 0.75)
+                    )
+            } else {
+                // User bubble OR elevated paper card (group chat / frosted custom wallpaper)
+                let cardBorder: Color = isSearchHighlighted
+                    ? Color.accentColor
+                    : (isUser
+                        ? Color.accentColor.opacity(0.20)
+                        : (isGroupConversation ? agentTint.opacity(0.20) : AppTheme.Border.hairline))
+
+                contentBody
+                    .padding(.horizontal, isUser ? 16 : 18)
+                    .padding(.vertical, isUser ? 11 : 14)
+                    .background {
+                        if isUser {
+                            if usesFrostedBubbles {
+                                RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                    .fill(.regularMaterial)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                            .fill(AppTheme.Surface.userBubble)
+                                    )
+                            } else {
+                                RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                    .fill(AppTheme.Surface.userBubble)
+                            }
+                        } else if usesFrostedBubbles {
+                            RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                .fill(.regularMaterial)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                        .fill(AppTheme.Surface.assistantCardFrostedTint)
+                                )
+                                .overlay {
+                                    if isGroupConversation {
+                                        RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                            .fill(agentTint.opacity(0.03))
+                                    }
+                                }
+                        } else {
+                            RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                .fill(AppTheme.Surface.assistantCard)
+                                .overlay {
+                                    if isGroupConversation {
+                                        RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+                                            .fill(agentTint.opacity(0.025))
+                                    }
+                                }
+                        }
+                    }
+                    .shadow(
+                        color: isUser ? .clear : AppTheme.Border.cardShadow,
+                        radius: isUser ? 0 : 6,
+                        y: isUser ? 0 : 2
+                    )
+                    .searchHighlightBorder(
+                        isHighlighted: isSearchHighlighted,
+                        cornerRadius: AppTheme.Radius.card,
+                        baseBorderColor: cardBorder
+                    )
             }
-            .searchHighlightBorder(
-                isHighlighted: isSearchHighlighted,
-                cornerRadius: AppTheme.Radius.xl,
-                baseBorderColor: bubbleBorder
-            )
         }
     }
 }
@@ -3435,6 +3593,19 @@ struct AgentProfileSheetView: View {
                             .font(.body)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if !agent.globalSkills.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已装备全局 Skills (\(agent.globalSkills.count))")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], alignment: .leading, spacing: 6) {
+                                ForEach(agent.globalSkills, id: \.self) { skillID in
+                                    StatusPill(text: skillID, color: .accentColor)
+                                }
+                            }
+                        }
                     }
 
                     if !agent.skills.isEmpty {

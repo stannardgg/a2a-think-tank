@@ -282,6 +282,10 @@ struct MainContentView: View {
         .sheet(isPresented: $vm.showAgentForm) {
             AgentFormView(
                 agent: vm.editingAgent,
+                availableGlobalSkills: vm.globalSkills,
+                onRefreshGlobalSkills: {
+                    Task { await vm.refreshGlobalSkills(forceRescan: true) }
+                },
                 isSaving: vm.isSavingAgent,
                 errorMessage: vm.sheetErrorMessage,
                 onDismissError: { vm.sheetErrorMessage = nil },

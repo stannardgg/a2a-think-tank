@@ -158,6 +158,15 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var sessionAutoApprove: Bool = false
     @Published var resolvingApprovalIDs: Set<String> = []
 
+    // Global Skills state
+    @Published var globalSkills: [GlobalSkillModel] = []
+    @Published var globalSkillsDir: String = ""
+    @Published var defaultGlobalSkillsDir: String = ""
+    @Published var antigravitySkillsDir: String = ""
+    @Published var antigravitySkillsAvailable: Bool = false
+    @Published var isLoadingGlobalSkills: Bool = false
+    @Published var isSyncingGlobalSkills: Bool = false
+
     // Long-term memory management state
     @Published var memories: [MemoryModel] = []
     @Published var memoryFilterScope: String = ""
@@ -412,6 +421,7 @@ final class ThinkTankViewModel: ObservableObject {
         await refreshAgents()
         await refreshGroups()
         await loadSettings()
+        await refreshGlobalSkills()
         await refreshTokenUsageOverview()
         await refreshScheduledAgents()
         if let existingSelection = selection {
@@ -1295,12 +1305,18 @@ final class ThinkTankViewModel: ObservableObject {
         sheetErrorMessage = nil
         editingAgent = nil
         showAgentForm = true
+        if globalSkills.isEmpty {
+            Task { await refreshGlobalSkills() }
+        }
     }
 
     func openEditAgent(_ agent: AgentModel) {
         sheetErrorMessage = nil
         editingAgent = agent
         showAgentForm = true
+        if globalSkills.isEmpty {
+            Task { await refreshGlobalSkills() }
+        }
     }
 
     func openAgentProfile(agentID: String) {
@@ -1365,6 +1381,7 @@ final class ThinkTankViewModel: ObservableObject {
                     modelName: sub.modelName,
                     harnessConfig: sub.harnessConfig,
                     skills: sub.skills,
+                    globalSkills: sub.globalSkills,
                     authHeader: sub.authHeader,
                     inputModes: sub.inputModes
                 )
@@ -1382,6 +1399,7 @@ final class ThinkTankViewModel: ObservableObject {
                     modelName: sub.modelName,
                     harnessConfig: sub.harnessConfig,
                     skills: sub.skills,
+                    globalSkills: sub.globalSkills,
                     endpointURL: sub.endpointURL,
                     authHeader: sub.authHeader,
                     inputModes: sub.inputModes
@@ -3327,6 +3345,107 @@ final class ThinkTankViewModel: ObservableObject {
         llmModel = ""
         llmAPIKeyInput = ""
         _ = await saveSettings(closeSheet: false)
+    }
+
+    // MARK: - Global Skills
+
+    func refreshGlobalSkills(forceRescan: Bool = false) async {
+        guard let api else { return }
+        isLoadingGlobalSkills = true
+        defer { isLoadingGlobalSkills = false }
+        do {
+            let resp = forceRescan ? try await api.refreshGlobalSkills() : try await api.listGlobalSkills()
+            applyGlobalSkillsResponse(
+                skillsDir: resp.skillsDir,
+                defaultDir: resp.defaultSkillsDir,
+                agDir: resp.antigravitySkillsDir,
+                agAvailable: resp.antigravityAvailable,
+                items: resp.items
+            )
+            if forceRescan {
+                showToast(style: .success, message: "已刷新全局 Skills（共 \(resp.count) 个）")
+            }
+        } catch {
+            if forceRescan {
+                sheetErrorMessage = "刷新全局 Skills 失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func fetchGlobalSkillDetail(id: String) async throws -> GlobalSkillDetailModel {
+        guard let api else { throw URLError(.cannotConnectToHost) }
+        return try await api.getGlobalSkillDetail(id: id)
+    }
+
+    @discardableResult
+    func updateGlobalSkillsDir(_ skillsDir: String) async -> Bool {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return false
+        }
+        isLoadingGlobalSkills = true
+        sheetErrorMessage = nil
+        defer { isLoadingGlobalSkills = false }
+        do {
+            let resp = try await api.updateGlobalSkillsDir(skillsDir)
+            applyGlobalSkillsResponse(
+                skillsDir: resp.skillsDir,
+                defaultDir: resp.defaultSkillsDir,
+                agDir: resp.antigravitySkillsDir,
+                agAvailable: resp.antigravityAvailable,
+                items: resp.items
+            )
+            showToast(style: .success, message: "已更新全局 Skills 目录（扫描到 \(resp.count) 个技能）")
+            return true
+        } catch {
+            sheetErrorMessage = "更新全局 Skills 目录失败: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func syncGlobalSkillsFromAntigravity(overwrite: Bool = false, exclude: [String] = ["design-taste-frontend"]) async -> GlobalSkillsSyncResultModel? {
+        guard let api else {
+            sheetErrorMessage = "后端尚未连接，请稍后重试"
+            return nil
+        }
+        isSyncingGlobalSkills = true
+        sheetErrorMessage = nil
+        defer { isSyncingGlobalSkills = false }
+        do {
+            let resp = try await api.syncGlobalSkills(sourceDir: "", overwrite: overwrite, exclude: exclude)
+            applyGlobalSkillsResponse(
+                skillsDir: resp.skillsDir,
+                defaultDir: resp.defaultSkillsDir,
+                agDir: resp.antigravitySkillsDir,
+                agAvailable: resp.antigravityAvailable,
+                items: resp.items
+            )
+            let importedCount = resp.result.imported.count
+            let skippedCount = resp.result.skipped.count
+            showToast(
+                style: .success,
+                message: "同步完成：新增 \(importedCount) 个，跳过已存在 \(skippedCount) 个（当前共 \(resp.count) 个）"
+            )
+            return resp.result
+        } catch {
+            sheetErrorMessage = "从 Antigravity 同步 Skills 失败: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func applyGlobalSkillsResponse(
+        skillsDir: String,
+        defaultDir: String,
+        agDir: String,
+        agAvailable: Bool,
+        items: [GlobalSkillModel]
+    ) {
+        globalSkillsDir = skillsDir
+        defaultGlobalSkillsDir = defaultDir
+        antigravitySkillsDir = agDir
+        antigravitySkillsAvailable = agAvailable
+        globalSkills = items
     }
 
     func loadSettings() async {

@@ -29,6 +29,7 @@ type CreateAgentInput struct {
 	ModelParams   string                  `json:"model_params"`
 	HarnessConfig *domain.HarnessConfig   `json:"harness_config,omitempty"`
 	Skills        []domain.AgentSkillSpec `json:"skills,omitempty"`
+	GlobalSkills  []string                `json:"global_skills,omitempty"`
 	EndpointURL   string                  `json:"endpoint_url"`
 	AuthHeader    string                  `json:"auth_header"`
 	InputModes    []string                `json:"input_modes"`
@@ -49,6 +50,7 @@ type UpdateAgentInput struct {
 	ModelParams      *string                  `json:"model_params"`
 	HarnessConfig    *domain.HarnessConfig    `json:"harness_config,omitempty"`
 	Skills           *[]domain.AgentSkillSpec `json:"skills,omitempty"`
+	GlobalSkills     *[]string                `json:"global_skills,omitempty"`
 	AuthHeader       *string                  `json:"auth_header"`
 	Status           *domain.AgentStatus      `json:"status"`
 	InputModes       []string                 `json:"input_modes"`
@@ -194,6 +196,15 @@ func (s *AgentService) hydrateAgent(agent *domain.Agent) {
 			}
 		}
 	}
+	if strings.TrimSpace(agent.GlobalSkillsJSON) != "" {
+		var gs []string
+		if err := json.Unmarshal([]byte(agent.GlobalSkillsJSON), &gs); err == nil {
+			clean := sanitizeGlobalSkills(gs)
+			if len(clean) > 0 {
+				agent.GlobalSkills = clean
+			}
+		}
+	}
 }
 
 // RefreshRemoteCard re-fetches a remote agent's AgentCard and updates status.
@@ -269,6 +280,15 @@ func (s *AgentService) Create(ctx context.Context, in CreateAgentInput) (*domain
 			if b, err := json.Marshal(cleanSkills); err == nil {
 				agent.SkillsJSON = string(b)
 				agent.Skills = cleanSkills
+			}
+		}
+	}
+	if len(in.GlobalSkills) > 0 {
+		cleanGS := sanitizeGlobalSkills(in.GlobalSkills)
+		if len(cleanGS) > 0 {
+			if b, err := json.Marshal(cleanGS); err == nil {
+				agent.GlobalSkillsJSON = string(b)
+				agent.GlobalSkills = cleanGS
 			}
 		}
 	}
@@ -395,6 +415,18 @@ func (s *AgentService) Update(ctx context.Context, id string, in UpdateAgentInpu
 		} else {
 			agent.SkillsJSON = ""
 			agent.Skills = nil
+		}
+	}
+	if in.GlobalSkills != nil {
+		cleanGS := sanitizeGlobalSkills(*in.GlobalSkills)
+		if len(cleanGS) > 0 {
+			if b, err := json.Marshal(cleanGS); err == nil {
+				agent.GlobalSkillsJSON = string(b)
+				agent.GlobalSkills = cleanGS
+			}
+		} else {
+			agent.GlobalSkillsJSON = ""
+			agent.GlobalSkills = nil
 		}
 	}
 
@@ -584,6 +616,24 @@ func sanitizeSkills(in []domain.AgentSkillSpec) []domain.AgentSkillSpec {
 			Tags:        sk.Tags,
 			Examples:    sk.Examples,
 		})
+	}
+	return out
+}
+
+func sanitizeGlobalSkills(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, id)
 	}
 	return out
 }

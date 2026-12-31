@@ -10,6 +10,8 @@ enum AppTheme {
         static let md: CGFloat = 8
         static let lg: CGFloat = 10
         static let xl: CGFloat = 12
+        static let code: CGFloat = 10
+        static let card: CGFloat = 14
     }
 
     enum Spacing {
@@ -21,8 +23,109 @@ enum AppTheme {
     }
 
     enum Layout {
-        static let bubbleMaxWidth: CGFloat = 720
-        static let cardMaxWidth: CGFloat = 660
+        /// Optimal reading measure (~40-44 CJK chars / ~68-74 Latin chars at 14pt).
+        static let bubbleMaxWidth: CGFloat = 668
+        static let userBubbleMaxWidth: CGFloat = 560
+        static let cardMaxWidth: CGFloat = 640
+    }
+
+    /// Adaptive light/dark semantic surface tokens designed to prevent gray-on-gray muddiness
+    /// and preserve a physical elevation hierarchy: Canvas -> Elevated Card -> Recessed Well.
+    enum Surface {
+        /// Crisp elevated paper card used for group chat replies.
+        static let assistantCard = AppTheme.dynamicColor(
+            light: (1.000, 1.000, 1.000, 0.98),
+            dark:  (0.145, 0.153, 0.173, 0.96)
+        )
+        /// High-legibility translucent card tint layered over `.regularMaterial` on image/aurora wallpapers.
+        static let assistantCardFrostedTint = AppTheme.dynamicColor(
+            light: (1.000, 1.000, 1.000, 0.72),
+            dark:  (0.105, 0.114, 0.133, 0.66)
+        )
+        /// Compact soft-tinted user message bubble (honors macOS System Accent Color in Light & Dark Mode).
+        static let userBubble = Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.21 : 0.105)
+        })
+        /// Recessed neutral well for code blocks and tables (reads recessed on both open canvas & paper cards).
+        static let codeWell = AppTheme.dynamicColor(
+            light: (0.955, 0.960, 0.970, 1.0),
+            dark:  (0.082, 0.090, 0.108, 1.0)
+        )
+        /// Quiet header strip for code blocks and table headers.
+        static let codeHeader = AppTheme.dynamicColor(
+            light: (0.922, 0.932, 0.946, 1.0),
+            dark:  (0.112, 0.123, 0.147, 1.0)
+        )
+        /// Subtle pill tint for inline backtick code spans.
+        static let inlineCodeBg = AppTheme.dynamicColor(
+            light: (0.080, 0.120, 0.200, 0.068),
+            dark:  (1.000, 1.000, 1.000, 0.105)
+        )
+        /// Crisp high-contrast ink for inline code spans.
+        static let inlineCodeFg = AppTheme.dynamicColor(
+            light: (0.145, 0.215, 0.340, 1.0),
+            dark:  (0.790, 0.855, 0.950, 1.0)
+        )
+        /// Subtle chrome for floating/hovered message action bar.
+        static let actionBar = AppTheme.dynamicColor(
+            light: (0.985, 0.988, 0.992, 0.92),
+            dark:  (0.155, 0.165, 0.188, 0.92)
+        )
+    }
+
+    enum Border {
+        static let hairline = AppTheme.dynamicColor(
+            light: (0.000, 0.000, 0.000, 0.085),
+            dark:  (1.000, 1.000, 1.000, 0.105)
+        )
+        static let codeWell = AppTheme.dynamicColor(
+            light: (0.050, 0.080, 0.140, 0.085),
+            dark:  (1.000, 1.000, 1.000, 0.090)
+        )
+        static let cardShadow = AppTheme.dynamicColor(
+            light: (0.040, 0.060, 0.120, 0.048),
+            dark:  (0.000, 0.000, 0.000, 0.260)
+        )
+    }
+
+    /// WCAG AA (>= 4.5:1) syntax & diagnostic-log palette calibrated for `Surface.codeWell`.
+    enum Syntax {
+        static let plain = AppTheme.dynamicColor(
+            light: (0.118, 0.141, 0.188, 1.0),
+            dark:  (0.898, 0.914, 0.941, 1.0)
+        )
+        static let keyword = AppTheme.dynamicColor(
+            light: (0.427, 0.157, 0.851, 1.0),
+            dark:  (0.769, 0.710, 0.992, 1.0)
+        )
+        static let string = AppTheme.dynamicColor(
+            light: (0.059, 0.463, 0.431, 1.0),
+            dark:  (0.369, 0.918, 0.831, 1.0)
+        )
+        static let comment = AppTheme.dynamicColor(
+            light: (0.392, 0.455, 0.545, 1.0),
+            dark:  (0.545, 0.584, 0.647, 1.0)
+        )
+        static let number = AppTheme.dynamicColor(
+            light: (0.706, 0.325, 0.035, 1.0),
+            dark:  (0.988, 0.827, 0.302, 1.0)
+        )
+        static let identifier = AppTheme.dynamicColor(
+            light: (0.114, 0.306, 0.847, 1.0),
+            dark:  (0.576, 0.773, 0.992, 1.0)
+        )
+    }
+
+    static func dynamicColor(
+        light: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat),
+        dark: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
+        })
     }
 
     static let subtleFill = Color.secondary.opacity(0.08)
@@ -135,6 +238,7 @@ enum AppLabels {
         case "a2a": return "A2A 编排"
         case "qa": return "QA 核验"
         case "maintenance": return "沙箱维护"
+        case "skills": return "全局技能"
         default: return group
         }
     }

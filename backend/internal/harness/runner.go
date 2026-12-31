@@ -55,6 +55,7 @@ type Runner struct {
 	saveAttachment AttachmentSaver
 	a2aBridge      A2ABridge
 	sandboxCleaner SandboxCleaner
+	skillProvider  SkillProvider
 
 	// newToolModelFn allows deterministic in-process tests without opening TCP sockets.
 	newToolModelFn func(ctx context.Context, cfg domain.LLMConfig, tools []*schema.ToolInfo) (einoModel.ToolCallingChatModel, string, error)
@@ -84,6 +85,11 @@ func (r *Runner) SetA2ABridge(bridge A2ABridge) {
 // SetSandboxCleaner wires the sandbox cache inspection/cleanup bridge into maintenance tools.
 func (r *Runner) SetSandboxCleaner(cleaner SandboxCleaner) {
 	r.sandboxCleaner = cleaner
+}
+
+// SetSkillProvider wires the global skills provider for progressive disclosure & skill tools.
+func (r *Runner) SetSkillProvider(provider SkillProvider) {
+	r.skillProvider = provider
 }
 
 func (r *Runner) createToolCallingModel(ctx context.Context, cfg domain.LLMConfig, tools []*schema.ToolInfo) (einoModel.ToolCallingChatModel, string, error) {
@@ -124,6 +130,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 			cfg.ToolGroups = append(append([]string{}, cfg.ToolGroups...), string(ToolGroupQA))
 		}
 	}
+	var enabledGlobalSkills []string
+	if req.Agent != nil && len(req.Agent.GlobalSkills) > 0 {
+		enabledGlobalSkills = append([]string{}, req.Agent.GlobalSkills...)
+	}
+	if r.skillProvider != nil && len(enabledGlobalSkills) > 0 {
+		if !isGroupEnabled(ToolGroupSkills, cfg.ToolGroups) {
+			cfg.ToolGroups = append(append([]string{}, cfg.ToolGroups...), string(ToolGroupSkills))
+		}
+	}
 
 	effectiveTestCtx := req.TestContext
 	if effectiveTestCtx == nil && isQAAgent && r.a2aBridge != nil {
@@ -150,6 +165,11 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 	}
 
 	augmentedPrompt := buildHarnessSystemPrompt(req.SystemPrompt, workDir, cfg, toolSpecs, effectiveTestCtx)
+	if r.skillProvider != nil && len(enabledGlobalSkills) > 0 {
+		if skillSection := r.skillProvider.BuildProgressivePrompt(ctx, enabledGlobalSkills); skillSection != "" {
+			augmentedPrompt += "\n\n" + skillSection
+		}
+	}
 	if req.ResumeCheckpoint != nil {
 		if resumePrompt := BuildCheckpointResumePrompt(req.ResumeCheckpoint, req.ResumeExtraNote); resumePrompt != "" {
 			augmentedPrompt += "\n\n" + resumePrompt
@@ -216,6 +236,8 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		SaveAttachment:         r.saveAttachment,
 		A2A:                    r.a2aBridge,
 		SandboxCleaner:         r.sandboxCleaner,
+		Skills:                 r.skillProvider,
+		EnabledGlobalSkills:    enabledGlobalSkills,
 		NotifyToolEvent: func(ev ToolEvent) {
 			if cb.OnToolEvent != nil {
 				cbMu.Lock()

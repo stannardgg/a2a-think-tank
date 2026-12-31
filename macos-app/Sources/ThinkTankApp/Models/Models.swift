@@ -160,6 +160,140 @@ struct AgentSkillModel: Codable, Identifiable, Equatable, Sendable {
     var examples: [String]?
 }
 
+struct GlobalSkillModel: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let description: String
+    let dirPath: String
+    let skillMDPath: String
+    let license: String?
+    let fileCount: Int
+    let hasScripts: Bool
+    let hasReferences: Bool
+    let sizeBytes: Int64
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, license
+        case dirPath = "dir_path"
+        case skillMDPath = "skill_md_path"
+        case fileCount = "file_count"
+        case hasScripts = "has_scripts"
+        case hasReferences = "has_references"
+        case sizeBytes = "size_bytes"
+        case updatedAt = "updated_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        dirPath = try c.decodeIfPresent(String.self, forKey: .dirPath) ?? ""
+        skillMDPath = try c.decodeIfPresent(String.self, forKey: .skillMDPath) ?? ""
+        license = try c.decodeIfPresent(String.self, forKey: .license)
+        fileCount = try c.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
+        hasScripts = try c.decodeIfPresent(Bool.self, forKey: .hasScripts) ?? false
+        hasReferences = try c.decodeIfPresent(Bool.self, forKey: .hasReferences) ?? false
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+    }
+}
+
+struct GlobalSkillDetailModel: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let description: String
+    let dirPath: String
+    let skillMDPath: String
+    let license: String?
+    let fileCount: Int
+    let hasScripts: Bool
+    let hasReferences: Bool
+    let sizeBytes: Int64
+    let updatedAt: String
+    let content: String
+    let files: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, license, content, files
+        case dirPath = "dir_path"
+        case skillMDPath = "skill_md_path"
+        case fileCount = "file_count"
+        case hasScripts = "has_scripts"
+        case hasReferences = "has_references"
+        case sizeBytes = "size_bytes"
+        case updatedAt = "updated_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        dirPath = try c.decodeIfPresent(String.self, forKey: .dirPath) ?? ""
+        skillMDPath = try c.decodeIfPresent(String.self, forKey: .skillMDPath) ?? ""
+        license = try c.decodeIfPresent(String.self, forKey: .license)
+        fileCount = try c.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
+        hasScripts = try c.decodeIfPresent(Bool.self, forKey: .hasScripts) ?? false
+        hasReferences = try c.decodeIfPresent(Bool.self, forKey: .hasReferences) ?? false
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        files = try c.decodeIfPresent([String].self, forKey: .files) ?? []
+    }
+}
+
+struct GlobalSkillsSyncResultModel: Codable, Equatable, Sendable {
+    let sourceDir: String
+    let targetDir: String
+    let imported: [String]
+    let skipped: [String]
+    let excluded: [String]
+    let total: Int
+
+    enum CodingKeys: String, CodingKey {
+        case imported, skipped, excluded, total
+        case sourceDir = "source_dir"
+        case targetDir = "target_dir"
+    }
+}
+
+struct GlobalSkillsListResponse: Codable, Sendable {
+    let skillsDir: String
+    let defaultSkillsDir: String
+    let antigravitySkillsDir: String
+    let antigravityAvailable: Bool
+    let count: Int
+    let items: [GlobalSkillModel]
+
+    enum CodingKeys: String, CodingKey {
+        case count, items
+        case skillsDir = "skills_dir"
+        case defaultSkillsDir = "default_skills_dir"
+        case antigravitySkillsDir = "antigravity_skills_dir"
+        case antigravityAvailable = "antigravity_available"
+    }
+}
+
+struct GlobalSkillsSyncResponse: Codable, Sendable {
+    let skillsDir: String
+    let defaultSkillsDir: String
+    let antigravitySkillsDir: String
+    let antigravityAvailable: Bool
+    let count: Int
+    let items: [GlobalSkillModel]
+    let result: GlobalSkillsSyncResultModel
+
+    enum CodingKeys: String, CodingKey {
+        case count, items, result
+        case skillsDir = "skills_dir"
+        case defaultSkillsDir = "default_skills_dir"
+        case antigravitySkillsDir = "antigravity_skills_dir"
+        case antigravityAvailable = "antigravity_available"
+    }
+}
+
 struct QAPresetItem: Codable, Identifiable, Equatable, Sendable {
     let presetKey: String
     let name: String
@@ -218,6 +352,7 @@ struct AgentModel: Codable, Identifiable, Equatable, Sendable {
     let modelName: String
     let harnessConfig: HarnessConfigModel?
     let skills: [AgentSkillModel]
+    let globalSkills: [String]
     let agentCardJSON: String
     let status: String
     /// Parsed once at decode time instead of re-parsing agentCardJSON on every view evaluation.
@@ -233,6 +368,7 @@ struct AgentModel: Codable, Identifiable, Equatable, Sendable {
         case hasModelAPIKey = "has_model_api_key"
         case modelName = "model_name"
         case harnessConfig = "harness_config"
+        case globalSkills = "global_skills"
         case agentCardJSON = "agent_card_json"
     }
 
@@ -253,6 +389,7 @@ struct AgentModel: Codable, Identifiable, Equatable, Sendable {
         modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? ""
         harnessConfig = try c.decodeIfPresent(HarnessConfigModel.self, forKey: .harnessConfig)
         skills = try c.decodeIfPresent([AgentSkillModel].self, forKey: .skills) ?? []
+        globalSkills = try c.decodeIfPresent([String].self, forKey: .globalSkills) ?? []
         agentCardJSON = try c.decodeIfPresent(String.self, forKey: .agentCardJSON) ?? ""
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
         supportedInputModes = Self.parseInputModes(from: agentCardJSON)
