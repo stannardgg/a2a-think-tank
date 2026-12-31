@@ -6,6 +6,7 @@ final class GroupFormState: ObservableObject {
     @Published var groupMode: String
     @Published var moderatorAgentID: String
     @Published var maxRounds: Int
+    @Published var autoGenerateConclusionCard: Bool
     @Published var selectedMemberIDs: Set<String>
 
     let editingID: String?
@@ -17,6 +18,7 @@ final class GroupFormState: ObservableObject {
         self.moderatorAgentID = group?.moderatorAgentID ?? ""
         // Preserve existing max_rounds when editing an existing round-robin group (F8)
         self.maxRounds = group?.maxRounds ?? 1
+        self.autoGenerateConclusionCard = group?.autoGenerateConclusionCard ?? false
         if let group {
             self.selectedMemberIDs = Set(group.memberAgentIDs)
         } else {
@@ -51,7 +53,7 @@ struct GroupFormView: View {
     let errorMessage: String?
     let onDismissError: () -> Void
     let onCancel: () -> Void
-    let onSave: (String?, String, String, String?, Int, [String]) -> Void
+    let onSave: (String?, String, String, String?, Int, Bool, [String]) -> Void
 
     init(
         group: ConversationModel?,
@@ -60,7 +62,7 @@ struct GroupFormView: View {
         errorMessage: String? = nil,
         onDismissError: @escaping () -> Void = {},
         onCancel: @escaping () -> Void,
-        onSave: @escaping (String?, String, String, String?, Int, [String]) -> Void
+        onSave: @escaping (String?, String, String, String?, Int, Bool, [String]) -> Void
     ) {
         _form = StateObject(wrappedValue: GroupFormState(group: group, allAgents: allAgents))
         self.allAgents = allAgents
@@ -108,6 +110,11 @@ struct GroupFormView: View {
                     if form.groupMode == "round_robin" {
                         Stepper("最大辩论轮次：\(form.maxRounds) 轮（上限 5 轮防死循环）", value: $form.maxRounds, in: 1...5)
                     }
+
+                    Toggle("每轮结束后自动生成结论卡", isOn: $form.autoGenerateConclusionCard)
+                    Text("开启后，每轮研讨正常结束且至少有 1 位专家有效发言时，将自动在后台汇总结构化结论卡（含引用溯源核验）；取消或无人回复的轮次不会触发。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section {
@@ -180,7 +187,7 @@ struct GroupFormView: View {
                 ) {
                     let orderedIDs = allAgents.map(\.id).filter { form.selectedMemberIDs.contains($0) }
                     let modID: String? = (form.groupMode == "moderator" && !form.moderatorAgentID.isEmpty) ? form.moderatorAgentID : nil
-                    onSave(form.editingID, form.title, form.groupMode, modID, form.maxRounds, orderedIDs)
+                    onSave(form.editingID, form.title, form.groupMode, modID, form.maxRounds, form.autoGenerateConclusionCard, orderedIDs)
                 } label: {
                     Text("保存")
                 }

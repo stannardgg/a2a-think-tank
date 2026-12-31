@@ -74,3 +74,50 @@ func TestMaybeAutoGenerateConclusionCardHonorsPolicyAndCancel(t *testing.T) {
 		t.Fatalf("expected auto-generated completed card, got %+v", cards)
 	}
 }
+
+func TestUpdateConversationPersistsAutoGenerateConclusionCard(t *testing.T) {
+	ctx := context.Background()
+	db, err := repository.OpenSQLite(filepath.Join(t.TempDir(), "auto_card_policy.db"), false)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	convRepo := repository.NewConversationRepo(db)
+	msgRepo := repository.NewMessageRepo(db)
+	runRepo := repository.NewTaskRunRepo(db)
+	chat := NewChatService(nil, convRepo, msgRepo, runRepo, nil, nil, nil, &autoCardTestPub{})
+
+	conv := &domain.Conversation{ID: "conv_policy_toggle", Type: domain.ConversationTypeGroup, Title: "策略开关", GroupPolicy: `{"max_rounds":2}`}
+	if err := convRepo.Create(ctx, conv); err != nil {
+		t.Fatalf("create conv: %v", err)
+	}
+	flag := true
+	updated, err := chat.UpdateConversation(ctx, conv.ID, UpdateGroupInput{AutoGenerateConclusionCard: &flag})
+	if err != nil {
+		t.Fatalf("update conv enable: %v", err)
+	}
+	if !parseGroupPolicy(updated.GroupPolicy).AutoGenerateConclusionCard {
+		t.Fatalf("expected auto_generate_conclusion_card enabled, policy=%s", updated.GroupPolicy)
+	}
+	if parseGroupPolicy(updated.GroupPolicy).MaxRounds != 2 {
+		t.Fatalf("expected existing max_rounds preserved, policy=%s", updated.GroupPolicy)
+	}
+	reloaded, err := convRepo.GetByID(ctx, conv.ID)
+	if err != nil {
+		t.Fatalf("reload conv: %v", err)
+	}
+	if !parseGroupPolicy(reloaded.GroupPolicy).AutoGenerateConclusionCard {
+		t.Fatalf("expected persisted auto_generate_conclusion_card, policy=%s", reloaded.GroupPolicy)
+	}
+
+	disabled := false
+	updated, err = chat.UpdateConversation(ctx, conv.ID, UpdateGroupInput{AutoGenerateConclusionCard: &disabled})
+	if err != nil {
+		t.Fatalf("update conv disable: %v", err)
+	}
+	if parseGroupPolicy(updated.GroupPolicy).AutoGenerateConclusionCard {
+		t.Fatalf("expected auto_generate_conclusion_card disabled, policy=%s", updated.GroupPolicy)
+	}
+	if parseGroupPolicy(updated.GroupPolicy).MaxRounds != 2 {
+		t.Fatalf("expected max_rounds preserved after disable, policy=%s", updated.GroupPolicy)
+	}
+}

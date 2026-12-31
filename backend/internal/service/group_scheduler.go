@@ -78,7 +78,9 @@ type CreateGroupInput struct {
 	GroupMode        domain.GroupMode `json:"group_mode"`
 	ModeratorAgentID *string          `json:"moderator_agent_id,omitempty"`
 	MaxRounds        int              `json:"max_rounds,omitempty"`
-	MemberIDs        []string         `json:"member_ids"`
+	// AutoGenerateConclusionCard toggles automatic conclusion card generation after each round.
+	AutoGenerateConclusionCard *bool    `json:"auto_generate_conclusion_card,omitempty"`
+	MemberIDs                  []string `json:"member_ids"`
 }
 
 // UpdateGroupInput defines editable fields for a direct or group conversation.
@@ -88,7 +90,9 @@ type UpdateGroupInput struct {
 	GroupMode        *domain.GroupMode `json:"group_mode,omitempty"`
 	ModeratorAgentID *string           `json:"moderator_agent_id,omitempty"`
 	MaxRounds        *int              `json:"max_rounds,omitempty"`
-	MemberIDs        []string          `json:"member_ids,omitempty"`
+	// AutoGenerateConclusionCard toggles automatic conclusion card generation after each round.
+	AutoGenerateConclusionCard *bool    `json:"auto_generate_conclusion_card,omitempty"`
+	MemberIDs                  []string `json:"member_ids,omitempty"`
 }
 
 func normalizeConversationWorkingDir(raw string) (string, error) {
@@ -160,6 +164,9 @@ func (s *ChatService) CreateGroupConversation(ctx context.Context, in CreateGrou
 		if policy.MaxRounds > 5 {
 			policy.MaxRounds = 5
 		}
+	}
+	if in.AutoGenerateConclusionCard != nil {
+		policy.AutoGenerateConclusionCard = *in.AutoGenerateConclusionCard
 	}
 	policyBytes, _ := json.Marshal(policy)
 
@@ -247,6 +254,12 @@ func (s *ChatService) UpdateConversation(ctx context.Context, id string, in Upda
 		if p.MaxRounds > 5 {
 			p.MaxRounds = 5
 		}
+		b, _ := json.Marshal(p)
+		conv.GroupPolicy = string(b)
+	}
+	if in.AutoGenerateConclusionCard != nil {
+		p := parseGroupPolicy(conv.GroupPolicy)
+		p.AutoGenerateConclusionCard = *in.AutoGenerateConclusionCard
 		b, _ := json.Marshal(p)
 		conv.GroupPolicy = string(b)
 	}

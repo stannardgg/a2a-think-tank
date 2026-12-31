@@ -148,6 +148,7 @@ private struct CreateGroupRequest: Encodable {
     let moderatorAgentID: String?
     let maxRounds: Int
     let memberIDs: [String]
+    let autoGenerateConclusionCard: Bool?
 
     enum CodingKeys: String, CodingKey {
         case title
@@ -155,6 +156,7 @@ private struct CreateGroupRequest: Encodable {
         case moderatorAgentID = "moderator_agent_id"
         case maxRounds = "max_rounds"
         case memberIDs = "member_ids"
+        case autoGenerateConclusionCard = "auto_generate_conclusion_card"
     }
 }
 
@@ -165,6 +167,7 @@ private struct UpdateGroupRequest: Encodable {
     let moderatorAgentID: String?
     let maxRounds: Int?
     let memberIDs: [String]?
+    let autoGenerateConclusionCard: Bool?
 
     enum CodingKeys: String, CodingKey {
         case title
@@ -173,7 +176,65 @@ private struct UpdateGroupRequest: Encodable {
         case moderatorAgentID = "moderator_agent_id"
         case maxRounds = "max_rounds"
         case memberIDs = "member_ids"
+        case autoGenerateConclusionCard = "auto_generate_conclusion_card"
     }
+}
+
+// MARK: - Conclusion Card & Replay Request Models
+
+private struct GenerateConclusionCardRequest: Encodable {
+    let scope: String
+    let fromMsgID: String?
+    let toMsgID: String?
+    let runAsync: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case fromMsgID = "from_msg_id"
+        case toMsgID = "to_msg_id"
+        case runAsync = "async"
+    }
+}
+
+private struct UpdateConclusionCardRequest: Encodable {
+    let title: String?
+    let executiveSummary: String?
+    let actionItems: [ActionItemModel]?
+    let hypotheses: [HypothesisItemModel]?
+
+    enum CodingKeys: String, CodingKey {
+        case title, hypotheses
+        case executiveSummary = "executive_summary"
+        case actionItems = "action_items"
+    }
+}
+
+private struct PromoteConclusionMemoriesRequest: Encodable {
+    let conclusionIDs: [String]?
+    let actionItemIDs: [String]?
+    let hypothesisIDs: [String]?
+    let includeExecutiveSummary: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case conclusionIDs = "conclusion_ids"
+        case actionItemIDs = "action_item_ids"
+        case hypothesisIDs = "hypothesis_ids"
+        case includeExecutiveSummary = "include_executive_summary"
+    }
+}
+
+private struct ConclusionCardListResponse: Decodable {
+    let items: [ConclusionCardModel]
+}
+
+private struct PromoteMemoriesResponse: Decodable {
+    let items: [MemoryModel]
+}
+
+struct ConclusionCardExportFile: Sendable {
+    let data: Data
+    let filename: String
+    let contentType: String
 }
 
 private struct CreateMemoryRequest: Encodable {
@@ -413,19 +474,34 @@ final class APIClient: Sendable {
         return resp.items
     }
 
-    func createGroup(title: String, groupMode: String, moderatorAgentID: String? = nil, maxRounds: Int = 1, memberIDs: [String]) async throws -> ConversationModel {
+    func createGroup(title: String, groupMode: String, moderatorAgentID: String? = nil, maxRounds: Int = 1, memberIDs: [String], autoGenerateConclusionCard: Bool? = nil) async throws -> ConversationModel {
         try await request(
             "POST",
             path: "conversations",
-            body: CreateGroupRequest(title: title, groupMode: groupMode, moderatorAgentID: moderatorAgentID, maxRounds: maxRounds, memberIDs: memberIDs)
+            body: CreateGroupRequest(
+                title: title,
+                groupMode: groupMode,
+                moderatorAgentID: moderatorAgentID,
+                maxRounds: maxRounds,
+                memberIDs: memberIDs,
+                autoGenerateConclusionCard: autoGenerateConclusionCard
+            )
         )
     }
 
-    func updateGroup(id: String, title: String? = nil, workingDir: String? = nil, groupMode: String? = nil, moderatorAgentID: String? = nil, maxRounds: Int? = nil, memberIDs: [String]? = nil) async throws -> ConversationModel {
+    func updateGroup(id: String, title: String? = nil, workingDir: String? = nil, groupMode: String? = nil, moderatorAgentID: String? = nil, maxRounds: Int? = nil, memberIDs: [String]? = nil, autoGenerateConclusionCard: Bool? = nil) async throws -> ConversationModel {
         try await request(
             "PATCH",
             path: "conversations/\(id)",
-            body: UpdateGroupRequest(title: title, workingDir: workingDir, groupMode: groupMode, moderatorAgentID: moderatorAgentID, maxRounds: maxRounds, memberIDs: memberIDs)
+            body: UpdateGroupRequest(
+                title: title,
+                workingDir: workingDir,
+                groupMode: groupMode,
+                moderatorAgentID: moderatorAgentID,
+                maxRounds: maxRounds,
+                memberIDs: memberIDs,
+                autoGenerateConclusionCard: autoGenerateConclusionCard
+            )
         )
     }
 
@@ -889,6 +965,157 @@ final class APIClient: Sendable {
             body: Optional<String>.none
         )
         return resp.items
+    }
+
+    // MARK: - Conclusion Cards & Process Replay
+
+    /// Generates a structured conclusion card. When `runAsync` is true the backend returns HTTP 202
+    /// with a `generating` card and pushes `conclusion_card.ready` / `.failed` over WebSocket.
+    func generateConclusionCard(
+        conversationID: String,
+        scope: String = "latest_round",
+        fromMsgID: String? = nil,
+        toMsgID: String? = nil,
+        runAsync: Bool = false
+    ) async throws -> ConclusionCardModel {
+        try await request(
+            "POST",
+            path: "conversations/\(conversationID)/conclusion-cards",
+            body: GenerateConclusionCardRequest(
+                scope: scope,
+                fromMsgID: fromMsgID,
+                toMsgID: toMsgID,
+                runAsync: runAsync
+            )
+        )
+    }
+
+    func listConclusionCards(conversationID: String, limit: Int = 50) async throws -> [ConclusionCardModel] {
+        let resp: ConclusionCardListResponse = try await request(
+            "GET",
+            path: "conversations/\(conversationID)/conclusion-cards",
+            queryItems: [URLQueryItem(name: "limit", value: String(limit))],
+            body: Optional<String>.none
+        )
+        return resp.items
+    }
+
+    func getConclusionCard(cardID: String) async throws -> ConclusionCardModel {
+        try await request("GET", path: "conclusion-cards/\(cardID)", body: Optional<String>.none)
+    }
+
+    func updateConclusionCard(
+        cardID: String,
+        title: String? = nil,
+        executiveSummary: String? = nil,
+        actionItems: [ActionItemModel]? = nil,
+        hypotheses: [HypothesisItemModel]? = nil
+    ) async throws -> ConclusionCardModel {
+        try await request(
+            "PATCH",
+            path: "conclusion-cards/\(cardID)",
+            body: UpdateConclusionCardRequest(
+                title: title,
+                executiveSummary: executiveSummary,
+                actionItems: actionItems,
+                hypotheses: hypotheses
+            )
+        )
+    }
+
+    func deleteConclusionCard(cardID: String) async throws {
+        try await requestNoContent("DELETE", path: "conclusion-cards/\(cardID)")
+    }
+
+    /// Downloads the exported card as raw bytes (markdown / json / html) together with the server filename.
+    func exportConclusionCard(cardID: String, format: String) async throws -> ConclusionCardExportFile {
+        let url = makeURL(
+            path: "conclusion-cards/\(cardID)/export",
+            queryItems: [URLQueryItem(name: "format", value: format)]
+        )
+        let req = makeRequest(url: url, method: "GET")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try validateHTTP(response: response, data: data)
+        let http = response as? HTTPURLResponse
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let filename = Self.parseAttachmentFilename(http?.value(forHTTPHeaderField: "Content-Disposition"))
+            ?? "conclusion-card-\(cardID).\(Self.exportFileExtension(for: format))"
+        return ConclusionCardExportFile(data: data, filename: filename, contentType: contentType)
+    }
+
+    func promoteConclusionCardMemories(
+        cardID: String,
+        conclusionIDs: [String]? = nil,
+        actionItemIDs: [String]? = nil,
+        hypothesisIDs: [String]? = nil,
+        includeExecutiveSummary: Bool? = nil
+    ) async throws -> [MemoryModel] {
+        let resp: PromoteMemoriesResponse = try await request(
+            "POST",
+            path: "conclusion-cards/\(cardID)/promote-memories",
+            body: PromoteConclusionMemoriesRequest(
+                conclusionIDs: conclusionIDs,
+                actionItemIDs: actionItemIDs,
+                hypothesisIDs: hypothesisIDs,
+                includeExecutiveSummary: includeExecutiveSummary
+            )
+        )
+        return resp.items
+    }
+
+    func fetchConversationReplay(
+        conversationID: String,
+        cardID: String? = nil,
+        fromMsgID: String? = nil,
+        toMsgID: String? = nil
+    ) async throws -> ReplayTimelineModel {
+        var queryItems: [URLQueryItem] = []
+        if let cardID, !cardID.isEmpty {
+            queryItems.append(URLQueryItem(name: "card_id", value: cardID))
+        }
+        if let fromMsgID, !fromMsgID.isEmpty {
+            queryItems.append(URLQueryItem(name: "from_msg_id", value: fromMsgID))
+        }
+        if let toMsgID, !toMsgID.isEmpty {
+            queryItems.append(URLQueryItem(name: "to_msg_id", value: toMsgID))
+        }
+        return try await request(
+            "GET",
+            path: "conversations/\(conversationID)/replay",
+            queryItems: queryItems,
+            body: Optional<String>.none
+        )
+    }
+
+    private static func exportFileExtension(for format: String) -> String {
+        switch format.lowercased() {
+        case "markdown", "md": return "md"
+        case "html": return "html"
+        default: return "json"
+        }
+    }
+
+    /// Parses RFC 5987 (`filename*=UTF-8''...`) and quoted `filename="..."` from Content-Disposition.
+    private static func parseAttachmentFilename(_ header: String?) -> String? {
+        guard let header, !header.isEmpty else { return nil }
+        if let starRange = header.range(of: "filename*=UTF-8''", options: .caseInsensitive) {
+            let rest = header[starRange.upperBound...]
+            let token = rest.prefix { $0 != ";" && !$0.isWhitespace }
+            if !token.isEmpty, let decoded = String(token).removingPercentEncoding, !decoded.isEmpty {
+                return decoded
+            }
+        }
+        if let range = header.range(of: "filename=", options: .caseInsensitive) {
+            let rest = header[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            if rest.hasPrefix("\"") {
+                let inner = rest.dropFirst()
+                let name = inner.prefix { $0 != "\"" }
+                return name.isEmpty ? nil : String(name)
+            }
+            let token = rest.prefix { $0 != ";" && !$0.isWhitespace }
+            return token.isEmpty ? nil : String(token)
+        }
+        return nil
     }
 
     private func requestNoContent(_ method: String, path: String) async throws {

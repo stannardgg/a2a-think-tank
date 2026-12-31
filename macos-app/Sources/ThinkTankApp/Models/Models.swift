@@ -1,4 +1,20 @@
 import Foundation
+import ThinkTankLinkCore
+
+// MARK: - Conclusion Card & Replay Models (shared implementation in ThinkTankLinkCore for unit testing)
+typealias CitationRefModel = ThinkTankLinkCore.CitationRefModel
+typealias ConclusionItemModel = ThinkTankLinkCore.ConclusionItemModel
+typealias DivergencePositionModel = ThinkTankLinkCore.DivergencePositionModel
+typealias DivergenceItemModel = ThinkTankLinkCore.DivergenceItemModel
+typealias EvidenceEntryModel = ThinkTankLinkCore.EvidenceEntryModel
+typealias HypothesisItemModel = ThinkTankLinkCore.HypothesisItemModel
+typealias ActionItemModel = ThinkTankLinkCore.ActionItemModel
+typealias ConclusionMetricsModel = ThinkTankLinkCore.ConclusionMetricsModel
+typealias ConclusionCardModel = ThinkTankLinkCore.ConclusionCardModel
+typealias ReplayJSONValue = ThinkTankLinkCore.ReplayJSONValue
+typealias ReplayStepModel = ThinkTankLinkCore.ReplayStepModel
+typealias ReplayParticipantModel = ThinkTankLinkCore.ReplayParticipantModel
+typealias ReplayTimelineModel = ThinkTankLinkCore.ReplayTimelineModel
 
 struct LLMProviderPreset: Identifiable, Sendable {
     let id: String
@@ -481,6 +497,8 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
     let members: [ConversationMemberModel]?
     /// Parsed once at decode/init time instead of re-parsing groupPolicy on every view evaluation.
     let maxRounds: Int
+    /// Parsed from groupPolicy (`auto_generate_conclusion_card`), controls auto generation after each round.
+    let autoGenerateConclusionCard: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, type, title, members, maxRounds
@@ -518,16 +536,30 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         self.parentConversationID = parentConversationID
         self.members = members
         self.maxRounds = Self.parseMaxRounds(from: groupPolicy)
+        self.autoGenerateConclusionCard = Self.parseAutoGenerateConclusionCard(from: groupPolicy)
+    }
+
+    private static func parseGroupPolicyObject(from groupPolicy: String?) -> [String: Any]? {
+        guard let raw = groupPolicy, !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
     }
 
     private static func parseMaxRounds(from groupPolicy: String?) -> Int {
-        guard let raw = groupPolicy, !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rounds = obj["max_rounds"] as? Int else {
+        guard let rounds = parseGroupPolicyObject(from: groupPolicy)?["max_rounds"] as? Int else {
             return 1
         }
         return min(max(rounds, 1), 5)
+    }
+
+    private static func parseAutoGenerateConclusionCard(from groupPolicy: String?) -> Bool {
+        guard let obj = parseGroupPolicyObject(from: groupPolicy) else { return false }
+        if let flag = obj["auto_generate_conclusion_card"] as? Bool { return flag }
+        if let num = obj["auto_generate_conclusion_card"] as? NSNumber { return num.boolValue }
+        return false
     }
 
     init(from decoder: Decoder) throws {
@@ -544,6 +576,7 @@ struct ConversationModel: Codable, Identifiable, Equatable, Sendable {
         parentConversationID = try c.decodeIfPresent(String.self, forKey: .parentConversationID)
         members = try c.decodeIfPresent([ConversationMemberModel].self, forKey: .members)
         maxRounds = Self.parseMaxRounds(from: groupPolicy)
+        autoGenerateConclusionCard = Self.parseAutoGenerateConclusionCard(from: groupPolicy)
     }
 
     func updatingSummary(rollingSummary: String?, summaryUptoMsgID: String?) -> ConversationModel {
@@ -2642,6 +2675,10 @@ struct WSEventPayload: Codable, Sendable {
     let todayUsage: DailyTokenStatsModel?
     let allTimeUsage: TokenUsageTotalsModel?
 
+    // Conclusion card & group round events
+    let cardID: String?
+    let canGenerateConclusionCard: Bool?
+
     // Scheduled agent run completion event fields
     let scheduledTask: ScheduledAgentTaskModel?
     let scheduledRun: ScheduledAgentRunModel?
@@ -2650,6 +2687,8 @@ struct WSEventPayload: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case delta, status, error, kind, summary, output, finding, reason, mode, canceled
         case source, provider, model, estimated
+        case cardID = "card_id"
+        case canGenerateConclusionCard = "can_generate_conclusion_card"
         case scheduledTask = "task"
         case scheduledRun = "run"
         case scheduledMessage = "message"

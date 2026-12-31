@@ -102,6 +102,23 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var highlightedMessageID: String?
     @Published var activeHighlightQuery: String = ""
 
+    // Conclusion card workspace & process replay state
+    @Published var conclusionCardsByConvID: [String: [ConclusionCardModel]] = [:]
+    @Published var activeConclusionCard: ConclusionCardModel?
+    @Published var showConclusionCardPanel: Bool = false
+    @Published var showReplaySheet: Bool = false
+    @Published var replayTimeline: ReplayTimelineModel?
+    @Published var replayCardFilterID: String?
+    @Published var isLoadingConclusionCards: Bool = false
+    @Published var isGeneratingConclusionCard: Bool = false
+    @Published var isUpdatingConclusionCard: Bool = false
+    @Published var isExportingConclusionCard: Bool = false
+    @Published var isPromotingConclusionCard: Bool = false
+    @Published var isLoadingReplay: Bool = false
+    @Published var roundDoneBannerByConvID: [String: Bool] = [:]
+    @Published var locatedToolExecutionID: String?
+    @Published var harnessInspectorInitialTab: Int?
+
     // Modal sheet states & async in-flight indicators
     @Published var showAgentForm: Bool = false
     @Published var editingAgent: AgentModel?
@@ -535,6 +552,9 @@ final class ThinkTankViewModel: ObservableObject {
         if let conv = currentConversation, conv.id == conversationID {
             conversationCache.markNeedsRevalidation(conversationID: conversationID)
             scheduleSilentRevalidation(for: conv)
+            if showConclusionCardPanel {
+                Task { await loadConclusionCards(conversationID: conversationID) }
+            }
             return
         }
         conversationCache.markNeedsRevalidation(conversationID: conversationID)
@@ -1465,7 +1485,7 @@ final class ThinkTankViewModel: ObservableObject {
     }
 
     @discardableResult
-    func saveGroup(id: String?, title: String, groupMode: String, moderatorAgentID: String?, maxRounds: Int, memberIDs: [String]) async -> Bool {
+    func saveGroup(id: String?, title: String, groupMode: String, moderatorAgentID: String?, maxRounds: Int, memberIDs: [String], autoGenerateConclusionCard: Bool? = nil) async -> Bool {
         guard let api else {
             sheetErrorMessage = "后端尚未连接，请稍后重试"
             return false
@@ -1475,10 +1495,27 @@ final class ThinkTankViewModel: ObservableObject {
         defer { isSavingGroup = false }
         do {
             let saved: ConversationModel
+            let existingAuto = editingGroup?.autoGenerateConclusionCard
+            let desiredAuto = autoGenerateConclusionCard ?? existingAuto
             if let id {
-                saved = try await api.updateGroup(id: id, title: title, groupMode: groupMode, moderatorAgentID: moderatorAgentID ?? "", maxRounds: maxRounds, memberIDs: memberIDs)
+                saved = try await api.updateGroup(
+                    id: id,
+                    title: title,
+                    groupMode: groupMode,
+                    moderatorAgentID: moderatorAgentID ?? "",
+                    maxRounds: maxRounds,
+                    memberIDs: memberIDs,
+                    autoGenerateConclusionCard: desiredAuto
+                )
             } else {
-                saved = try await api.createGroup(title: title, groupMode: groupMode, moderatorAgentID: moderatorAgentID, maxRounds: maxRounds, memberIDs: memberIDs)
+                saved = try await api.createGroup(
+                    title: title,
+                    groupMode: groupMode,
+                    moderatorAgentID: moderatorAgentID,
+                    maxRounds: maxRounds,
+                    memberIDs: memberIDs,
+                    autoGenerateConclusionCard: desiredAuto
+                )
             }
             showGroupForm = false
             await refreshGroups()
@@ -1984,6 +2021,7 @@ final class ThinkTankViewModel: ObservableObject {
         replyingToMessage = nil
         pendingAttachments = []
         draftsByConversationID.removeValue(forKey: conv.id)
+        roundDoneBannerByConvID.removeValue(forKey: conv.id)
         errorMessage = nil
 
         do {
@@ -2269,7 +2307,14 @@ final class ThinkTankViewModel: ObservableObject {
             streamingConversationIDs.remove(convID)
             awaitingApprovalConversationIDs.remove(convID)
             clearLiveTokenCalls(conversationID: convID)
+            if env.data?.canGenerateConclusionCard == true && !(env.data?.canceled ?? false) {
+                roundDoneBannerByConvID[convID] = true
+            } else if env.data?.canceled == true {
+                roundDoneBannerByConvID.removeValue(forKey: convID)
+            }
             recordRoundDone(conversationID: convID, canceled: env.data?.canceled ?? false)
+        case "conclusion_card.generating", "conclusion_card.ready", "conclusion_card.failed":
+            handleConclusionCardEvent(env, conversationID: convID)
         case "message.start":
             if !streamingConversationIDs.contains(convID) {
                 streamingConversationIDs.insert(convID)
@@ -2737,9 +2782,484 @@ final class ThinkTankViewModel: ObservableObject {
         defer { isLoadingHarnessInspector = false }
         do {
             harnessStatus = try await api.fetchHarnessStatus()
-            toolExecutions = try await api.listToolExecutions(conversationID: nil, limit: 80)
+            var items = try await api.listToolExecutions(conversationID: nil, limit: 80)
+            if let located = locatedToolExecutionID, !located.isEmpty, !items.contains(where: { $0.id == located }) {
+                let scopedConvID = currentConversation?.id
+                let scoped = try? await api.listToolExecutions(conversationID: scopedConvID, limit: 200)
+                if let found = scoped?.first(where: { $0.id == located }) {
+                    items.insert(found, at: 0)
+                }
+            }
+            toolExecutions = items
         } catch {
             sheetErrorMessage = "刷新本机控制状态失败: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Conclusion Cards & Process Replay
+
+    func conclusionCards(for conversationID: String) -> [ConclusionCardModel] {
+        conclusionCardsByConvID[conversationID] ?? []
+    }
+
+    func latestConclusionCard(for conversationID: String) -> ConclusionCardModel? {
+        let cards = conclusionCards(for: conversationID)
+        return cards.first(where: { $0.isCompleted }) ?? cards.first
+    }
+
+    func showRoundDoneBanner(for conversationID: String) -> Bool {
+        roundDoneBannerByConvID[conversationID] == true && !streamingConversationIDs.contains(conversationID)
+    }
+
+    func dismissRoundDoneBanner(for conversationID: String) {
+        roundDoneBannerByConvID.removeValue(forKey: conversationID)
+    }
+
+    func openConclusionCardPanel(conversationID: String? = nil) {
+        guard api != nil else {
+            showToast(style: .warning, message: "后端尚未连接，请稍后重试")
+            return
+        }
+        let convID = conversationID ?? currentConversation?.id
+        guard let convID, !convID.isEmpty else { return }
+        sheetErrorMessage = nil
+        let cached = conclusionCards(for: convID)
+        if let current = activeConclusionCard,
+           (current.conversationID.isEmpty || current.conversationID == convID),
+           cached.isEmpty || cached.contains(where: { $0.id == current.id }) {
+            // Keep the explicitly selected card (e.g. version switch or replay jump).
+        } else {
+            activeConclusionCard = cached.first(where: { $0.isCompleted }) ?? cached.first
+        }
+        roundDoneBannerByConvID.removeValue(forKey: convID)
+        showConclusionCardPanel = true
+        Task { await loadConclusionCards(conversationID: convID) }
+    }
+
+    func closeConclusionCardPanel() {
+        showConclusionCardPanel = false
+        sheetErrorMessage = nil
+    }
+
+    func selectConclusionCard(_ card: ConclusionCardModel) {
+        activeConclusionCard = card
+    }
+
+    func loadConclusionCards(conversationID: String? = nil, limit: Int = 50) async {
+        guard let api else { return }
+        guard let convID = conversationID ?? currentConversation?.id, !convID.isEmpty else { return }
+        isLoadingConclusionCards = true
+        defer { isLoadingConclusionCards = false }
+        do {
+            let cards = try await api.listConclusionCards(conversationID: convID, limit: limit)
+            conclusionCardsByConvID[convID] = cards
+            guard convID == currentConversation?.id else { return }
+            if let active = activeConclusionCard, let refreshed = cards.first(where: { $0.id == active.id }) {
+                activeConclusionCard = refreshed
+            } else if activeConclusionCard == nil || !cards.contains(where: { $0.id == activeConclusionCard?.id }) {
+                activeConclusionCard = cards.first(where: { $0.isCompleted }) ?? cards.first
+            }
+        } catch {
+            sheetErrorMessage = "加载结论卡失败: \(error.localizedDescription)"
+        }
+    }
+
+    /// Generates a new conclusion card for the current conversation.
+    /// With `runAsync` the card is created in `generating` state and finalized via WebSocket events.
+    func generateConclusionCard(
+        scope: String = "latest_round",
+        fromMsgID: String? = nil,
+        toMsgID: String? = nil,
+        runAsync: Bool = true
+    ) async {
+        guard let api else {
+            showToast(style: .warning, message: "后端尚未连接，请稍后重试")
+            return
+        }
+        guard let convID = currentConversation?.id, !convID.isEmpty else {
+            showToast(style: .warning, message: "请先选择一个会话")
+            return
+        }
+        guard !isGeneratingConclusionCard else { return }
+        isGeneratingConclusionCard = true
+        sheetErrorMessage = nil
+        roundDoneBannerByConvID.removeValue(forKey: convID)
+        defer { isGeneratingConclusionCard = false }
+        do {
+            let card = try await api.generateConclusionCard(
+                conversationID: convID,
+                scope: scope,
+                fromMsgID: fromMsgID,
+                toMsgID: toMsgID,
+                runAsync: runAsync
+            )
+            upsertConclusionCard(card, for: convID)
+            if convID == currentConversation?.id {
+                activeConclusionCard = card
+                if card.isCompleted {
+                    showToast(style: .success, message: "已生成结论卡 V\(card.version)")
+                } else if card.isFailed {
+                    let msg = card.errorMessage?.isEmpty == false ? (card.errorMessage ?? "") : "请稍后重试"
+                    showToast(style: .error, message: "结论卡生成失败：\(msg)")
+                } else {
+                    showToast(style: .info, message: "正在生成结论卡…")
+                }
+            }
+        } catch {
+            let message = "生成结论卡失败: \(error.localizedDescription)"
+            if convID == currentConversation?.id {
+                sheetErrorMessage = message
+                showToast(style: .error, message: "生成结论卡失败")
+            }
+        }
+    }
+
+    private func upsertConclusionCard(_ card: ConclusionCardModel, for convID: String) {
+        var list = conclusionCardsByConvID[convID] ?? []
+        if let idx = list.firstIndex(where: { $0.id == card.id }) {
+            list[idx] = card
+        } else {
+            list.insert(card, at: 0)
+        }
+        conclusionCardsByConvID[convID] = list
+    }
+
+    private func findConclusionCardContext(cardID: String) -> (convID: String, card: ConclusionCardModel)? {
+        if let active = activeConclusionCard, active.id == cardID {
+            let convID = active.conversationID.isEmpty ? (currentConversation?.id ?? "") : active.conversationID
+            return (convID, active)
+        }
+        for (convID, list) in conclusionCardsByConvID {
+            if let card = list.first(where: { $0.id == cardID }) {
+                return (convID, card)
+            }
+        }
+        return nil
+    }
+
+    private func updateCardInStore(cardID: String, convID: String, mutate: (inout ConclusionCardModel) -> Void) {
+        if var active = activeConclusionCard, active.id == cardID {
+            mutate(&active)
+            activeConclusionCard = active
+        }
+        if !convID.isEmpty, var list = conclusionCardsByConvID[convID], let idx = list.firstIndex(where: { $0.id == cardID }) {
+            mutate(&list[idx])
+            conclusionCardsByConvID[convID] = list
+        }
+    }
+
+    private func fetchAndUpsertConclusionCard(cardID: String, fallbackConvID: String) async {
+        guard let api, !cardID.isEmpty else { return }
+        do {
+            let card = try await api.getConclusionCard(cardID: cardID)
+            let convID = card.conversationID.isEmpty ? fallbackConvID : card.conversationID
+            upsertConclusionCard(card, for: convID)
+            if convID == currentConversation?.id, showConclusionCardPanel {
+                if activeConclusionCard == nil || activeConclusionCard?.id == cardID {
+                    activeConclusionCard = card
+                }
+            }
+        } catch {
+            if fallbackConvID == currentConversation?.id, showConclusionCardPanel {
+                sheetErrorMessage = "刷新结论卡失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Handles `conclusion_card.generating / ready / failed` WebSocket events.
+    private func handleConclusionCardEvent(_ env: StreamEnvelope, conversationID convID: String) {
+        let cardID = env.data?.cardID ?? ""
+        let summary = env.data?.summary ?? ""
+        switch env.event {
+        case "conclusion_card.generating":
+            if !cardID.isEmpty, var list = conclusionCardsByConvID[convID], let idx = list.firstIndex(where: { $0.id == cardID }) {
+                list[idx].status = ConclusionCardModel.Status.generating
+                conclusionCardsByConvID[convID] = list
+            }
+            roundDoneBannerByConvID.removeValue(forKey: convID)
+            if !cardID.isEmpty {
+                Task { [weak self] in
+                    await self?.fetchAndUpsertConclusionCard(cardID: cardID, fallbackConvID: convID)
+                }
+            }
+        case "conclusion_card.ready":
+            roundDoneBannerByConvID.removeValue(forKey: convID)
+            Task { [weak self] in
+                guard let self else { return }
+                if !cardID.isEmpty {
+                    await self.fetchAndUpsertConclusionCard(cardID: cardID, fallbackConvID: convID)
+                } else {
+                    await self.loadConclusionCards(conversationID: convID)
+                }
+                if convID == self.currentConversation?.id {
+                    self.showToast(style: .success, message: "结论卡已生成，可随时查看")
+                }
+            }
+        case "conclusion_card.failed":
+            Task { [weak self] in
+                guard let self else { return }
+                if !cardID.isEmpty {
+                    await self.fetchAndUpsertConclusionCard(cardID: cardID, fallbackConvID: convID)
+                }
+                if convID == self.currentConversation?.id {
+                    let message = summary.isEmpty ? "结论卡生成失败" : "结论卡生成失败：\(summary)"
+                    self.sheetErrorMessage = message
+                    self.showToast(style: .error, message: "结论卡生成失败")
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    /// Optimistically toggles an action item status and rolls back with a toast on failure.
+    @discardableResult
+    func updateActionItemStatus(cardID: String, itemID: String, status: ActionItemModel.Status) async -> Bool {
+        guard let api else { return false }
+        guard let ctx = findConclusionCardContext(cardID: cardID) else { return false }
+        guard let idx = ctx.card.actionItems.firstIndex(where: { $0.id == itemID }) else { return false }
+        let previousStatus = ctx.card.actionItems[idx].status
+        if previousStatus == status.rawValue { return true }
+
+        var optimisticItems = ctx.card.actionItems
+        optimisticItems[idx].status = status.rawValue
+        updateCardInStore(cardID: cardID, convID: ctx.convID) { card in
+            card.actionItems = optimisticItems
+        }
+        isUpdatingConclusionCard = true
+        defer { isUpdatingConclusionCard = false }
+
+        do {
+            let updated = try await api.updateConclusionCard(cardID: cardID, actionItems: optimisticItems)
+            upsertConclusionCard(updated, for: ctx.convID)
+            if activeConclusionCard?.id == cardID {
+                activeConclusionCard = updated
+            }
+            showToast(style: .success, message: "行动项已标记为「\(status.label)」")
+            return true
+        } catch {
+            var restored = optimisticItems
+            if let ridx = restored.firstIndex(where: { $0.id == itemID }) {
+                restored[ridx].status = previousStatus
+            }
+            updateCardInStore(cardID: cardID, convID: ctx.convID) { card in
+                card.actionItems = restored
+            }
+            let message = "更新行动项失败，已恢复原状态: \(error.localizedDescription)"
+            sheetErrorMessage = message
+            showToast(style: .error, message: "更新行动项失败，已恢复原状态")
+            return false
+        }
+    }
+
+    @discardableResult
+    func toggleActionItemDone(cardID: String, item: ActionItemModel) async -> Bool {
+        await updateActionItemStatus(cardID: cardID, itemID: item.id, status: item.isDone ? .todo : .done)
+    }
+
+    /// Optimistically updates a hypothesis status and rolls back with a toast on failure.
+    @discardableResult
+    func updateHypothesisStatus(cardID: String, hypothesisID: String, status: HypothesisItemModel.Status) async -> Bool {
+        guard let api else { return false }
+        guard let ctx = findConclusionCardContext(cardID: cardID) else { return false }
+        guard let idx = ctx.card.hypotheses.firstIndex(where: { $0.id == hypothesisID }) else { return false }
+        let previousStatus = ctx.card.hypotheses[idx].status
+        if previousStatus == status.rawValue { return true }
+
+        var optimisticItems = ctx.card.hypotheses
+        optimisticItems[idx].status = status.rawValue
+        updateCardInStore(cardID: cardID, convID: ctx.convID) { card in
+            card.hypotheses = optimisticItems
+        }
+        isUpdatingConclusionCard = true
+        defer { isUpdatingConclusionCard = false }
+
+        do {
+            let updated = try await api.updateConclusionCard(cardID: cardID, hypotheses: optimisticItems)
+            upsertConclusionCard(updated, for: ctx.convID)
+            if activeConclusionCard?.id == cardID {
+                activeConclusionCard = updated
+            }
+            showToast(style: .success, message: "假设已标记为「\(status.label)」")
+            return true
+        } catch {
+            var restored = optimisticItems
+            if let ridx = restored.firstIndex(where: { $0.id == hypothesisID }) {
+                restored[ridx].status = previousStatus
+            }
+            updateCardInStore(cardID: cardID, convID: ctx.convID) { card in
+                card.hypotheses = restored
+            }
+            let message = "更新假设状态失败，已恢复原状态: \(error.localizedDescription)"
+            sheetErrorMessage = message
+            showToast(style: .error, message: "更新假设状态失败，已恢复原状态")
+            return false
+        }
+    }
+
+    /// Persists selected card items into long-term memory; returns the number of memories created.
+    @discardableResult
+    func promoteConclusionCardToMemories(
+        cardID: String,
+        conclusionIDs: [String]? = nil,
+        actionItemIDs: [String]? = nil,
+        hypothesisIDs: [String]? = nil,
+        includeExecutiveSummary: Bool = false
+    ) async -> Int {
+        guard let api else {
+            showToast(style: .warning, message: "后端尚未连接，请稍后重试")
+            return 0
+        }
+        guard !isPromotingConclusionCard else { return 0 }
+        isPromotingConclusionCard = true
+        sheetErrorMessage = nil
+        defer { isPromotingConclusionCard = false }
+        do {
+            let created = try await api.promoteConclusionCardMemories(
+                cardID: cardID,
+                conclusionIDs: conclusionIDs,
+                actionItemIDs: actionItemIDs,
+                hypothesisIDs: hypothesisIDs,
+                includeExecutiveSummary: includeExecutiveSummary
+            )
+            showToast(style: .success, message: "已写入 \(created.count) 条长期记忆")
+            return created.count
+        } catch {
+            let message = "写入长期记忆失败: \(error.localizedDescription)"
+            sheetErrorMessage = message
+            showToast(style: .error, message: "写入长期记忆失败")
+            return 0
+        }
+    }
+
+    /// Downloads the export payload; file persistence via NSSavePanel is handled by the view layer.
+    func fetchConclusionCardExport(cardID: String, format: String) async -> ConclusionCardExportFile? {
+        guard let api else {
+            showToast(style: .warning, message: "后端尚未连接，请稍后重试")
+            return nil
+        }
+        isExportingConclusionCard = true
+        sheetErrorMessage = nil
+        defer { isExportingConclusionCard = false }
+        do {
+            return try await api.exportConclusionCard(cardID: cardID, format: format)
+        } catch {
+            let message = "导出结论卡失败: \(error.localizedDescription)"
+            sheetErrorMessage = message
+            showToast(style: .error, message: "导出结论卡失败")
+            return nil
+        }
+    }
+
+    func openReplay(cardID: String? = nil) {
+        guard let convID = currentConversation?.id, !convID.isEmpty else { return }
+        sheetErrorMessage = nil
+        replayCardFilterID = cardID
+        replayTimeline = nil
+        showReplaySheet = true
+        roundDoneBannerByConvID.removeValue(forKey: convID)
+        Task { await loadReplayTimeline(conversationID: convID, cardID: cardID) }
+    }
+
+    func closeReplay() {
+        showReplaySheet = false
+        replayTimeline = nil
+        replayCardFilterID = nil
+        sheetErrorMessage = nil
+    }
+
+    func loadReplayTimeline(conversationID: String? = nil, cardID: String? = nil) async {
+        guard let api else { return }
+        guard let convID = conversationID ?? currentConversation?.id, !convID.isEmpty else { return }
+        isLoadingReplay = true
+        defer { isLoadingReplay = false }
+        do {
+            let timeline = try await api.fetchConversationReplay(
+                conversationID: convID,
+                cardID: cardID ?? replayCardFilterID
+            )
+            if currentConversation?.id == convID || conversationID != nil {
+                replayTimeline = timeline
+            }
+        } catch {
+            sheetErrorMessage = "加载过程回放失败: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshReplay() async {
+        guard let convID = currentConversation?.id else { return }
+        await loadReplayTimeline(conversationID: convID, cardID: replayCardFilterID)
+    }
+
+    /// Closes the replay sheet and scrolls the main conversation to a specific message.
+    func jumpToMessageFromReplay(_ messageID: String, query: String? = nil) async {
+        let convID = currentConversation?.id
+        showReplaySheet = false
+        try? await Task.sleep(for: .milliseconds(260))
+        guard currentConversation?.id == convID else { return }
+        await locateMessageInCurrentConversation(messageID, query: query)
+    }
+
+    /// Closes the replay sheet and focuses a tool execution in the Harness inspector audit log.
+    func jumpToToolExecutionFromReplay(_ executionID: String) {
+        guard !executionID.isEmpty else { return }
+        showReplaySheet = false
+        locatedToolExecutionID = executionID
+        harnessInspectorInitialTab = 1
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(260))
+            self?.openHarnessInspector()
+        }
+    }
+
+    /// Closes the replay sheet and opens the conclusion card panel, optionally selecting a card.
+    func jumpToConclusionCardFromReplay(cardID: String?) {
+        let convID = currentConversation?.id
+        showReplaySheet = false
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(260))
+            guard let self, self.currentConversation?.id == convID else { return }
+            if let cardID, let convID,
+               let card = self.conclusionCards(for: convID).first(where: { $0.id == cardID }) {
+                self.activeConclusionCard = card
+            }
+            self.openConclusionCardPanel(conversationID: convID)
+        }
+    }
+
+    /// Jumps from a citation badge to the grounded source.
+    /// Message citations scroll & highlight the original quote; tool citations open the Harness inspector.
+    func jumpToCitation(_ citation: CitationRefModel) async {
+        guard let convID = currentConversation?.id else { return }
+        let messageID = citation.messageID ?? ""
+        if citation.verified, citation.sourceType == CitationRefModel.SourceType.message, !messageID.isEmpty {
+            showConclusionCardPanel = false
+            showReplaySheet = false
+            try? await Task.sleep(for: .milliseconds(260))
+            guard currentConversation?.id == convID else { return }
+            await locateMessageInCurrentConversation(messageID, query: citation.quote)
+            return
+        }
+        if citation.verified, citation.sourceType == CitationRefModel.SourceType.toolExecution, let execID = citation.toolExecutionID, !execID.isEmpty {
+            showConclusionCardPanel = false
+            showReplaySheet = false
+            locatedToolExecutionID = execID
+            harnessInspectorInitialTab = 1
+            openHarnessInspector()
+            return
+        }
+        if citation.verified, !messageID.isEmpty {
+            showConclusionCardPanel = false
+            showReplaySheet = false
+            try? await Task.sleep(for: .milliseconds(260))
+            guard currentConversation?.id == convID else { return }
+            await locateMessageInCurrentConversation(messageID, query: citation.quote)
+            return
+        }
+        if !citation.verified {
+            showToast(style: .warning, message: "该引用未通过服务端核验，无法定位原文")
+        } else {
+            showToast(style: .info, message: "该引用暂不支持直接跳转定位")
         }
     }
 

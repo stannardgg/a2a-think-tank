@@ -641,6 +641,8 @@ struct ChatView: View {
                     .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                     .help("在当前会话中搜索历史消息 (⌘F)")
 
+                    groupConclusionButtons
+
                     groupOverflowMenu(includeModePicker: false, includeSearch: false, modeBinding: modeBinding)
                 }
                 .controlSize(.small)
@@ -665,6 +667,22 @@ struct ChatView: View {
                     .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                     .help("在当前会话中搜索历史消息 (⌘F)")
 
+                    Button {
+                        vm.openConclusionCardPanel()
+                    } label: {
+                        Label("结论卡", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+                    .help("查看或生成本轮结构化结论卡")
+
+                    Button {
+                        vm.openReplay()
+                    } label: {
+                        Label("过程回放", systemImage: "clock.arrow.circlepath")
+                    }
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+                    .help("按时间线回放本轮研讨过程")
+
                     groupOverflowMenu(includeModePicker: false, includeSearch: false, modeBinding: modeBinding)
                 }
                 .controlSize(.small)
@@ -677,6 +695,25 @@ struct ChatView: View {
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private var groupConclusionButtons: some View {
+        Button {
+            vm.openConclusionCardPanel()
+        } label: {
+            Label("结论卡", systemImage: "doc.text.magnifyingglass")
+        }
+        .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+        .help("查看或生成本轮结构化结论卡")
+
+        Button {
+            vm.openReplay()
+        } label: {
+            Label("过程回放", systemImage: "clock.arrow.circlepath")
+        }
+        .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+        .help("按时间线回放本轮研讨过程")
     }
 
     private func groupOverflowMenu(
@@ -700,6 +737,17 @@ struct ChatView: View {
                     vm.openInChatSearch()
                 } label: {
                     Label("搜索当前会话 (⌘F)", systemImage: "magnifyingglass")
+                }
+                Divider()
+                Button {
+                    vm.openConclusionCardPanel()
+                } label: {
+                    Label("结论卡", systemImage: "doc.text.magnifyingglass")
+                }
+                Button {
+                    vm.openReplay()
+                } label: {
+                    Label("过程回放", systemImage: "clock.arrow.circlepath")
                 }
             }
 
@@ -1604,8 +1652,61 @@ struct ChatView: View {
 
     // MARK: - Composer Bar
 
+    @ViewBuilder
+    private var roundDoneConclusionBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
+            Text("本轮研讨已结束")
+                .font(.caption.weight(.semibold))
+            Text("· 可生成结构化结论卡或回放全过程")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 6)
+            Button {
+                Task {
+                    await vm.generateConclusionCard(scope: "latest_round", runAsync: true)
+                    vm.openConclusionCardPanel()
+                }
+            } label: {
+                Label("生成结构化结论卡", systemImage: "sparkles")
+            }
+            .buttonStyle(InteractivePillButtonStyle(tint: .accentColor, isEmphasized: true, cornerRadius: AppTheme.Radius.sm, horizontalPadding: 9, verticalPadding: 4))
+            .font(.caption.weight(.medium))
+            .disabled(vm.isGeneratingConclusionCard)
+
+            Button("过程回放") {
+                vm.openReplay()
+            }
+            .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, horizontalPadding: 8, verticalPadding: 4))
+            .font(.caption.weight(.medium))
+
+            Button("忽略") {
+                vm.dismissRoundDoneBanner(for: conversation.id)
+            }
+            .buttonStyle(InteractiveGhostButtonStyle(tint: .secondary, horizontalPadding: 6, verticalPadding: 4))
+            .font(.caption)
+            .accessibilityLabel("忽略本轮结束提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: AppTheme.Radius.md))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppTheme.Radius.md)
+                .strokeBorder(Color.green.opacity(0.2), lineWidth: 0.8)
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+    }
+
     private var composerBar: some View {
         VStack(spacing: 8) {
+            if conversation.isGroup && vm.showRoundDoneBanner(for: conversation.id) {
+                roundDoneConclusionBanner
+            }
+
             if let notice = vm.contextCompressedNotice {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left")

@@ -627,7 +627,14 @@ struct HarnessInspectorView: View {
         .padding(20)
         .frame(minWidth: 560, idealWidth: 660, maxWidth: 780, minHeight: 440, idealHeight: 520, maxHeight: 640)
         .onAppear {
+            if let initialTab = vm.harnessInspectorInitialTab {
+                ui.selectedTab = initialTab
+                vm.harnessInspectorInitialTab = nil
+            }
             refreshAll()
+        }
+        .onDisappear {
+            vm.locatedToolExecutionID = nil
         }
     }
 
@@ -762,39 +769,87 @@ struct HarnessInspectorView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(vm.toolExecutions) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(item.toolName)
-                                .font(.callout.bold())
-                            StatusPill(text: AppLabels.harnessToolGroupLabel(item.toolGroup), color: .accentColor)
-                            StatusPill(
-                                text: AppLabels.harnessStatusLabel(item.status),
-                                color: AppLabels.harnessStatusColor(item.status)
-                            )
-                            Spacer()
-                            if item.durationMS > 0 {
-                                Text("\(item.durationMS)ms")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        if !item.summary.isEmpty {
-                            Text(item.summary)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        if let err = item.errorMessage, !err.isEmpty {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .lineLimit(2)
-                        }
+                ScrollViewReader { proxy in
+                    List(vm.toolExecutions) { item in
+                        auditLogRow(item: item, isLocated: vm.locatedToolExecutionID == item.id)
                     }
-                    .padding(.vertical, 4)
+                    .listStyle(.inset)
+                    .onAppear {
+                        scrollToLocatedTool(proxy: proxy)
+                    }
+                    .onChange(of: vm.locatedToolExecutionID) { _, _ in
+                        scrollToLocatedTool(proxy: proxy)
+                    }
                 }
-                .listStyle(.inset)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func auditLogRow(item: ToolExecutionModel, isLocated: Bool) -> some View {
+        let rowBackground: Color = isLocated ? Color.accentColor.opacity(0.12) : Color.clear
+        let rowBorder: Color = isLocated ? Color.accentColor.opacity(0.55) : Color.clear
+        let listBackground: Color = isLocated ? Color.accentColor.opacity(0.08) : Color.clear
+        VStack(alignment: .leading, spacing: 4) {
+            auditLogHeaderRow(item: item, isLocated: isLocated)
+            if !item.summary.isEmpty {
+                Text(item.summary)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if !item.argumentsJSON.isEmpty, item.argumentsJSON != "{}" {
+                Text("参数：" + item.argumentsJSON)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(isLocated ? 4 : 1)
+            }
+            if isLocated, !item.output.isEmpty {
+                Text("输出：" + item.output)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(8)
+                    .textSelection(.enabled)
+            }
+            if let err = item.errorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, isLocated ? 6 : 0)
+        .background(rowBackground, in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppTheme.Radius.sm)
+                .strokeBorder(rowBorder, lineWidth: 1.2)
+        )
+        .listRowBackground(listBackground)
+        .id(item.id)
+    }
+
+    @ViewBuilder
+    private func auditLogHeaderRow(item: ToolExecutionModel, isLocated: Bool) -> some View {
+        HStack(spacing: 6) {
+            if isLocated {
+                Image(systemName: "scope")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityLabel("当前定位的工具执行")
+            }
+            Text(item.toolName)
+                .font(.callout.bold())
+            StatusPill(text: AppLabels.harnessToolGroupLabel(item.toolGroup), color: .accentColor)
+            StatusPill(
+                text: AppLabels.harnessStatusLabel(item.status),
+                color: AppLabels.harnessStatusColor(item.status)
+            )
+            Spacer()
+            if item.durationMS > 0 {
+                Text("\(item.durationMS)ms")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -822,6 +877,15 @@ struct HarnessInspectorView: View {
             .padding(.vertical, 4)
         }
         .listStyle(.inset)
+    }
+
+    private func scrollToLocatedTool(proxy: ScrollViewProxy) {
+        guard let located = vm.locatedToolExecutionID, !located.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(located, anchor: .center)
+            }
+        }
     }
 
     private func refreshAll() {

@@ -308,9 +308,17 @@ struct MainContentView: View {
                 errorMessage: vm.sheetErrorMessage,
                 onDismissError: { vm.sheetErrorMessage = nil },
                 onCancel: { vm.showGroupForm = false },
-                onSave: { id, title, mode, moderatorAgentID, maxRounds, memberIDs in
+                onSave: { id, title, mode, moderatorAgentID, maxRounds, autoGenerateConclusionCard, memberIDs in
                     Task {
-                        await vm.saveGroup(id: id, title: title, groupMode: mode, moderatorAgentID: moderatorAgentID, maxRounds: maxRounds, memberIDs: memberIDs)
+                        await vm.saveGroup(
+                            id: id,
+                            title: title,
+                            groupMode: mode,
+                            moderatorAgentID: moderatorAgentID,
+                            maxRounds: maxRounds,
+                            memberIDs: memberIDs,
+                            autoGenerateConclusionCard: autoGenerateConclusionCard
+                        )
                     }
                 }
             )
@@ -323,6 +331,12 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $vm.showMemoryManager) {
             MemoryManagerView(vm: vm)
+        }
+        .sheet(isPresented: $vm.showConclusionCardPanel) {
+            ConclusionCardPanelView(vm: vm)
+        }
+        .sheet(isPresented: $vm.showReplaySheet) {
+            ConversationReplayView(vm: vm)
         }
         .sheet(isPresented: $vm.showHarnessInspector) {
             HarnessInspectorView(vm: vm)
