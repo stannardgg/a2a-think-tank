@@ -63,7 +63,7 @@ var (
 func sharedOpenAICompatibleHTTPClient() *http.Client {
 	openAICompatibleClientOnce.Do(func() {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.ResponseHeaderTimeout = 90 * time.Second
+		transport.ResponseHeaderTimeout = 10 * time.Minute
 		openAICompatibleClient = &http.Client{Transport: transport}
 	})
 	return openAICompatibleClient

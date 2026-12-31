@@ -35,9 +35,7 @@ struct ConversationAgentTimingBar: View {
         HStack(spacing: 10) {
             HStack(spacing: 5) {
                 if hasActiveAgent {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
+                    RotatingArcSpinner(size: 12, lineWidth: 1.6, tint: .accentColor)
                 } else {
                     Image(systemName: "timer")
                         .font(.caption)
@@ -85,6 +83,7 @@ struct ConversationAgentTimingBar: View {
                       let avg = single.averageDurationSeconds {
                 Text("共 \(single.completedRunCount) 次 · 均 \(TaskDurationFormatter.finalString(seconds: avg))")
                     .font(.caption2.monospacedDigit())
+                    .contentTransition(.numericText())
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -108,6 +107,7 @@ struct ConversationAgentTimingBar: View {
                 .foregroundStyle(round.isActive ? Color.accentColor : Color.green)
             Text(text)
                 .font(.caption2.weight(.medium).monospacedDigit())
+                .contentTransition(.numericText())
                 .foregroundStyle(round.isActive ? Color.primary : Color.secondary)
         }
         .padding(.horizontal, 8)
@@ -143,6 +143,8 @@ private struct AgentTimingChipView: View {
             return .orange
         case .completed:
             return .green
+        case .timedOut:
+            return .orange
         case .failed:
             return .red
         case .canceled:
@@ -217,6 +219,7 @@ private struct AgentTimingChipView: View {
 
                 Text(timeLabel)
                     .font(.caption2.weight(isActive ? .semibold : .regular).monospacedDigit())
+                    .contentTransition(.numericText())
                     .foregroundStyle(isActive ? statusColor : (item.latestRecord == nil ? Color.secondary : Color.primary))
 
                 if let rec = item.latestRecord,
@@ -232,25 +235,16 @@ private struct AgentTimingChipView: View {
                         .frame(maxWidth: 110, alignment: .leading)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                Capsule().fill(
-                    isActive
-                        ? statusColor.opacity(0.12)
-                        : AppTheme.subtleFill
-                )
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    isActive
-                        ? statusColor.opacity(0.42)
-                        : AppTheme.subtleBorder,
-                    lineWidth: isActive ? 1 : 0.75
-                )
-            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            InteractivePillButtonStyle(
+                tint: isActive ? statusColor : agentTint,
+                isEmphasized: isActive,
+                horizontalPadding: 8,
+                verticalPadding: 3,
+                isInteractive: hasTarget
+            )
+        )
         .help(tooltipText)
         .accessibilityLabel("\(item.agentName)，\(item.latestRecord?.status.displayLabel ?? "待命")，耗时 \(timeLabel)")
     }
@@ -275,6 +269,10 @@ private struct AgentTimingChipView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(.green)
+            case .timedOut:
+                Image(systemName: "clock.badge.exclamationmark")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
             case .failed:
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.system(size: 10))
@@ -309,6 +307,7 @@ struct LiveMessageElapsedBadge: View {
                     .font(.system(size: 9, weight: .medium))
                 Text(TaskDurationFormatter.liveString(seconds: elapsed))
                     .font(.caption2.weight(.medium).monospacedDigit())
+                    .contentTransition(.numericText())
             }
             .foregroundStyle(accentColor)
         }

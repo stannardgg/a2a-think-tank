@@ -20,12 +20,12 @@ struct MemoryManagerView: View {
                     .font(.title2.bold())
                 Spacer()
                 if vm.isLoadingMemories {
-                    ProgressView()
-                        .controlSize(.small)
+                    RotatingArcSpinner(size: 14, lineWidth: 1.8, tint: .accentColor)
                 }
                 Button("关闭") {
                     vm.showMemoryManager = false
                 }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 .keyboardShortcut(.cancelAction)
             }
 
@@ -56,16 +56,22 @@ struct MemoryManagerView: View {
                         Task { await vm.refreshMemories() }
                     }
 
-                Button("搜索") {
+                AsyncActionButton(
+                    isLoading: vm.isLoadingMemories,
+                    loadingTitle: "搜索中…",
+                    spinnerTint: .accentColor
+                ) {
                     Task { await vm.refreshMemories() }
+                } label: {
+                    Text("搜索")
                 }
-                .disabled(vm.isLoadingMemories)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
             }
 
             // Memory list
             if vm.isLoadingMemories && vm.memories.isEmpty {
-                VStack(spacing: 8) {
-                    ProgressView()
+                VStack(spacing: 10) {
+                    RotatingArcSpinner(size: 20, lineWidth: 2.2, tint: .accentColor)
                     Text("正在加载长期记忆…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -107,8 +113,9 @@ struct MemoryManagerView: View {
                                 editor.pendingDeleteMemory = mem
                             } label: {
                                 Image(systemName: "trash")
+                                    .font(.caption)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, isDestructive: true))
                             .accessibilityLabel("删除记忆")
                             .help("删除该条长期记忆")
                         }
@@ -151,17 +158,17 @@ struct MemoryManagerView: View {
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { submitNewMemory() }
 
-                    Button {
+                    AsyncActionButton(
+                        isLoading: vm.isSavingMemory,
+                        loadingTitle: "添加中…",
+                        spinnerTint: .white,
+                        isDisabled: editor.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) {
                         submitNewMemory()
                     } label: {
-                        if vm.isSavingMemory {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Text("添加")
-                        }
+                        Text("添加")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(vm.isSavingMemory || editor.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .primary, minWidth: 64))
                 }
             }
         }

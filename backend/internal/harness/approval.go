@@ -96,7 +96,7 @@ func (m *ApprovalManager) Register(req PendingApproval) (string, <-chan Approval
 // Wait blocks until the approval is resolved, ctx is canceled, or timeout expires.
 func (m *ApprovalManager) Wait(ctx context.Context, approvalID string, ch <-chan ApprovalOutcome, timeout time.Duration) (ApprovalOutcome, error) {
 	if timeout <= 0 {
-		timeout = 5 * time.Minute
+		timeout = domain.DefaultAgentWaitTimeout
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

@@ -34,6 +34,11 @@ final class SidecarManager: ObservableObject {
         proc.executableURL = binaryURL
         proc.arguments = ["--host", "127.0.0.1", "--port", "0"]
         var env = ProcessInfo.processInfo.environment
+        let inheritedPath = env["PATH"]
+        if Self.isMinimalSystemPath(inheritedPath) {
+            env["THINKTANK_GUI_LAUNCH"] = "1"
+        }
+        env["PATH"] = Self.enrichedPath(existing: inheritedPath)
         env["THINKTANK_AUTH_TOKEN"] = token
         proc.environment = env
 
@@ -161,5 +166,95 @@ final class SidecarManager: ObservableObject {
             }
         }
         return nil
+    }
+
+    nonisolated private static let minimalSystemPathDirs: Set<String> = [
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/System/Cryptexes/App/usr/bin"
+    ]
+
+    nonisolated private static func isMinimalSystemPath(_ path: String?) -> Bool {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        let entries = raw
+            .split(separator: ":")
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !entries.isEmpty else { return true }
+        return entries.allSatisfy {
+            minimalSystemPathDirs.contains(URL(fileURLWithPath: $0).standardizedFileURL.path)
+        }
+    }
+
+    nonisolated private static func enrichedPath(existing: String?) -> String {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+
+        var fallbackCandidates: [String] = [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/usr/local/go/bin",
+            "\(home)/go/bin",
+            "\(home)/.docker/bin",
+            "/Applications/Docker.app/Contents/Resources/bin",
+            "\(home)/.orbstack/bin",
+            "\(home)/.rd/bin",
+            "\(home)/.local/bin",
+            "\(home)/.cargo/bin"
+        ]
+
+        if let pathDEntries = try? fm.contentsOfDirectory(atPath: "/etc/paths.d").sorted() {
+            for file in pathDEntries {
+                let full = "/etc/paths.d/\(file)"
+                if let content = try? String(contentsOfFile: full, encoding: .utf8) {
+                    for line in content.split(whereSeparator: \.isNewline) {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if !trimmed.isEmpty, !trimmed.hasPrefix("#") {
+                            fallbackCandidates.append(trimmed)
+                        }
+                    }
+                }
+            }
+        }
+
+        let existingDirs = (existing ?? "")
+            .split(separator: ":")
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let validFallbacks = fallbackCandidates.filter { dir in
+            let normalized = URL(fileURLWithPath: dir).standardizedFileURL.path
+            guard !minimalSystemPathDirs.contains(normalized) else { return false }
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: normalized, isDirectory: &isDir) && isDir.boolValue
+        }
+
+        var ordered: [String] = []
+        var seen: Set<String> = []
+        func appendUnique(_ dir: String) {
+            let normalized = URL(fileURLWithPath: dir).standardizedFileURL.path
+            guard !normalized.isEmpty, !seen.contains(normalized) else { return }
+            seen.insert(normalized)
+            ordered.append(normalized)
+        }
+
+        if isMinimalSystemPath(existing) {
+            validFallbacks.forEach(appendUnique)
+            existingDirs.forEach(appendUnique)
+        } else {
+            existingDirs.forEach(appendUnique)
+            validFallbacks.forEach(appendUnique)
+        }
+
+        for sysDir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            appendUnique(sysDir)
+        }
+        return ordered.joined(separator: ":")
     }
 }

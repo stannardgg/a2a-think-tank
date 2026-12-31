@@ -43,21 +43,26 @@ type AgentRunRef struct {
 
 // ChatService coordinates direct conversations, multimodal attachments, memory, and A2A streaming.
 type ChatService struct {
-	agentSvc      *AgentService
-	convRepo      domain.ConversationRepository
-	msgRepo       domain.MessageRepository
-	runRepo       domain.TaskRunRepository
-	fileSvc       *FileService
-	memorySvc     *MemoryService
-	client        domain.A2AClient
-	pub           domain.EventPublisher
-	usageRecorder domain.TokenUsageRecorder
-	cache         *ConversationCache
+	agentSvc       *AgentService
+	convRepo       domain.ConversationRepository
+	msgRepo        domain.MessageRepository
+	runRepo        domain.TaskRunRepository
+	checkpointRepo domain.TaskCheckpointRepository
+	settingRepo    domain.SettingRepository
+	fileSvc        *FileService
+	memorySvc      *MemoryService
+	client         domain.A2AClient
+	pub            domain.EventPublisher
+	usageRecorder  domain.TokenUsageRecorder
+	cache          *ConversationCache
 
 	mu                   sync.Mutex
 	activeTasks          map[string]*activeTask                   // key: taskRunID
 	activeDispatches     map[string]map[string]context.CancelFunc // key: conversationID -> dispatchID -> cancel
 	onCancelConversation func(conversationID string)
+	agentWaitTimeout     time.Duration
+	fallbackGrace        time.Duration
+	memCheckpoints       map[string]*domain.TaskCheckpoint
 
 	runWG       sync.WaitGroup // tracks dispatch goroutines for graceful shutdown
 	maint       *memoryMaintainer
@@ -93,6 +98,7 @@ func NewChatService(
 		cache:            cache,
 		activeTasks:      make(map[string]*activeTask),
 		activeDispatches: make(map[string]map[string]context.CancelFunc),
+		memCheckpoints:   make(map[string]*domain.TaskCheckpoint),
 		maint:            newMemoryMaintainer(),
 	}
 }
@@ -118,6 +124,35 @@ func (s *ChatService) SetOnCancelConversation(fn func(conversationID string)) {
 // SetUsageRecorder attaches a token usage recorder for remote A2A agent invocations.
 func (s *ChatService) SetUsageRecorder(recorder domain.TokenUsageRecorder) {
 	s.usageRecorder = recorder
+}
+
+// SetCheckpointRepo wires SQLite persistence for resumable timeout breakpoints.
+func (s *ChatService) SetCheckpointRepo(repo domain.TaskCheckpointRepository) {
+	s.mu.Lock()
+	s.checkpointRepo = repo
+	s.mu.Unlock()
+}
+
+// SetSettingRepo wires AppSetting lookup for runtime agent timeout configuration.
+func (s *ChatService) SetSettingRepo(repo domain.SettingRepository) {
+	s.mu.Lock()
+	s.settingRepo = repo
+	s.mu.Unlock()
+}
+
+// SetAgentWaitTimeout overrides the default 2-hour agent wait timeout (primarily for tests).
+func (s *ChatService) SetAgentWaitTimeout(d time.Duration) {
+	s.mu.Lock()
+	s.agentWaitTimeout = d
+	s.mu.Unlock()
+}
+
+// SetAgentTimeoutPolicy overrides both the agent wait timeout and hosted fallback grace window.
+func (s *ChatService) SetAgentTimeoutPolicy(waitTimeout, fallbackGrace time.Duration) {
+	s.mu.Lock()
+	s.agentWaitTimeout = waitTimeout
+	s.fallbackGrace = fallbackGrace
+	s.mu.Unlock()
 }
 
 func (s *ChatService) registerDispatch(conversationID string) (string, context.Context, context.CancelFunc) {

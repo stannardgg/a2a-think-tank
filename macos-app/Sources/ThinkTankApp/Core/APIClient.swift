@@ -728,12 +728,15 @@ final class APIClient: Sendable {
         let _: [String: String] = try await request("PUT", path: "settings", body: payload)
     }
 
-    func updateContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int) async throws {
-        let payload: [String: String] = [
+    func updateContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int, agentWaitTimeoutSec: Int? = nil) async throws {
+        var payload: [String: String] = [
             "context_summary_threshold": String(summaryThreshold),
             "context_char_threshold": String(charThreshold),
             "context_keep_recent_window": String(keepRecentWindow)
         ]
+        if let agentWaitTimeoutSec {
+            payload["agent_wait_timeout_sec"] = String(agentWaitTimeoutSec)
+        }
         let _: [String: String] = try await request("PUT", path: "settings", body: payload)
     }
 

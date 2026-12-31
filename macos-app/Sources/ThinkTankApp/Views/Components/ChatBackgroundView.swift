@@ -6,6 +6,7 @@ struct ChatBackgroundLayerView: View {
     let config: ChatBackgroundConfig
     let imageProvider: (String?) -> NSImage?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -123,6 +124,7 @@ struct ChatBackgroundLayerView: View {
                 }
             }
         }
+        .animation(AppTheme.Motion.surfaceCrossfade(reduceMotion: reduceMotion), value: config)
         .allowsHitTesting(false)
     }
 }
@@ -136,63 +138,99 @@ struct ChatBackgroundSwatchView: View {
 
     var body: some View {
         Button(action: onSelect) {
-            VStack(spacing: 6) {
-                ZStack {
-                    ChatBackgroundLayerView(
-                        config: ChatBackgroundConfig(
-                            preset: preset,
-                            customHexColor: customHexColor,
-                            customImageFileName: nil,
-                            overlayOpacity: preset == .customColor ? 0.22 : 0.35,
-                            blurRadius: 0
-                        ),
-                        imageProvider: { _ in customImage }
-                    )
-                    .frame(height: 54)
-                    .background(Color(nsColor: .windowBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.md))
+            ChatBackgroundSwatchContent(
+                preset: preset,
+                customHexColor: customHexColor,
+                customImage: customImage,
+                isSelected: isSelected
+            )
+        }
+        .buttonStyle(
+            InteractiveCardButtonStyle(
+                tint: .accentColor,
+                cornerRadius: AppTheme.Radius.md,
+                isSelected: isSelected,
+                hoverScale: 1.025,
+                drawsChrome: false
+            )
+        )
+    }
+}
 
-                    VStack(spacing: 4) {
-                        HStack {
-                            Spacer()
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.accentColor.opacity(0.28))
-                                .frame(width: 34, height: 8)
-                        }
-                        HStack {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.secondary.opacity(0.25))
-                                .frame(width: 44, height: 8)
-                            Spacer()
-                        }
+private struct ChatBackgroundSwatchContent: View {
+    let preset: ChatBackgroundPreset
+    let customHexColor: String?
+    let customImage: NSImage?
+    let isSelected: Bool
+
+    @Environment(\.isCardHovered) private var isHovered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                ChatBackgroundLayerView(
+                    config: ChatBackgroundConfig(
+                        preset: preset,
+                        customHexColor: customHexColor,
+                        customImageFileName: nil,
+                        overlayOpacity: preset == .customColor ? 0.22 : 0.35,
+                        blurRadius: 0
+                    ),
+                    imageProvider: { _ in customImage }
+                )
+                .frame(height: 54)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.md))
+
+                VStack(spacing: 4) {
+                    HStack {
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.accentColor.opacity(0.28))
+                            .frame(width: 34, height: 8)
                     }
-                    .padding(8)
-
-                    if isSelected {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.white, Color.accentColor)
-                                    .padding(4)
-                            }
-                            Spacer()
-                        }
+                    HStack {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.secondary.opacity(0.25))
+                            .frame(width: 44, height: 8)
+                        Spacer()
                     }
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                        .strokeBorder(isSelected ? Color.accentColor : AppTheme.subtleBorder, lineWidth: isSelected ? 2 : 1)
-                )
+                .padding(8)
 
-                Text(preset.displayName)
-                    .font(.caption)
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                    .lineLimit(1)
+                if isSelected {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.white, Color.accentColor)
+                                .padding(4)
+                        }
+                        Spacer()
+                    }
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+                }
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: AppTheme.Radius.md)
+                    .strokeBorder(
+                        isSelected
+                            ? Color.accentColor
+                            : (isHovered ? Color.accentColor.opacity(0.45) : AppTheme.subtleBorder),
+                        lineWidth: isSelected ? 2 : 1
+                    )
+            )
+            .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: isSelected)
+            .animation(AppTheme.Motion.hover, value: isHovered)
+
+            Text(preset.displayName)
+                .font(.caption)
+                .foregroundStyle(isSelected || isHovered ? .primary : .secondary)
+                .lineLimit(1)
         }
-        .buttonStyle(.plain)
+        .padding(2)
     }
 }
 
@@ -234,7 +272,7 @@ struct ChatBackgroundPickerSheet: View {
                 Spacer()
                 Button("完成", action: onClose)
                     .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
             }
 
             if conversationID != nil {
@@ -359,7 +397,7 @@ struct ChatBackgroundPickerSheet: View {
                             systemImage: "photo.on.rectangle.angled"
                         )
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 }
 
                 if activeConfig.preset == .customColor {
@@ -431,7 +469,7 @@ struct ChatBackgroundPickerSheet: View {
                             systemImage: "arrow.counterclockwise"
                         )
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .destructiveSecondary, controlSize: .small))
                 }
 
                 Spacer()

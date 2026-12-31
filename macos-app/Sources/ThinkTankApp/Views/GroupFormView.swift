@@ -153,10 +153,10 @@ struct GroupFormView: View {
                         Spacer()
                         if !allAgents.isEmpty {
                             Button("全选") { form.selectAll(allAgents) }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, horizontalPadding: 6, verticalPadding: 2))
                                 .font(.caption)
                             Button("清空") { form.clearAll() }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(InteractiveGhostButtonStyle(tint: .secondary, horizontalPadding: 6, verticalPadding: 2))
                                 .font(.caption)
                         }
                     }
@@ -167,30 +167,25 @@ struct GroupFormView: View {
             HStack {
                 Spacer()
                 Button("取消", action: onCancel)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSaving)
 
-                Button {
+                AsyncActionButton(
+                    isLoading: isSaving,
+                    loadingTitle: "保存中…",
+                    spinnerTint: .white,
+                    isDisabled: form.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                        form.selectedMemberIDs.isEmpty
+                ) {
                     let orderedIDs = allAgents.map(\.id).filter { form.selectedMemberIDs.contains($0) }
                     let modID: String? = (form.groupMode == "moderator" && !form.moderatorAgentID.isEmpty) ? form.moderatorAgentID : nil
                     onSave(form.editingID, form.title, form.groupMode, modID, form.maxRounds, orderedIDs)
                 } label: {
-                    if isSaving {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("保存中…")
-                        }
-                    } else {
-                        Text("保存")
-                    }
+                    Text("保存")
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    isSaving ||
-                    form.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    form.selectedMemberIDs.isEmpty
-                )
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, minWidth: 72))
             }
         }
         .padding(20)

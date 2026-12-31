@@ -520,6 +520,16 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 
 	// Harness execution path for laptop-control & A2A orchestration agents
 	testContext := metadataTestContext(reqCtx.Metadata)
+	softDeadline := metadataSoftDeadline(reqCtx.Metadata)
+	resumeCheckpoint := metadataTaskCheckpoint(reqCtx.Metadata)
+	resumeExtraNote := metadataString(reqCtx.Metadata, "resume_extra_note")
+	originalPrompt := metadataString(reqCtx.Metadata, "original_prompt")
+	if originalPrompt == "" && resumeCheckpoint != nil {
+		originalPrompt = strings.TrimSpace(resumeCheckpoint.OriginalPrompt)
+	}
+	if originalPrompt == "" {
+		originalPrompt = messageText(userMsg)
+	}
 	convWorkingDir := ""
 	if reqCtx.Metadata != nil {
 		if rawWD, ok := reqCtx.Metadata["working_dir"].(string); ok {
@@ -559,6 +569,10 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 				DelegationDepth:        delegationDepth,
 				ImplicitPrep:           implicitPrep,
 				TestContext:            testContext,
+				SoftDeadline:           softDeadline,
+				OriginalPrompt:         originalPrompt,
+				ResumeCheckpoint:       resumeCheckpoint,
+				ResumeExtraNote:        resumeExtraNote,
 			}, harness.Callbacks{
 				OnTextDelta: func(delta string) error {
 					fullText.WriteString(delta)
@@ -599,13 +613,61 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 			}
 			systemPrompt += "[当前对话本地操作空间]\n- 目录路径: " + convWorkingDir
 		}
+		if resumeCheckpoint != nil {
+			if resumePrompt := harness.BuildCheckpointResumePrompt(resumeCheckpoint, resumeExtraNote); resumePrompt != "" {
+				if systemPrompt != "" {
+					systemPrompt += "\n\n"
+				}
+				systemPrompt += resumePrompt
+			}
+		}
 		usageSource := "chat"
 		usageMsgID := msgID
 		if implicitPrep {
 			usageSource = "round_robin_prep"
 			usageMsgID = ""
 		}
-		chatAttrCtx := domain.WithTokenUsageAttribution(execCtx, domain.TokenUsageAttribution{
+
+		workCtx := execCtx
+		workCancel := func() {}
+		if !softDeadline.IsZero() {
+			workCtx, workCancel = context.WithDeadline(execCtx, softDeadline)
+		}
+		defer workCancel()
+
+		emitPlainTimeoutFallback := func() error {
+			if err := flushPendingText(); err != nil {
+				return err
+			}
+			rawPartial := fullText.String()
+			combinedPartial := strings.TrimSpace(rawPartial)
+			if resumeCheckpoint != nil && strings.TrimSpace(resumeCheckpoint.PartialText) != "" {
+				prev := strings.TrimSpace(resumeCheckpoint.PartialText)
+				if combinedPartial == "" {
+					combinedPartial = prev
+				} else if !strings.Contains(combinedPartial, prev) {
+					combinedPartial = prev + "\n\n" + combinedPartial
+				}
+			}
+			appendix := harness.BuildPlainTimeoutFallbackAppendix(rawPartial)
+			if appendix != "" {
+				fullText.WriteString(appendix)
+				if err := writeArtifactPart(a2a.TextPart{Text: appendix}); err != nil {
+					return err
+				}
+			}
+			return writeArtifactPart(a2a.DataPart{Data: normalizeDataPartMap(map[string]any{
+				"kind":            "task_checkpoint",
+				"timed_out":       true,
+				"reason":          "timeout",
+				"original_prompt": originalPrompt,
+				"partial_text":    combinedPartial,
+				"completed_steps": 0,
+				"max_steps":       0,
+			})})
+		}
+
+		chatAttrCtx := domain.WithTokenUsageAttribution(workCtx, domain.TokenUsageAttribution{
 			ConversationID: convID,
 			MessageID:      usageMsgID,
 			TaskRunID:      taskRunID,
@@ -614,6 +676,14 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 		})
 		streamCh, err := e.server.llm.StreamChat(chatAttrCtx, llmCfg, systemPrompt, callMsgs)
 		if err != nil {
+			if (errors.Is(err, context.DeadlineExceeded) || errors.Is(workCtx.Err(), context.DeadlineExceeded)) && execCtx.Err() == nil {
+				if fbErr := emitPlainTimeoutFallback(); fbErr != nil {
+					return fmt.Errorf("write timeout fallback: %w", fbErr)
+				}
+				doneEv := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCompleted, nil)
+				doneEv.Final = true
+				return queue.Write(execCtx, doneEv)
+			}
 			return e.writeFailure(execCtx, reqCtx, queue, err)
 		}
 
@@ -629,11 +699,18 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 				if chunk.Err != nil {
 					flushTicker.Stop()
 					_ = flushPendingText()
-					if errors.Is(chunk.Err, context.Canceled) {
+					if errors.Is(chunk.Err, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) {
 						ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCanceled, nil)
 						ev.Final = true
 						_ = queue.Write(context.Background(), ev)
 						return nil
+					}
+					if (errors.Is(chunk.Err, context.DeadlineExceeded) || errors.Is(workCtx.Err(), context.DeadlineExceeded)) && execCtx.Err() == nil {
+						if fbErr := emitPlainTimeoutFallback(); fbErr != nil {
+							return fmt.Errorf("write timeout fallback: %w", fbErr)
+						}
+						streamDone = true
+						break
 					}
 					return e.writeFailure(execCtx, reqCtx, queue, chunk.Err)
 				}
@@ -647,6 +724,22 @@ func (e *hostedExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestCont
 				if chunk.Done {
 					streamDone = true
 				}
+			case <-workCtx.Done():
+				flushTicker.Stop()
+				if errors.Is(execCtx.Err(), context.Canceled) {
+					ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCanceled, nil)
+					ev.Final = true
+					_ = queue.Write(context.Background(), ev)
+					return nil
+				}
+				if errors.Is(workCtx.Err(), context.DeadlineExceeded) && execCtx.Err() == nil {
+					if fbErr := emitPlainTimeoutFallback(); fbErr != nil {
+						return fmt.Errorf("write timeout fallback: %w", fbErr)
+					}
+					streamDone = true
+					break
+				}
+				return e.writeFailure(execCtx, reqCtx, queue, workCtx.Err())
 			case <-flushTicker.C:
 				if err := flushPendingText(); err != nil {
 					flushTicker.Stop()
@@ -853,4 +946,69 @@ func metadataTestContext(meta map[string]any) *domain.TestContext {
 		return nil
 	}
 	return &tc
+}
+
+func metadataString(meta map[string]any, key string) string {
+	if meta == nil {
+		return ""
+	}
+	if s, ok := meta[key].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func metadataInt64(meta map[string]any, key string) int64 {
+	if meta == nil {
+		return 0
+	}
+	switch v := meta[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func metadataSoftDeadline(meta map[string]any) time.Time {
+	if ms := metadataInt64(meta, "soft_deadline_unix_ms"); ms > 0 {
+		return time.UnixMilli(ms)
+	}
+	if durMS := metadataInt64(meta, "agent_timeout_ms"); durMS > 0 {
+		return time.Now().Add(time.Duration(durMS) * time.Millisecond)
+	}
+	return time.Time{}
+}
+
+func metadataTaskCheckpoint(meta map[string]any) *domain.TaskCheckpoint {
+	if meta == nil {
+		return nil
+	}
+	raw, ok := meta["resume_checkpoint"]
+	if !ok || raw == nil {
+		return nil
+	}
+	if cp, ok := raw.(*domain.TaskCheckpoint); ok && cp != nil {
+		cpCopy := *cp
+		return &cpCopy
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var cp domain.TaskCheckpoint
+	if err := json.Unmarshal(b, &cp); err != nil {
+		return nil
+	}
+	if cp.ID == "" && cp.OriginalPrompt == "" && cp.PartialText == "" && cp.TrajectoryJSON == "" {
+		return nil
+	}
+	return &cp
 }

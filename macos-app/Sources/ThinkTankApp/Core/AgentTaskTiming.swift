@@ -39,6 +39,7 @@ enum AgentTaskStatus: String, Codable, Equatable, Sendable {
     case running
     case awaitingApproval
     case completed
+    case timedOut
     case failed
     case canceled
     case inputRequired
@@ -47,7 +48,7 @@ enum AgentTaskStatus: String, Codable, Equatable, Sendable {
         switch self {
         case .pending, .running, .awaitingApproval:
             return true
-        case .completed, .failed, .canceled, .inputRequired:
+        case .completed, .timedOut, .failed, .canceled, .inputRequired:
             return false
         }
     }
@@ -58,6 +59,7 @@ enum AgentTaskStatus: String, Codable, Equatable, Sendable {
         case .running: return "处理中"
         case .awaitingApproval: return "待批准确认"
         case .completed: return "已完成"
+        case .timedOut: return "超时兜底"
         case .failed: return "失败"
         case .canceled: return "已停止"
         case .inputRequired: return "需补充信息"
@@ -72,6 +74,8 @@ enum AgentTaskStatus: String, Codable, Equatable, Sendable {
             return .running
         case "awaiting_approval":
             return .awaitingApproval
+        case "timed_out", "timeout":
+            return .timedOut
         case "failed":
             return .failed
         case "canceled", "cancelled":

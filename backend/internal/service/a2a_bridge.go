@@ -158,7 +158,23 @@ func invokeAgentWithCallbacks(
 	status := "completed"
 	var errMsg string
 
-	for ev := range stream {
+	for {
+		var ev domain.A2AStreamEvent
+		var ok bool
+		select {
+		case ev, ok = <-stream:
+			if !ok {
+				goto invokeDone
+			}
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				status = "canceled"
+			} else {
+				status = "timed_out"
+				errMsg = "专家任务达到等待时间上限，已保留已处理结果"
+			}
+			goto invokeDone
+		}
 		if ev.TaskID != "" && taskID == "" {
 			taskID = ev.TaskID
 			if onTaskID != nil {
@@ -170,6 +186,9 @@ func invokeAgentWithCallbacks(
 		if ev.Err != nil {
 			if errors.Is(ev.Err, context.Canceled) {
 				status = "canceled"
+			} else if errors.Is(ev.Err, context.DeadlineExceeded) {
+				status = "timed_out"
+				errMsg = "专家任务达到等待时间上限，已保留已处理结果"
 			} else {
 				status = "failed"
 				errMsg = ev.Err.Error()
@@ -205,6 +224,10 @@ func invokeAgentWithCallbacks(
 						onHTTPStatus(code, src)
 					}
 				}
+			case "task_checkpoint":
+				if timedOut, _ := dp["timed_out"].(bool); timedOut {
+					status = "timed_out"
+				}
 			}
 		}
 		if ev.Delta != "" {
@@ -222,6 +245,8 @@ func invokeAgentWithCallbacks(
 			status = "input_required"
 		}
 	}
+
+invokeDone:
 
 	return &harness.A2AInvokeResult{
 		AgentID:      target.ID,

@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -111,27 +112,19 @@ func isSensitiveEnvName(name string) bool {
 	return false
 }
 
-// sanitizedShellEnv returns the parent environment with credentials/tokens stripped, plus explicit extras.
+// sanitizedShellEnv returns the parent environment merged with the user's cached login/interactive
+// shell environment (PATH, JAVA_HOME, DOCKER_HOST, etc.) and macOS tool fallbacks, with
+// credentials/tokens stripped and explicit per-call extras applied on top.
 func sanitizedShellEnv(extra map[string]string) []string {
-	parent := os.Environ()
-	env := make([]string, 0, len(parent)+len(extra)+1)
-	for _, kv := range parent {
-		idx := strings.IndexByte(kv, '=')
-		if idx <= 0 {
-			continue
-		}
-		if isSensitiveEnvName(kv[:idx]) {
-			continue
-		}
-		env = append(env, kv)
-	}
-	env = append(env, "TERM=xterm-256color")
-	for k, v := range extra {
-		if strings.TrimSpace(k) != "" {
-			env = append(env, k+"="+v)
-		}
-	}
-	return env
+	home, _ := os.UserHomeDir()
+	guiLaunch := strings.TrimSpace(os.Getenv("THINKTANK_GUI_LAUNCH")) == "1"
+	return buildSanitizedShellEnv(
+		os.Environ(),
+		getCachedUserShellEnv(),
+		defaultToolFallbackDirs(home),
+		guiLaunch,
+		extra,
+	)
 }
 
 func shellTools() []*ToolSpec {
@@ -154,7 +147,7 @@ func shellTools() []*ToolSpec {
 				},
 				"timeout_sec": {
 					Type: schema.Integer,
-					Desc: "可选，超时秒数（默认 60，最大 300）",
+					Desc: "可选，超时秒数（默认 60，最大 7200）",
 				},
 			},
 			Summarize: func(argsJSON string) string {
@@ -190,8 +183,8 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 	if timeoutSec <= 0 {
 		timeoutSec = 60
 	}
-	if timeoutSec > 300 {
-		timeoutSec = 300
+	if timeoutSec > domain.DefaultAgentWaitTimeoutSec {
+		timeoutSec = domain.DefaultAgentWaitTimeoutSec
 	}
 
 	workDir := resolveWorkingDir(args.WorkingDir, execCtx.WorkingDir)
@@ -204,8 +197,9 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 		shellBin = "/bin/sh"
 	}
 
-	// Run without a login shell: "-lc" would source ~/.zprofile & co., adding startup latency,
-	// surprise PATH mutations and side effects unrelated to the requested command.
+	// Run with "-c" for fast, side-effect-free execution; user login/interactive shell PATH
+	// and tool variables (Docker, Homebrew, JAVA_HOME, etc.) are probed once and cached via
+	// sanitizedShellEnv so macOS GUI launches see the same developer toolchain as Terminal.
 	cmd := exec.Command(shellBin, "-c", command)
 	cmd.Dir = workDir
 	cmd.Env = sanitizedShellEnv(execCtx.EnvVars)
@@ -228,12 +222,15 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 
 	var waitErr error
 	timedOut := false
+	agentTimedOut := false
 	canceled := false
 
 	select {
 	case waitErr = <-done:
 	case <-runCtx.Done():
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			agentTimedOut = true
+		} else if ctx.Err() != nil {
 			canceled = true
 		} else {
 			timedOut = true
@@ -262,7 +259,9 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("cwd: %s\nexit_code: %d", workDir, exitCode))
-	if timedOut {
+	if agentTimedOut {
+		sb.WriteString(" (达到 Agent 等待时间上限，已保留已输出内容)")
+	} else if timedOut {
 		sb.WriteString(fmt.Sprintf(" (超时 %ds 已强行中止)", timeoutSec))
 	} else if canceled {
 		sb.WriteString(" (用户已取消)")
@@ -276,10 +275,11 @@ func execRunShell(ctx context.Context, argsJSON string, execCtx ExecContext) (*T
 
 	return &ToolResult{
 		Output:  sb.String(),
-		IsError: exitCode != 0 || timedOut || canceled,
+		IsError: exitCode != 0 || timedOut || agentTimedOut || canceled,
 		Meta: map[string]any{
-			"exit_code": exitCode,
-			"cwd":       workDir,
+			"exit_code":       exitCode,
+			"cwd":             workDir,
+			"agent_timed_out": agentTimedOut,
 		},
 	}, nil
 }

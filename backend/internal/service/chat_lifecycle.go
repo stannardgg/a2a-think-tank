@@ -76,7 +76,8 @@ func (s *ChatService) finishWithError(conversationID, agentID string, msg *domai
 }
 
 // RecoverStaleRuns marks any orphaned streaming/pending messages and task runs left behind
-// by a previous process crash or restart as canceled so the UI never stays stuck spinning.
+// by a previous process crash or restart as canceled so the UI never stays stuck spinning,
+// and restores any mid-resume checkpoints back to active so users can still resume with "继续".
 func (s *ChatService) RecoverStaleRuns(ctx context.Context) (int64, int64, error) {
 	msgsCount, err := s.msgRepo.RecoverStaleProcessing(ctx)
 	if err != nil {
@@ -85,6 +86,12 @@ func (s *ChatService) RecoverStaleRuns(ctx context.Context) (int64, int64, error
 	runsCount, err := s.runRepo.RecoverStaleProcessing(ctx)
 	if err != nil {
 		return msgsCount, 0, err
+	}
+	s.mu.Lock()
+	cpRepo := s.checkpointRepo
+	s.mu.Unlock()
+	if cpRepo != nil {
+		_, _ = cpRepo.RecoverStaleResuming(ctx)
 	}
 	return msgsCount, runsCount, nil
 }

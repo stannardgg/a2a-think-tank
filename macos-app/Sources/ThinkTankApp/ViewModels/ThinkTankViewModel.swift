@@ -39,11 +39,17 @@ final class ThinkTankViewModel: ObservableObject {
     /// Used by auto-scroll and context-metrics caches so parallel group streams stay correct.
     @Published private(set) var messagesRevision: Int = 0
     @Published var isLoadingConversation: Bool = false
+    @Published var showConversationSkeleton: Bool = false
+    @Published var isRevalidatingConversation: Bool = false
+    @Published var isLocatingHistoryMessage: Bool = false
     @Published var conversationLoadToken: Int = 0
     @Published var hasMoreOlderMessages: Bool = false
     @Published var hasMoreNewerMessages: Bool = false
     @Published var isLoadingOlderMessages: Bool = false
     @Published var isLoadingNewerMessages: Bool = false
+    @Published var olderHistoryError: String?
+    @Published var newerHistoryError: String?
+    @Published var lastLoadedOlderCount: Int?
     @Published var totalConversationMessages: Int = 0
     @Published var historyPrependNonce: Int = 0
     var pendingRestoreScrollSnapshot: ConversationScrollSnapshot?
@@ -65,6 +71,7 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var contextSummaryThreshold: Int = 32
     @Published var contextCharThreshold: Int = 48000
     @Published var contextKeepRecentWindow: Int = 12
+    @Published var agentWaitTimeoutSec: Int = 7200
     @Published var isCompactingContext: Bool = false
 
     // Message collapse, per-agent live summary compression & decode reveal state
@@ -140,11 +147,14 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var qaRuns: [QARunRecordModel] = []
     @Published var isSavingGuardrails: Bool = false
     @Published var isLoadingQARuns: Bool = false
+    @Published var isCheckingQAScope: Bool = false
+    @Published var abortingQARunIDs: Set<String> = []
     @Published var scopeCheckResult: ScopeCheckResponse?
 
     // Harness state
     @Published var harnessStatus: HarnessStatusResponse?
     @Published var toolExecutions: [ToolExecutionModel] = []
+    @Published var isLoadingHarnessInspector: Bool = false
     @Published var sessionAutoApprove: Bool = false
     @Published var resolvingApprovalIDs: Set<String> = []
 
@@ -185,6 +195,9 @@ final class ThinkTankViewModel: ObservableObject {
     private let historyPageSize: Int = 50
     private var selectionLoadTask: Task<Void, Never>?
     private var revalidateTask: Task<Void, Never>?
+    private var revalidationIndicatorTask: Task<Void, Never>?
+    private var skeletonDelayTask: Task<Void, Never>?
+    private var olderLoadedBannerTask: Task<Void, Never>?
     private var loadOlderTask: Task<Void, Never>?
     private var loadNewerTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
@@ -201,6 +214,8 @@ final class ThinkTankViewModel: ObservableObject {
     private var draftsByConversationID: [String: ConversationDraft] = [:]
     private var activeRoundIDByConversationID: [String: String] = [:]
     private var notifiedRoundIDs: Set<String> = []
+    private var notifiedApprovalKeys: Set<String> = []
+    private var notifiedApprovalOrder: [String] = []
     private var hasConfiguredNotificationHooks: Bool = false
 
     // Coalesced streaming delta & live token usage batching to keep UI scrolling 60-120fps during execution
@@ -376,6 +391,21 @@ final class ThinkTankViewModel: ObservableObject {
                 self?.jumpToConversation(conversationID: summary.conversationID, type: summary.conversationType)
             }
         }
+        notificationService.onApprovalVisualFallback = { [weak self] notice in
+            guard let self else { return }
+            let isOtherConv = self.currentConversation?.id != notice.conversationID
+            let isShowingOverlaySheet = self.showSettings || self.showHarnessInspector || self.showQASuiteManager || self.showMemoryManager || self.showScheduledAgentsSheet || self.showTokenUsageSheet
+            guard isOtherConv || isShowingOverlaySheet else { return }
+            let convLabel = notice.conversationTitle.isEmpty ? "对话任务" : notice.conversationTitle
+            self.showToast(
+                style: .warning,
+                message: "等待操作确认 · \(notice.agentName)（\(convLabel)）请求执行「\(notice.toolDisplayName)」",
+                undoTitle: isOtherConv ? "前往确认" : nil,
+                durationSeconds: 6.0
+            ) { [weak self] in
+                self?.jumpToConversation(conversationID: notice.conversationID, type: notice.conversationType)
+            }
+        }
     }
 
     func loadInitialData() async {
@@ -510,21 +540,25 @@ final class ThinkTankViewModel: ObservableObject {
                 // Skip if the user switched to this conversation meanwhile; the active path handles it.
                 guard !Task.isCancelled, self.currentConversation?.id != convID,
                       var entry = self.conversationCache.memoryEntry(for: convID) else { return }
+                let previousMessages = entry.isDetachedHistoryWindow ? (entry.latestTailMessages ?? []) : entry.messages
+                let mergedMessages = ConversationCacheStore.mergeTailSync(
+                    existing: previousMessages,
+                    fetchedTail: page.items
+                )
                 if entry.isDetachedHistoryWindow {
-                    entry.latestTailMessages = ConversationCacheStore.mergeTailSync(
-                        existing: entry.latestTailMessages ?? [],
-                        fetchedTail: page.items
-                    )
+                    entry.latestTailMessages = mergedMessages
                 } else {
-                    entry.messages = ConversationCacheStore.mergeTailSync(
-                        existing: entry.messages,
-                        fetchedTail: page.items
-                    )
+                    entry.messages = mergedMessages
                 }
                 entry.totalMessageCount = max(page.total, entry.totalMessageCount)
                 entry.lastSyncedAt = Date()
                 entry.needsRevalidation = false
                 self.conversationCache.upsert(entry, protecting: self.currentConversation?.id, persistToDisk: true)
+                self.notifyNewlyDiscoveredApprovals(
+                    conversationID: convID,
+                    previousMessages: previousMessages,
+                    mergedMessages: mergedMessages
+                )
             } catch {
                 // Silent failure: the entry stays marked for revalidation on the next load.
             }
@@ -634,9 +668,16 @@ final class ThinkTankViewModel: ObservableObject {
         totalConversationMessages = max(cached.totalMessageCount, cached.messages.count)
         sessionAutoApprove = cached.sessionAutoApprove
         bypassAutoCompressMessageIDs.removeAll()
+        skeletonDelayTask?.cancel()
+        olderLoadedBannerTask?.cancel()
         isLoadingConversation = false
+        showConversationSkeleton = false
+        isLocatingHistoryMessage = false
         isLoadingOlderMessages = false
         isLoadingNewerMessages = false
+        olderHistoryError = nil
+        newerHistoryError = nil
+        lastLoadedOlderCount = nil
 
         if let targetID = targetMessageID {
             pendingRestoreScrollSnapshot = nil
@@ -658,9 +699,25 @@ final class ThinkTankViewModel: ObservableObject {
 
     private func scheduleSilentRevalidation(for conv: ConversationModel) {
         revalidateTask?.cancel()
+        revalidationIndicatorTask?.cancel()
+        isRevalidatingConversation = false
         guard let api else { return }
         let targetConvID = conv.id
+        revalidationIndicatorTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, self.currentConversation?.id == targetConvID else { return }
+            self.isRevalidatingConversation = true
+        }
         revalidateTask = Task { [weak self] in
+            defer {
+                if let self {
+                    self.revalidationIndicatorTask?.cancel()
+                    self.revalidationIndicatorTask = nil
+                    if self.currentConversation?.id == targetConvID {
+                        self.isRevalidatingConversation = false
+                    }
+                }
+            }
             guard let self, !Task.isCancelled else { return }
             do {
                 let isDetached = self.hasMoreNewerMessages
@@ -694,20 +751,30 @@ final class ThinkTankViewModel: ObservableObject {
                 if isDetached {
                     // User is reading a deep historical search window: update latestTailMessages in cache only!
                     if var cached = self.conversationCache.memoryEntry(for: targetConvID) {
-                        cached.latestTailMessages = ConversationCacheStore.mergeTailSync(
-                            existing: cached.latestTailMessages ?? [],
+                        let previousTail = cached.latestTailMessages ?? []
+                        let mergedTail = ConversationCacheStore.mergeTailSync(
+                            existing: previousTail,
                             fetchedTail: page.items
                         )
+                        cached.latestTailMessages = mergedTail
                         cached.totalMessageCount = max(page.total, cached.totalMessageCount)
                         cached.lastSyncedAt = Date()
                         cached.needsRevalidation = false
                         self.conversationCache.upsert(cached, protecting: targetConvID, persistToDisk: true)
+                        if !previousTail.isEmpty || self.streamingConversationIDs.contains(targetConvID) {
+                            self.notifyNewlyDiscoveredApprovals(
+                                conversationID: targetConvID,
+                                previousMessages: previousTail,
+                                mergedMessages: mergedTail
+                            )
+                        }
                     }
                     self.totalConversationMessages = max(page.total, self.totalConversationMessages)
                     return
                 }
 
-                let merged = ConversationCacheStore.mergeTailSync(existing: self.messages, fetchedTail: page.items)
+                let previousMessages = self.messages
+                let merged = ConversationCacheStore.mergeTailSync(existing: previousMessages, fetchedTail: page.items)
                 if merged != self.messages {
                     self.messages = merged
                 }
@@ -719,6 +786,13 @@ final class ThinkTankViewModel: ObservableObject {
                 }
                 self.totalConversationMessages = max(page.total, self.messages.count)
                 self.syncStreamingState()
+                if !previousMessages.isEmpty || self.streamingConversationIDs.contains(targetConvID) {
+                    self.notifyNewlyDiscoveredApprovals(
+                        conversationID: targetConvID,
+                        previousMessages: previousMessages,
+                        mergedMessages: merged
+                    )
+                }
 
                 let existingScroll = self.conversationCache.memoryEntry(for: targetConvID)?.scrollSnapshot ?? ConversationScrollSnapshot()
                 let updatedEntry = ConversationCacheEntry(
@@ -778,10 +852,19 @@ final class ThinkTankViewModel: ObservableObject {
         }
 
         revalidateTask?.cancel()
+        revalidationIndicatorTask?.cancel()
+        skeletonDelayTask?.cancel()
+        olderLoadedBannerTask?.cancel()
         loadOlderTask?.cancel()
         loadNewerTask?.cancel()
+        isRevalidatingConversation = false
+        showConversationSkeleton = false
+        isLocatingHistoryMessage = false
         isLoadingOlderMessages = false
         isLoadingNewerMessages = false
+        olderHistoryError = nil
+        newerHistoryError = nil
+        lastLoadedOlderCount = nil
         isUserBrowsingHistory = false
 
         selection = newSelection
@@ -856,7 +939,22 @@ final class ThinkTankViewModel: ObservableObject {
         }
 
         isLoadingConversation = true
-        defer { isLoadingConversation = false }
+        if targetMessageID != nil && currentConversation != nil {
+            isLocatingHistoryMessage = true
+        }
+        skeletonDelayTask?.cancel()
+        skeletonDelayTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self, self.isLoadingConversation, self.messages.isEmpty else { return }
+            self.showConversationSkeleton = true
+        }
+        defer {
+            skeletonDelayTask?.cancel()
+            skeletonDelayTask = nil
+            showConversationSkeleton = false
+            isLoadingConversation = false
+            isLocatingHistoryMessage = false
+        }
 
         do {
             let conv: ConversationModel
@@ -914,6 +1012,10 @@ final class ThinkTankViewModel: ObservableObject {
                 messages = []
                 hasMoreOlderMessages = false
                 hasMoreNewerMessages = false
+                olderHistoryError = nil
+                newerHistoryError = nil
+                lastLoadedOlderCount = nil
+                olderLoadedBannerTask?.cancel()
                 totalConversationMessages = 0
                 bypassAutoCompressMessageIDs.removeAll()
                 pendingRestoreScrollSnapshot = nil
@@ -999,6 +1101,10 @@ final class ThinkTankViewModel: ObservableObject {
                 messages = []
                 hasMoreOlderMessages = false
                 hasMoreNewerMessages = false
+                olderHistoryError = nil
+                newerHistoryError = nil
+                lastLoadedOlderCount = nil
+                olderLoadedBannerTask?.cancel()
                 totalConversationMessages = 0
                 bypassAutoCompressMessageIDs.removeAll()
                 isStreaming = false
@@ -1024,8 +1130,13 @@ final class ThinkTankViewModel: ObservableObject {
             return
         }
         let targetConvID = conv.id
+        olderHistoryError = nil
+        olderLoadedBannerTask?.cancel()
+        olderLoadedBannerTask = nil
+        lastLoadedOlderCount = nil
         isLoadingOlderMessages = true
         loadOlderTask?.cancel()
+        let startedAt = ContinuousClock.now
         loadOlderTask = Task { [weak self] in
             defer {
                 if let self, self.currentConversation?.id == targetConvID {
@@ -1039,12 +1150,23 @@ final class ThinkTankViewModel: ObservableObject {
                     limit: self.historyPageSize,
                     beforeID: oldestID
                 )
+                let elapsed = startedAt.duration(to: ContinuousClock.now)
+                if elapsed < .milliseconds(260) {
+                    try? await Task.sleep(for: .milliseconds(260) - elapsed)
+                }
                 guard !Task.isCancelled, self.currentConversation?.id == targetConvID else { return }
                 let existingIDs = Set(self.messages.map(\.id))
                 let freshOlder = page.items.filter { !existingIDs.contains($0.id) }
                 if !freshOlder.isEmpty {
                     self.messages.insert(contentsOf: freshOlder, at: 0)
                     self.historyPrependNonce &+= 1
+                    self.lastLoadedOlderCount = freshOlder.count
+                    self.olderLoadedBannerTask?.cancel()
+                    self.olderLoadedBannerTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(1100))
+                        guard !Task.isCancelled, let self, self.currentConversation?.id == targetConvID else { return }
+                        self.lastLoadedOlderCount = nil
+                    }
                 }
                 self.hasMoreOlderMessages = page.hasMoreBefore && !freshOlder.isEmpty
                 self.totalConversationMessages = max(page.total, self.messages.count)
@@ -1052,8 +1174,12 @@ final class ThinkTankViewModel: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                let elapsed = startedAt.duration(to: ContinuousClock.now)
+                if elapsed < .milliseconds(200) {
+                    try? await Task.sleep(for: .milliseconds(200) - elapsed)
+                }
                 guard !Task.isCancelled, self.currentConversation?.id == targetConvID else { return }
-                self.errorMessage = "加载更早历史消息失败: \(error.localizedDescription)"
+                self.olderHistoryError = error.localizedDescription
             }
         }
     }
@@ -1067,8 +1193,10 @@ final class ThinkTankViewModel: ObservableObject {
             return
         }
         let targetConvID = conv.id
+        newerHistoryError = nil
         isLoadingNewerMessages = true
         loadNewerTask?.cancel()
+        let startedAt = ContinuousClock.now
         loadNewerTask = Task { [weak self] in
             defer {
                 if let self, self.currentConversation?.id == targetConvID {
@@ -1082,6 +1210,10 @@ final class ThinkTankViewModel: ObservableObject {
                     limit: self.historyPageSize,
                     afterID: newestID
                 )
+                let elapsed = startedAt.duration(to: ContinuousClock.now)
+                if elapsed < .milliseconds(260) {
+                    try? await Task.sleep(for: .milliseconds(260) - elapsed)
+                }
                 guard !Task.isCancelled, self.currentConversation?.id == targetConvID else { return }
                 let existingIDs = Set(self.messages.map(\.id))
                 let freshNewer = page.items.filter { !existingIDs.contains($0.id) }
@@ -1100,8 +1232,12 @@ final class ThinkTankViewModel: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                let elapsed = startedAt.duration(to: ContinuousClock.now)
+                if elapsed < .milliseconds(200) {
+                    try? await Task.sleep(for: .milliseconds(200) - elapsed)
+                }
                 guard !Task.isCancelled, self.currentConversation?.id == targetConvID else { return }
-                self.errorMessage = "加载后续消息失败: \(error.localizedDescription)"
+                self.newerHistoryError = error.localizedDescription
             }
         }
     }
@@ -1110,6 +1246,11 @@ final class ThinkTankViewModel: ObservableObject {
         guard let conv = currentConversation else { return }
         flushPendingDeltas(onlyForConversationID: conv.id)
         guard hasMoreNewerMessages else { return }
+        olderHistoryError = nil
+        newerHistoryError = nil
+        lastLoadedOlderCount = nil
+        olderLoadedBannerTask?.cancel()
+        olderLoadedBannerTask = nil
 
         if let cached = conversationCache.memoryEntry(for: conv.id),
            let tail = cached.latestTailMessages, !tail.isEmpty {
@@ -1388,6 +1529,10 @@ final class ThinkTankViewModel: ObservableObject {
                 messages = []
                 hasMoreOlderMessages = false
                 hasMoreNewerMessages = false
+                olderHistoryError = nil
+                newerHistoryError = nil
+                lastLoadedOlderCount = nil
+                olderLoadedBannerTask?.cancel()
                 totalConversationMessages = 0
                 draftText = ""
                 pendingAttachments = []
@@ -1418,6 +1563,10 @@ final class ThinkTankViewModel: ObservableObject {
                 messages = []
                 hasMoreOlderMessages = false
                 hasMoreNewerMessages = false
+                olderHistoryError = nil
+                newerHistoryError = nil
+                lastLoadedOlderCount = nil
+                olderLoadedBannerTask?.cancel()
                 totalConversationMessages = 0
                 draftText = ""
                 pendingAttachments = []
@@ -1780,6 +1929,20 @@ final class ThinkTankViewModel: ObservableObject {
         }
     }
 
+    func resumeFromCheckpoint(agentID: String? = nil) async {
+        guard let conv = currentConversation else { return }
+        guard !isStreaming else { return }
+        var text = "继续"
+        if conv.isGroup, let aid = agentID, !aid.isEmpty {
+            let name = agentName(for: aid)
+            if !name.isEmpty && name != aid {
+                text = "@\(name) 继续"
+            }
+        }
+        draftText = text
+        await sendMessage()
+    }
+
     func sendMessage() async {
         let rawText = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attIDs = pendingAttachments.map { $0.id }
@@ -2127,19 +2290,26 @@ final class ThinkTankViewModel: ObservableObject {
             }
             if st == "awaiting_approval" {
                 awaitingApprovalConversationIDs.insert(convID)
-                let toolLabel = env.data?.displayName ?? env.data?.toolName ?? "本机操作"
-                AccessibilityAnnouncer.announce("工具 \(toolLabel) 等待您的批准确认")
-                notificationService.notifyApprovalRequired(
+                let rawDisplay = (env.data?.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawTool = (env.data?.toolName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let toolLabel = !rawDisplay.isEmpty ? rawDisplay : (!rawTool.isEmpty ? rawTool : "本机操作")
+                let fallbackKey = [env.data?.executionID, env.data?.toolCallID]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty })
+                emitApprovalRequiredNotification(
+                    approvalID: env.data?.approvalID,
+                    fallbackKey: fallbackKey,
                     conversationID: convID,
-                    conversationTitle: conversationTitle(for: convID),
-                    conversationType: conversationTypeString(for: convID),
-                    agentName: agentName(for: env.agentID),
+                    agentID: env.agentID,
                     toolDisplayName: toolLabel
                 )
-            } else if convID != currentConversation?.id,
-                      !st.isEmpty,
-                      st != "awaiting_approval" {
-                awaitingApprovalConversationIDs.remove(convID)
+            } else if !st.isEmpty, st != "awaiting_approval" {
+                if let resolvedApprovalID = env.data?.approvalID, !resolvedApprovalID.isEmpty {
+                    notificationService.dismissApprovalNotification(approvalID: resolvedApprovalID)
+                }
+                if convID != currentConversation?.id && !conversationHasAwaitingApproval(convID) {
+                    awaitingApprovalConversationIDs.remove(convID)
+                }
             }
         case "message.status":
             if let msgID = env.messageID, !msgID.isEmpty, let st = env.data?.status {
@@ -2384,6 +2554,8 @@ final class ThinkTankViewModel: ObservableObject {
             sheetErrorMessage = "后端尚未连接"
             return
         }
+        isCheckingQAScope = true
+        defer { isCheckingQAScope = false }
         sheetErrorMessage = nil
         do {
             scopeCheckResult = try await api.checkQAScope(url: url)
@@ -2405,6 +2577,8 @@ final class ThinkTankViewModel: ObservableObject {
 
     func abortQARun(id: String) async {
         guard let api else { return }
+        abortingQARunIDs.insert(id)
+        defer { abortingQARunIDs.remove(id) }
         sheetErrorMessage = nil
         do {
             try await api.abortQARun(id: id)
@@ -2500,6 +2674,7 @@ final class ThinkTankViewModel: ObservableObject {
         defer { resolvingApprovalIDs.remove(approvalID) }
         do {
             try await api.respondHarnessApproval(id: approvalID, decision: decision, reason: reason)
+            notificationService.dismissApprovalNotification(approvalID: approvalID)
             if decision == "approve_session" {
                 if let targetConvID, currentConversation?.id == targetConvID {
                     sessionAutoApprove = true
@@ -2538,6 +2713,8 @@ final class ThinkTankViewModel: ObservableObject {
 
     func refreshHarnessInspector() async {
         guard let api else { return }
+        isLoadingHarnessInspector = true
+        defer { isLoadingHarnessInspector = false }
         do {
             harnessStatus = try await api.fetchHarnessStatus()
             toolExecutions = try await api.listToolExecutions(conversationID: nil, limit: 80)
@@ -2740,6 +2917,10 @@ final class ThinkTankViewModel: ObservableObject {
                 messages = []
                 hasMoreOlderMessages = false
                 hasMoreNewerMessages = false
+                olderHistoryError = nil
+                newerHistoryError = nil
+                lastLoadedOlderCount = nil
+                olderLoadedBannerTask?.cancel()
                 totalConversationMessages = 0
                 replyingToMessage = nil
                 lastRecalledMemories = []
@@ -2793,13 +2974,19 @@ final class ThinkTankViewModel: ObservableObject {
     }
 
     @discardableResult
-    func saveContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int) async -> Bool {
+    func saveContextPolicy(summaryThreshold: Int, charThreshold: Int, keepRecentWindow: Int, agentWaitTimeoutSec: Int? = nil) async -> Bool {
         let clampedMsg = max(4, min(200, summaryThreshold))
         let clampedChar = max(2000, min(250000, charThreshold))
         let clampedKeep = max(2, min(keepRecentWindow, clampedMsg - 1))
         contextSummaryThreshold = clampedMsg
         contextCharThreshold = clampedChar
         contextKeepRecentWindow = clampedKeep
+        var effectiveTimeout: Int?
+        if let rawTimeout = agentWaitTimeoutSec {
+            let clamped = max(60, min(86400, rawTimeout))
+            self.agentWaitTimeoutSec = clamped
+            effectiveTimeout = clamped
+        }
         guard let api else {
             sheetErrorMessage = "后端尚未连接，请稍后重试"
             return false
@@ -2809,9 +2996,10 @@ final class ThinkTankViewModel: ObservableObject {
             try await api.updateContextPolicy(
                 summaryThreshold: clampedMsg,
                 charThreshold: clampedChar,
-                keepRecentWindow: clampedKeep
+                keepRecentWindow: clampedKeep,
+                agentWaitTimeoutSec: effectiveTimeout
             )
-            showToast(style: .success, message: "上下文窗口策略已更新")
+            showToast(style: .success, message: "上下文与等待策略已更新")
             return true
         } catch {
             errorMessage = "保存上下文窗口设置失败: \(error.localizedDescription)"
@@ -3162,6 +3350,9 @@ final class ThinkTankViewModel: ObservableObject {
             if let v = s.contextKeepRecentWindow, v >= 2 {
                 contextKeepRecentWindow = min(v, max(2, contextSummaryThreshold - 1))
             }
+            if let v = s.agentWaitTimeoutSec, v >= 60 {
+                agentWaitTimeoutSec = v
+            }
         } catch {
             sheetErrorMessage = "读取设置失败: \(error.localizedDescription)"
         }
@@ -3397,14 +3588,28 @@ final class ThinkTankViewModel: ObservableObject {
         guard let conv = currentConversation, let api else { return }
         let convID = conv.id
         if !messages.contains(where: { $0.id == messageID }) {
+            isLocatingHistoryMessage = true
+            let startedAt = ContinuousClock.now
+            defer {
+                if self.currentConversation?.id == convID {
+                    self.isLocatingHistoryMessage = false
+                }
+            }
             let existingTail: [MessageModel]? = hasMoreNewerMessages
                 ? conversationCache.memoryEntry(for: convID)?.latestTailMessages
                 : messages
             if let aroundPage = try? await api.listMessagesPage(conversationID: convID, limit: initialPageSize, aroundMessageID: messageID),
                !aroundPage.items.isEmpty {
+                let elapsed = startedAt.duration(to: ContinuousClock.now)
+                if elapsed < .milliseconds(200) {
+                    try? await Task.sleep(for: .milliseconds(200) - elapsed)
+                }
+                guard currentConversation?.id == convID else { return }
                 messages = aroundPage.items
                 hasMoreOlderMessages = aroundPage.hasMoreBefore
                 hasMoreNewerMessages = aroundPage.hasMoreAfter
+                olderHistoryError = nil
+                newerHistoryError = nil
                 totalConversationMessages = max(aroundPage.total, aroundPage.items.count)
                 let entry = ConversationCacheEntry(
                     conversation: conv,
@@ -3422,6 +3627,7 @@ final class ThinkTankViewModel: ObservableObject {
                 conversationCache.upsert(entry, protecting: convID, persistToDisk: false)
             }
         }
+        guard currentConversation?.id == convID else { return }
         collapsedMessageIDs.remove(messageID)
         bypassAutoCompressMessageIDs.insert(messageID)
         finishDecoding(messageID: messageID)
@@ -3438,7 +3644,7 @@ final class ThinkTankViewModel: ObservableObject {
         highlightClearTask?.cancel()
         highlightedMessageID = messageID
         highlightClearTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1800))
+            try? await Task.sleep(for: .milliseconds(1600))
             guard !Task.isCancelled else { return }
             if self?.highlightedMessageID == messageID {
                 self?.highlightedMessageID = nil
@@ -4234,6 +4440,90 @@ final class ThinkTankViewModel: ObservableObject {
             }
         }
         notifyGlobalTaskProgressChanged()
+    }
+
+    private func markApprovalNotified(_ key: String) -> Bool {
+        guard !key.isEmpty else { return true }
+        guard notifiedApprovalKeys.insert(key).inserted else { return false }
+        notifiedApprovalOrder.append(key)
+        if notifiedApprovalOrder.count > 300 {
+            let excess = notifiedApprovalOrder.count - 150
+            for old in notifiedApprovalOrder.prefix(excess) {
+                notifiedApprovalKeys.remove(old)
+            }
+            notifiedApprovalOrder.removeFirst(excess)
+        }
+        return true
+    }
+
+    private func approvalNotificationKey(for event: HarnessToolEvent) -> String? {
+        let candidates = [event.approvalID, event.executionID, event.toolCallID]
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private func emitApprovalRequiredNotification(
+        approvalID: String?,
+        fallbackKey: String?,
+        conversationID: String,
+        agentID: String?,
+        toolDisplayName: String
+    ) {
+        let trimmedApprovalID = approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedFallback = fallbackKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let dedupeKey = !trimmedApprovalID.isEmpty ? trimmedApprovalID : trimmedFallback
+        guard markApprovalNotified(dedupeKey) else { return }
+
+        let trimmedTool = toolDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedToolLabel = trimmedTool.isEmpty ? "本机操作" : trimmedTool
+        AccessibilityAnnouncer.announce("工具 \(resolvedToolLabel) 等待您的批准确认")
+        notificationService.notifyApprovalRequired(
+            approvalID: trimmedApprovalID.isEmpty ? nil : trimmedApprovalID,
+            conversationID: conversationID,
+            conversationTitle: conversationTitle(for: conversationID),
+            conversationType: conversationTypeString(for: conversationID),
+            agentName: agentName(for: agentID),
+            toolDisplayName: resolvedToolLabel
+        )
+    }
+
+    private func notifyNewlyDiscoveredApprovals(
+        conversationID: String,
+        previousMessages: [MessageModel],
+        mergedMessages: [MessageModel]
+    ) {
+        var previousKeys = Set<String>()
+        for msg in previousMessages where msg.isProcessing {
+            for ev in msg.toolEvents where ev.status == "awaiting_approval" {
+                if let key = approvalNotificationKey(for: ev) {
+                    previousKeys.insert(key)
+                }
+            }
+        }
+        for msg in mergedMessages where msg.isProcessing {
+            for ev in msg.toolEvents where ev.status == "awaiting_approval" {
+                let key = approvalNotificationKey(for: ev)
+                if let key, previousKeys.contains(key) {
+                    continue
+                }
+                awaitingApprovalConversationIDs.insert(conversationID)
+                let rawDisplay = ev.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawTool = ev.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let toolLabel = !rawDisplay.isEmpty ? rawDisplay : (!rawTool.isEmpty ? rawTool : "本机操作")
+                let fallback = !ev.executionID.isEmpty ? ev.executionID : ev.toolCallID
+                emitApprovalRequiredNotification(
+                    approvalID: ev.approvalID,
+                    fallbackKey: fallback,
+                    conversationID: conversationID,
+                    agentID: msg.senderAgentID,
+                    toolDisplayName: toolLabel
+                )
+            }
+        }
     }
 
     private func emitRoundCompletionNotification(conversationID: String, roundID: String) {

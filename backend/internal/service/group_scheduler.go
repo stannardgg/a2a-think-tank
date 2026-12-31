@@ -296,6 +296,7 @@ func (s *ChatService) UpdateConversation(ctx context.Context, id string, in Upda
 
 func (s *ChatService) DeleteConversation(ctx context.Context, id string) error {
 	_ = s.CancelAllInConversation(ctx, id)
+	s.deleteConversationCheckpoints(ctx, id)
 	return s.convRepo.Delete(ctx, id)
 }
 
@@ -582,6 +583,8 @@ func (s *ChatService) dispatchGroupConcurrent(
 	targets []memberTarget,
 	refs []AgentRunRef,
 	runs []*domain.TaskRun,
+	resumeByAgent map[string]*agentResumeOptions,
+	moderatorSynthOnResume bool,
 ) {
 	if dispatchCtx == nil {
 		dispatchCtx = context.Background()
@@ -590,6 +593,9 @@ func (s *ChatService) dispatchGroupConcurrent(
 	transportParts, buildErr := s.buildTransportParts(dispatchCtx, userText, attachments)
 	if buildErr != nil {
 		for i := range targets {
+			if opt := resumeByAgent[targets[i].agent.ID]; opt != nil && opt.Checkpoint != nil {
+				s.markCheckpointStatus(context.Background(), opt.Checkpoint.ID, domain.CheckpointStatusActive)
+			}
 			s.finishWithError(conv.ID, targets[i].agent.ID, refs[i].Message, runs[i], buildErr)
 		}
 		s.publish(conv.ID, domain.StreamEnvelope{
@@ -602,28 +608,42 @@ func (s *ChatService) dispatchGroupConcurrent(
 		})
 		return
 	}
-	var wg sync.WaitGroup
+	var (
+		wg               sync.WaitGroup
+		statusMu         sync.Mutex
+		timedOutAgentIDs []string
+	)
 	for i, target := range targets {
 		wg.Add(1)
 		go func(idx int, t memberTarget) {
 			defer wg.Done()
 			ref := refs[idx]
 			run := runs[idx]
+			var resumeOpt *agentResumeOptions
+			if resumeByAgent != nil {
+				resumeOpt = resumeByAgent[t.agent.ID]
+			}
 
 			if dispatchCtx.Err() != nil {
+				if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+					s.markCheckpointStatus(context.Background(), resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+				}
 				s.cancelPendingPlaceholder(conv.ID, t.agent.ID, ref.Message, run)
 				return
 			}
 
 			if len(attachments) > 0 && s.fileSvc != nil {
 				if err := s.fileSvc.ValidateAgentInputModes(t.agent, attachments); err != nil {
+					if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+						s.markCheckpointStatus(context.Background(), resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+					}
 					s.finishWithError(conv.ID, t.agent.ID, ref.Message, run, err)
 					return
 				}
 			}
 
 			metadata := s.composeAgentMetadata(t.agent.ID, conv.ID, conv.WorkingDir, userText, sharedHistory)
-			s.runAgentStream(
+			status := s.runAgentStream(
 				dispatchCtx,
 				conv.ID,
 				t.agent,
@@ -634,7 +654,13 @@ func (s *ChatService) dispatchGroupConcurrent(
 				run,
 				transportParts,
 				metadata,
+				resumeOpt,
 			)
+			if status == domain.MessageStatusTimedOut {
+				statusMu.Lock()
+				timedOutAgentIDs = append(timedOutAgentIDs, t.agent.ID)
+				statusMu.Unlock()
+			}
 		}(i, target)
 	}
 
@@ -644,7 +670,8 @@ func (s *ChatService) dispatchGroupConcurrent(
 
 	// In moderator mode with an explicit designated moderator (e.g. 测试总控 Agent),
 	// run a final synthesis turn after all routed specialists finish so the orchestrator
-	// consolidates findings and renders a quality gate decision — unless the user canceled.
+	// consolidates findings and renders a quality gate decision — unless the user canceled
+	// or a specialist timed out (in which case synthesis is deferred until "继续" resumes it).
 	if dispatchCtx.Err() == nil && conv.GroupMode == domain.GroupModeModerator && conv.ModeratorAgentID != nil && strings.TrimSpace(*conv.ModeratorAgentID) != "" {
 		modID := strings.TrimSpace(*conv.ModeratorAgentID)
 		alreadySpoke := false
@@ -654,7 +681,15 @@ func (s *ChatService) dispatchGroupConcurrent(
 				break
 			}
 		}
-		if !alreadySpoke {
+		if !alreadySpoke && len(timedOutAgentIDs) > 0 {
+			for _, aid := range timedOutAgentIDs {
+				s.updateCheckpointGroupState(context.Background(), conv.ID, aid, domain.GroupResumeState{
+					GroupMode:           domain.GroupModeModerator,
+					NeedsModeratorSynth: true,
+					ModeratorAgentID:    modID,
+				})
+			}
+		} else if !alreadySpoke && (len(resumeByAgent) == 0 || moderatorSynthOnResume) {
 			if modAgent, err := s.agentSvc.GetByID(context.Background(), modID); err == nil && modAgent.Status != domain.AgentStatusDisabled {
 				modContextID := a2a.NewContextID()
 				for _, m := range conv.Members {
@@ -690,6 +725,7 @@ func (s *ChatService) dispatchGroupConcurrent(
 							modRun,
 							[]domain.Part{{Kind: "text", Text: userText}},
 							meta,
+							nil,
 						)
 						respondedCount++
 					}
@@ -815,10 +851,7 @@ func (s *ChatService) startRoundRobinImplicitPrep(
 		}
 	}
 
-	timeout := 90 * time.Second
-	if target.agent.HarnessConfig != nil && target.agent.HarnessConfig.Enabled {
-		timeout = 3 * time.Minute
-	}
+	timeout := s.EffectiveAgentWaitTimeout(dispatchCtx)
 	prepCtx, prepCancel := context.WithTimeout(dispatchCtx, timeout)
 	handle := &roundRobinPrepHandle{
 		cancel: prepCancel,
@@ -905,6 +938,8 @@ func (s *ChatService) startRoundRobinImplicitPrep(
 // refreshing shared history after every expert so subsequent speakers react to earlier ones.
 // Waiting members implicitly pre-process the task in the background while their loading UI
 // remains in the pending ("等待上一成员回答中") state until their turn begins.
+// If any speaker hits the wait timeout, the remaining speakers/rounds are persisted onto its
+// breakpoint checkpoint so inputting "继续" resumes the speaker and then continues the queue.
 func (s *ChatService) dispatchGroupRoundRobin(
 	dispatchCtx context.Context,
 	conv *domain.Conversation,
@@ -914,15 +949,48 @@ func (s *ChatService) dispatchGroupRoundRobin(
 	targets []memberTarget,
 	refs []AgentRunRef,
 	runs []*domain.TaskRun,
+	resumeByAgent map[string]*agentResumeOptions,
+	rrResumeState *domain.GroupResumeState,
+	memberTargetsByID map[string]memberTarget,
 ) {
 	if dispatchCtx == nil {
 		dispatchCtx = context.Background()
 	}
 	policy := parseGroupPolicy(conv.GroupPolicy)
+	startRound := 0
+	maxRounds := policy.MaxRounds
+	allRoundTargets := targets
+	if rrResumeState != nil {
+		if rrResumeState.CurrentRound >= 0 {
+			startRound = rrResumeState.CurrentRound
+		}
+		if rrResumeState.MaxRounds > 0 {
+			maxRounds = rrResumeState.MaxRounds
+		}
+		if len(rrResumeState.AllSpeakerIDs) > 0 && len(memberTargetsByID) > 0 {
+			rebuilt := make([]memberTarget, 0, len(rrResumeState.AllSpeakerIDs))
+			for _, id := range rrResumeState.AllSpeakerIDs {
+				if mt, ok := memberTargetsByID[id]; ok && mt.agent != nil && mt.agent.Status != domain.AgentStatusDisabled {
+					rebuilt = append(rebuilt, mt)
+				}
+			}
+			if len(rebuilt) > 0 {
+				allRoundTargets = rebuilt
+			}
+		}
+	}
+	allSpeakerIDs := make([]string, 0, len(allRoundTargets))
+	for _, mt := range allRoundTargets {
+		allSpeakerIDs = append(allSpeakerIDs, mt.agent.ID)
+	}
+
 	responded := 0
 	transportParts, buildErr := s.buildTransportParts(dispatchCtx, userText, attachments)
 	if buildErr != nil {
 		for i := range targets {
+			if opt := resumeByAgent[targets[i].agent.ID]; opt != nil && opt.Checkpoint != nil {
+				s.markCheckpointStatus(context.Background(), opt.Checkpoint.ID, domain.CheckpointStatusActive)
+			}
 			s.cancelPendingPlaceholder(conv.ID, targets[i].agent.ID, refs[i].Message, runs[i])
 		}
 		s.publish(conv.ID, domain.StreamEnvelope{
@@ -939,27 +1007,31 @@ func (s *ChatService) dispatchGroupRoundRobin(
 	prepSem := make(chan struct{}, maxRoundRobinImplicitPreps)
 
 roundLoop:
-	for round := 0; round < policy.MaxRounds; round++ {
+	for round := startRound; round < maxRounds; round++ {
+		roundTargets := allRoundTargets
+		if round == startRound {
+			roundTargets = targets
+		}
 		if dispatchCtx.Err() != nil {
-			if round == 0 {
-				for rem := 0; rem < len(targets); rem++ {
-					s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, refs[rem].Message, runs[rem])
+			if round == startRound {
+				for rem := 0; rem < len(roundTargets); rem++ {
+					s.cancelPendingPlaceholder(conv.ID, roundTargets[rem].agent.ID, refs[rem].Message, runs[rem])
 				}
 			}
 			break roundLoop
 		}
 
-		// Prepare placeholders for this round. Round 0 placeholders were created atomically in SendMessage;
+		// Prepare placeholders for this round. Initial round placeholders were created atomically in SendMessage;
 		// subsequent rounds create their placeholders at the start of the round with waiting members marked pending.
-		roundMsgs := make([]*domain.Message, len(targets))
-		roundRuns := make([]*domain.TaskRun, len(targets))
-		if round == 0 {
-			for i := range targets {
+		roundMsgs := make([]*domain.Message, len(roundTargets))
+		roundRuns := make([]*domain.TaskRun, len(roundTargets))
+		if round == startRound {
+			for i := range roundTargets {
 				roundMsgs[i] = refs[i].Message
 				roundRuns[i] = runs[i]
 			}
 		} else {
-			for i, t := range targets {
+			for i, t := range roundTargets {
 				msg, run, err := s.createAgentPlaceholder(context.Background(), conv.ID, t.agent, t.member.A2AContextID, time.Duration(i+1)*time.Millisecond)
 				if err != nil {
 					continue
@@ -984,8 +1056,8 @@ roundLoop:
 		// Launch implicit background pre-processing for waiting speakers (idx >= 1) while speaker 0
 		// begins visibly answering. No events are emitted to the UI during implicit prep.
 		roundBaseHistory := s.buildGroupSharedHistory(context.Background(), conv.ID, userMsgID, policy.ContextWindow)
-		prepHandles := make([]*roundRobinPrepHandle, len(targets))
-		for i := 1; i < len(targets); i++ {
+		prepHandles := make([]*roundRobinPrepHandle, len(roundTargets))
+		for i := 1; i < len(roundTargets); i++ {
 			if roundMsgs[i] == nil {
 				continue
 			}
@@ -997,7 +1069,7 @@ roundLoop:
 				attachments,
 				transportParts,
 				roundBaseHistory,
-				targets[i],
+				roundTargets[i],
 				prepSem,
 			)
 		}
@@ -1011,12 +1083,12 @@ roundLoop:
 			}
 		}
 
-		for idx, t := range targets {
+		for idx, t := range roundTargets {
 			if dispatchCtx.Err() != nil {
 				abortRemainingPreps(idx)
-				for rem := idx; rem < len(targets); rem++ {
+				for rem := idx; rem < len(roundTargets); rem++ {
 					if roundMsgs[rem] != nil {
-						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
+						s.cancelPendingPlaceholder(conv.ID, roundTargets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
 					}
 				}
 				break roundLoop
@@ -1034,8 +1106,16 @@ roundLoop:
 				prepHandles[idx] = nil
 			}
 
+			var resumeOpt *agentResumeOptions
+			if round == startRound && resumeByAgent != nil {
+				resumeOpt = resumeByAgent[t.agent.ID]
+			}
+
 			if len(attachments) > 0 && s.fileSvc != nil {
 				if err := s.fileSvc.ValidateAgentInputModes(t.agent, attachments); err != nil {
+					if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+						s.markCheckpointStatus(context.Background(), resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+					}
 					s.finishWithError(conv.ID, t.agent.ID, agentMsg, run, err)
 					continue
 				}
@@ -1053,7 +1133,7 @@ roundLoop:
 			}
 			metadata := s.composeAgentMetadata(t.agent.ID, conv.ID, conv.WorkingDir, userText, combinedContext)
 
-			s.runAgentStream(
+			status := s.runAgentStream(
 				dispatchCtx,
 				conv.ID,
 				t.agent,
@@ -1064,14 +1144,37 @@ roundLoop:
 				run,
 				transportParts,
 				metadata,
+				resumeOpt,
 			)
 			responded++
 
+			if status == domain.MessageStatusTimedOut {
+				// Pause remaining speakers/rounds and store continuation plan on this speaker's checkpoint.
+				abortRemainingPreps(idx + 1)
+				remIDs := make([]string, 0, len(roundTargets)-idx-1)
+				for rem := idx + 1; rem < len(roundTargets); rem++ {
+					remIDs = append(remIDs, roundTargets[rem].agent.ID)
+					if roundMsgs[rem] != nil {
+						s.cancelPendingPlaceholder(conv.ID, roundTargets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
+					}
+				}
+				if len(remIDs) > 0 || round+1 < maxRounds {
+					s.updateCheckpointGroupState(context.Background(), conv.ID, t.agent.ID, domain.GroupResumeState{
+						GroupMode:           domain.GroupModeRoundRobin,
+						RemainingSpeakerIDs: remIDs,
+						CurrentRound:        round,
+						MaxRounds:           maxRounds,
+						AllSpeakerIDs:       allSpeakerIDs,
+					})
+				}
+				break roundLoop
+			}
+
 			if dispatchCtx.Err() != nil {
 				abortRemainingPreps(idx + 1)
-				for rem := idx + 1; rem < len(targets); rem++ {
+				for rem := idx + 1; rem < len(roundTargets); rem++ {
 					if roundMsgs[rem] != nil {
-						s.cancelPendingPlaceholder(conv.ID, targets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
+						s.cancelPendingPlaceholder(conv.ID, roundTargets[rem].agent.ID, roundMsgs[rem], roundRuns[rem])
 					}
 				}
 				break roundLoop
@@ -1086,7 +1189,7 @@ roundLoop:
 		ConversationID: conv.ID,
 		Data: map[string]any{
 			"responded_count": responded,
-			"rounds":          policy.MaxRounds,
+			"rounds":          maxRounds,
 			"canceled":        dispatchCtx.Err() != nil,
 		},
 	})

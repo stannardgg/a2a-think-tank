@@ -97,12 +97,11 @@ struct TokenUsageDashboardView: View {
 
                 Spacer()
 
-                if vm.isLoadingTokenUsage {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isLoadingTokenUsage,
+                    loadingTitle: "刷新中…",
+                    spinnerTint: .accentColor
+                ) {
                     Task {
                         await vm.refreshTokenUsageOverview(days: vm.tokenUsageDays)
                         await vm.refreshRecentTokenRecords(
@@ -112,13 +111,12 @@ struct TokenUsageDashboardView: View {
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(vm.isLoadingTokenUsage)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
 
                 Button("关闭") {
                     vm.showTokenUsageSheet = false
                 }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 .keyboardShortcut(.cancelAction)
             }
 
@@ -199,15 +197,14 @@ struct TokenUsageDashboardView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if usage.isLive {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
+                    PulsingDotIndicator(color: .green, size: 6)
                 }
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(TokenNumberFormatter.exact(usage.totalTokens))
                     .font(.title2.bold().monospacedDigit())
+                    .contentTransition(.numericText())
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
@@ -219,10 +216,12 @@ struct TokenUsageDashboardView: View {
             HStack(spacing: 10) {
                 Label("入 \(TokenNumberFormatter.exact(usage.inputTokens))", systemImage: "arrow.up.circle.fill")
                     .font(.caption2.monospacedDigit())
+                    .contentTransition(.numericText())
                     .foregroundStyle(.blue)
                     .lineLimit(1)
                 Label("出 \(TokenNumberFormatter.exact(usage.outputTokens))", systemImage: "arrow.down.circle.fill")
                     .font(.caption2.monospacedDigit())
+                    .contentTransition(.numericText())
                     .foregroundStyle(.purple)
                     .lineLimit(1)
             }
@@ -399,21 +398,16 @@ struct TokenUsageDashboardView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                    .fill(isCurrent ? Color.accentColor.opacity(0.07) : AppTheme.cardSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: AppTheme.Radius.md)
-                    .strokeBorder(
-                        effective.isLive
-                            ? Color.green.opacity(0.45)
-                            : (isCurrent ? Color.accentColor.opacity(0.32) : AppTheme.subtleBorder),
-                        lineWidth: 1
-                    )
-            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            InteractiveCardButtonStyle(
+                tint: effective.isLive ? .green : .accentColor,
+                cornerRadius: AppTheme.Radius.md,
+                isSelected: isCurrent,
+                baseFill: isCurrent ? Color.accentColor.opacity(0.07) : AppTheme.cardSurface,
+                borderColor: effective.isLive ? Color.green.opacity(0.45) : AppTheme.subtleBorder
+            )
+        )
         .help("点击切换到「\(item.conversationTitle)」")
     }
 

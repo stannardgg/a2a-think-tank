@@ -31,6 +31,12 @@ type RunRequest struct {
 	DelegationDepth        int
 	ImplicitPrep           bool
 	TestContext            *domain.TestContext
+	// SoftDeadline triggers graceful timeout fallback + breakpoint checkpoint emission
+	// while parent ctx remains alive for the short fallback grace window.
+	SoftDeadline     time.Time
+	OriginalPrompt   string
+	ResumeCheckpoint *domain.TaskCheckpoint
+	ResumeExtraNote  string
 }
 
 // Callbacks streams text deltas, structured tool execution events, and A2A DataPart artifacts back to A2A / WebSocket.
@@ -144,6 +150,29 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 	}
 
 	augmentedPrompt := buildHarnessSystemPrompt(req.SystemPrompt, workDir, cfg, toolSpecs, effectiveTestCtx)
+	if req.ResumeCheckpoint != nil {
+		if resumePrompt := BuildCheckpointResumePrompt(req.ResumeCheckpoint, req.ResumeExtraNote); resumePrompt != "" {
+			augmentedPrompt += "\n\n" + resumePrompt
+		}
+	}
+
+	startedAt := time.Now()
+	workCtx := ctx
+	workCancel := func() {}
+	if !req.SoftDeadline.IsZero() {
+		workCtx, workCancel = context.WithDeadline(ctx, req.SoftDeadline)
+	}
+	defer workCancel()
+
+	isUserCanceled := func(err error) bool {
+		return errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled)
+	}
+	isTimeoutErr := func(err error) bool {
+		if isUserCanceled(err) {
+			return false
+		}
+		return errors.Is(workCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
+	}
 
 	// Parallel read-only tool execution invokes callbacks/audit recorders from multiple
 	// goroutines, so shared state must be guarded.
@@ -224,19 +253,24 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		},
 	}
 
-	toolModel, provider, err := r.createToolCallingModel(ctx, req.LLMConfig, toolInfos)
+	toolModel, provider, err := r.createToolCallingModel(workCtx, req.LLMConfig, toolInfos)
 	if err != nil {
+		if isTimeoutErr(err) {
+			var emptyText strings.Builder
+			_ = r.emitTimeoutFallback(ctx, req, nil, nil, nil, 0, 0, cfg.MaxSteps, "", "", "", "", nil, &emptyText, cb, startedAt, emitDataPart)
+			return emptyText.String(), nil
+		}
 		return "", err
 	}
 	resolvedModel := req.LLMConfig.Model
 	var usageRecorder domain.TokenUsageRecorder
 	if r.llmProvider != nil {
-		_, _, _, resolvedModel = r.llmProvider.ResolveConfig(ctx, req.LLMConfig)
+		_, _, _, resolvedModel = r.llmProvider.ResolveConfig(workCtx, req.LLMConfig)
 		usageRecorder = r.llmProvider.UsageRecorder()
 	}
 
 	if strings.EqualFold(provider, "mock") {
-		return r.runMockHarness(ctx, req, cfg, execCtx, cb, recordExec)
+		return r.runMockHarness(ctx, workCtx, req, cfg, execCtx, cb, recordExec, emitDataPart, startedAt)
 	}
 
 	usageSource := "harness"
@@ -248,10 +282,19 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 
 	convoMsgs := llm.BuildEinoMessages(augmentedPrompt, req.Messages)
 	var fullAssistantText strings.Builder
+	completedSteps := 0
+	lastStepIndex := 0
+	var interruptedPendingCalls []domain.CheckpointToolCall
+	hitTimeout := false
 
 	for step := 1; step <= cfg.MaxSteps; step++ {
-		if ctx.Err() != nil {
-			return fullAssistantText.String(), ctx.Err()
+		lastStepIndex = step
+		if workCtx.Err() != nil {
+			if isUserCanceled(workCtx.Err()) {
+				return fullAssistantText.String(), context.Canceled
+			}
+			hitTimeout = true
+			break
 		}
 
 		if compacted, savedRunes := compactHarnessMessages(convoMsgs, maxHarnessContextRunes); savedRunes > 0 {
@@ -278,8 +321,12 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 			usageRecorder.PublishLiveUsage(stepAttr, stepCallID, provider, resolvedModel, llm.NormalizeTokenUsage(estInput, 0, estInput, true))
 		}
 
-		streamReader, err := toolModel.Stream(ctx, convoMsgs)
+		streamReader, err := toolModel.Stream(workCtx, convoMsgs)
 		if err != nil {
+			if isTimeoutErr(err) {
+				hitTimeout = true
+				break
+			}
 			return fullAssistantText.String(), fmt.Errorf("harness llm stream (step %d): %w", step, err)
 		}
 
@@ -302,9 +349,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 				}
 				final = llm.NormalizeTokenUsage(estInput, estOut, 0, true)
 			}
-			usageRecorder.RecordUsage(ctx, stepAttr, provider, resolvedModel, final)
+			usageRecorder.RecordUsage(context.Background(), stepAttr, provider, resolvedModel, final)
 		}
 
+		streamTimedOut := false
 		for {
 			chunk, recvErr := streamReader.Recv()
 			if errors.Is(recvErr, io.EOF) {
@@ -314,6 +362,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 				streamReader.Close()
 				if stepText.Len() > 0 || stepUsage != nil {
 					recordStepUsage(nil)
+				}
+				if isTimeoutErr(recvErr) {
+					streamTimedOut = true
+					break
 				}
 				return fullAssistantText.String(), recvErr
 			}
@@ -345,6 +397,21 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 					usageRecorder.PublishLiveUsage(stepAttr, stepCallID, provider, resolvedModel, llm.NormalizeTokenUsage(estInput, estOut, 0, true))
 				}
 			}
+			if workCtx.Err() != nil {
+				streamReader.Close()
+				if stepText.Len() > 0 || stepUsage != nil {
+					recordStepUsage(nil)
+				}
+				if isUserCanceled(workCtx.Err()) {
+					return fullAssistantText.String(), context.Canceled
+				}
+				streamTimedOut = true
+				break
+			}
+		}
+		if streamTimedOut {
+			hitTimeout = true
+			break
 		}
 		streamReader.Close()
 
@@ -384,6 +451,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		// files or running diagnostics in parallel), so fan them out concurrently. Any step that
 		// contains a write/exec tool or an approval gate keeps the strict sequential path.
 		toolResults := make([]*ToolResult, len(calls))
+		toolTimedOut := false
 		if len(calls) > 1 && r.allToolCallsParallelSafe(calls, cfg, execCtx) {
 			var (
 				wg       sync.WaitGroup
@@ -403,38 +471,92 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					if ctx.Err() != nil {
+					if workCtx.Err() != nil {
 						errMu.Lock()
 						if firstErr == nil {
-							firstErr = ctx.Err()
+							firstErr = workCtx.Err()
 						}
 						errMu.Unlock()
 						return
 					}
-					res, err := r.executeOneToolCall(ctx, step, tc, cfg, execCtx, safeCB, safeRecord)
+					res, err := r.executeOneToolCall(workCtx, step, tc, cfg, execCtx, safeCB, safeRecord)
+					if res != nil {
+						toolResults[idx] = res
+					}
 					if err != nil {
 						errMu.Lock()
-						if firstErr == nil {
+						if firstErr == nil || errors.Is(err, context.Canceled) {
 							firstErr = err
 						}
 						errMu.Unlock()
 						return
 					}
-					toolResults[idx] = res
 				}(i, calls[i])
 			}
 			wg.Wait()
 			if firstErr != nil {
-				return fullAssistantText.String(), firstErr
+				if isTimeoutErr(firstErr) {
+					for i, tc := range calls {
+						if toolResults[i] == nil {
+							interruptedPendingCalls = append(interruptedPendingCalls, domain.CheckpointToolCall{
+								ID:        tc.ID,
+								Name:      tc.Function.Name,
+								Arguments: tc.Function.Arguments,
+							})
+						}
+					}
+					toolTimedOut = true
+				} else {
+					return fullAssistantText.String(), firstErr
+				}
 			}
 		} else {
 			for idx, tc := range calls {
-				res, err := r.executeOneToolCall(ctx, step, tc, cfg, execCtx, cb, recordExec)
+				if workCtx.Err() != nil {
+					if isUserCanceled(workCtx.Err()) {
+						return fullAssistantText.String(), context.Canceled
+					}
+					for rem := idx; rem < len(calls); rem++ {
+						interruptedPendingCalls = append(interruptedPendingCalls, domain.CheckpointToolCall{
+							ID:        calls[rem].ID,
+							Name:      calls[rem].Function.Name,
+							Arguments: calls[rem].Function.Arguments,
+						})
+					}
+					toolTimedOut = true
+					break
+				}
+				res, err := r.executeOneToolCall(workCtx, step, tc, cfg, execCtx, cb, recordExec)
+				if res != nil {
+					toolResults[idx] = res
+				}
 				if err != nil {
+					if isTimeoutErr(err) {
+						for rem := idx; rem < len(calls); rem++ {
+							interruptedPendingCalls = append(interruptedPendingCalls, domain.CheckpointToolCall{
+								ID:        calls[rem].ID,
+								Name:      calls[rem].Function.Name,
+								Arguments: calls[rem].Function.Arguments,
+							})
+						}
+						toolTimedOut = true
+						break
+					}
 					return fullAssistantText.String(), err
 				}
-				toolResults[idx] = res
 			}
+		}
+
+		if toolTimedOut {
+			// Record any partial tool results obtained before timeout into convoMsgs so the
+			// timeout summary synthesis has access to every completed observation.
+			for idx, tc := range calls {
+				if res := toolResults[idx]; res != nil && strings.TrimSpace(res.Output) != "" {
+					convoMsgs = append(convoMsgs, schema.ToolMessage(res.Output, tc.ID, schema.WithToolName(tc.Function.Name)))
+				}
+			}
+			hitTimeout = true
+			break
 		}
 
 		for idx, tc := range calls {
@@ -457,6 +579,8 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 				pendingImages = append(pendingImages, res)
 			}
 		}
+
+		completedSteps = step
 
 		// Inject captured screenshots as a follow-up multimodal user observation for vision-capable models.
 		if len(pendingImages) > 0 {
@@ -490,17 +614,42 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		}
 	}
 
-	if ctx.Err() != nil {
-		return fullAssistantText.String(), ctx.Err()
+	if isUserCanceled(ctx.Err()) {
+		return fullAssistantText.String(), context.Canceled
 	}
 
-	// Max steps reached while the model still requested tools: run a tool-free fallback synthesis
-	// turn so the user always gets a coherent summary of gathered results instead of a limit error.
 	stepExecMu.Lock()
 	execSnapshot := make([]domain.ToolExecution, len(stepExecs))
 	copy(execSnapshot, stepExecs)
 	stepExecMu.Unlock()
 
+	if hitTimeout || isTimeoutErr(workCtx.Err()) {
+		if err := r.emitTimeoutFallback(
+			ctx,
+			req,
+			convoMsgs,
+			execSnapshot,
+			interruptedPendingCalls,
+			completedSteps,
+			lastStepIndex,
+			cfg.MaxSteps,
+			provider,
+			resolvedModel,
+			usageSource,
+			usageMsgID,
+			usageRecorder,
+			&fullAssistantText,
+			cb,
+			startedAt,
+			emitDataPart,
+		); err != nil {
+			return fullAssistantText.String(), err
+		}
+		return fullAssistantText.String(), nil
+	}
+
+	// Max steps reached while the model still requested tools: run a tool-free fallback synthesis
+	// turn so the user always gets a coherent summary of gathered results instead of a limit error.
 	if err := r.synthesizeMaxStepsFallback(
 		ctx,
 		req,
@@ -517,6 +666,177 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, cb Callbacks) (string,
 		return fullAssistantText.String(), err
 	}
 	return fullAssistantText.String(), nil
+}
+
+// emitTimeoutFallback outputs already-processed results (attempting a fast LLM digest within the
+// grace window when possible, and falling back deterministically otherwise) and emits a structured
+// task_checkpoint DataPart so the user can input "继续" to resume from the exact saved breakpoint.
+func (r *Runner) emitTimeoutFallback(
+	parentCtx context.Context,
+	req RunRequest,
+	convoMsgs []*schema.Message,
+	stepExecs []domain.ToolExecution,
+	pendingCalls []domain.CheckpointToolCall,
+	completedSteps int,
+	lastStepIndex int,
+	maxSteps int,
+	provider string,
+	resolvedModel string,
+	usageSource string,
+	usageMsgID string,
+	usageRecorder domain.TokenUsageRecorder,
+	fullAssistantText *strings.Builder,
+	cb Callbacks,
+	startedAt time.Time,
+	emitDataPart func(map[string]any),
+) error {
+	if errors.Is(parentCtx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+
+	rawPartialText := fullAssistantText.String()
+	traj := BuildCheckpointTrajectory(
+		req,
+		completedSteps,
+		lastStepIndex,
+		maxSteps,
+		rawPartialText,
+		stepExecs,
+		pendingCalls,
+		time.Since(startedAt),
+	)
+
+	emitSeparatorIfNeeded := func() error {
+		if fullAssistantText.Len() == 0 {
+			return nil
+		}
+		cur := fullAssistantText.String()
+		if strings.HasSuffix(cur, "\n\n") {
+			return nil
+		}
+		sep := "\n\n"
+		if strings.HasSuffix(cur, "\n") {
+			sep = "\n"
+		}
+		fullAssistantText.WriteString(sep)
+		if cb.OnTextDelta != nil {
+			return cb.OnTextDelta(sep)
+		}
+		return nil
+	}
+
+	// Attempt a fast tool-free LLM digest only when we have gathered tool results AND parentCtx
+	// still has enough grace time remaining (avoid blocking when parentCtx already expired).
+	synthesizedByLLM := false
+	if len(stepExecs) > 0 && parentCtx.Err() == nil && !strings.EqualFold(provider, "mock") {
+		graceBudget := 15 * time.Second
+		if dl, ok := parentCtx.Deadline(); ok {
+			rem := time.Until(dl) - time.Second
+			if rem < graceBudget {
+				graceBudget = rem
+			}
+		}
+		if graceBudget >= 1500*time.Millisecond {
+			sumCtx, sumCancel := context.WithTimeout(parentCtx, graceBudget)
+			summaryMsgs := buildTimeoutSummaryMessages(convoMsgs, stepExecs, rawPartialText)
+			summaryModel, _, modelErr := r.createToolCallingModel(sumCtx, req.LLMConfig, nil)
+			if modelErr == nil && summaryModel != nil {
+				var summaryText strings.Builder
+				streamReader, streamErr := summaryModel.Stream(sumCtx, summaryMsgs)
+				if streamErr == nil {
+					sepEmitted := false
+					streamedOK := false
+					for {
+						chunk, recvErr := streamReader.Recv()
+						if errors.Is(recvErr, io.EOF) {
+							streamedOK = true
+							break
+						}
+						if recvErr != nil {
+							break
+						}
+						if chunk != nil && chunk.Content != "" {
+							if !sepEmitted {
+								if err := emitSeparatorIfNeeded(); err != nil {
+									streamReader.Close()
+									sumCancel()
+									return err
+								}
+								sepEmitted = true
+							}
+							summaryText.WriteString(chunk.Content)
+							fullAssistantText.WriteString(chunk.Content)
+							if cb.OnTextDelta != nil {
+								if err := cb.OnTextDelta(chunk.Content); err != nil {
+									streamReader.Close()
+									sumCancel()
+									return err
+								}
+							}
+						}
+					}
+					streamReader.Close()
+					if streamedOK && strings.TrimSpace(summaryText.String()) != "" {
+						synthesizedByLLM = true
+						if usageRecorder != nil {
+							estIn := llm.EstimateEinoMessagesInputTokens(summaryMsgs)
+							estOut := llm.EstimateTextTokens(summaryText.String())
+							if estIn > 0 || estOut > 0 {
+								usageRecorder.RecordUsage(context.Background(), domain.TokenUsageAttribution{
+									ConversationID: req.ConversationID,
+									MessageID:      usageMsgID,
+									TaskRunID:      req.TaskRunID,
+									AgentID:        req.Agent.ID,
+									Source:         usageSource,
+									CallID:         domain.NewID("htimeout_"),
+								}, provider, resolvedModel, llm.NormalizeTokenUsage(estIn, estOut, 0, true))
+							}
+						}
+					}
+				}
+			}
+			sumCancel()
+		}
+	}
+
+	if errors.Is(parentCtx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+
+	if synthesizedByLLM {
+		if !strings.Contains(fullAssistantText.String(), TimeoutFallbackMarker) {
+			fullAssistantText.WriteString(TimeoutResumeHintSuffix)
+			if cb.OnTextDelta != nil {
+				_ = cb.OnTextDelta(TimeoutResumeHintSuffix)
+			}
+		}
+	} else {
+		fallback := BuildTimeoutFallbackSummary(stepExecs, rawPartialText, pendingCalls)
+		if strings.TrimSpace(fallback) != "" {
+			if len(stepExecs) > 0 || len(pendingCalls) > 0 {
+				_ = emitSeparatorIfNeeded()
+			}
+			fullAssistantText.WriteString(fallback)
+			if cb.OnTextDelta != nil {
+				_ = cb.OnTextDelta(fallback)
+			}
+		}
+	}
+
+	if emitDataPart != nil {
+		emitDataPart(map[string]any{
+			"kind":            "task_checkpoint",
+			"timed_out":       true,
+			"reason":          "timeout",
+			"original_prompt": traj.OriginalUserPrompt,
+			"partial_text":    traj.PartialText,
+			"tool_summary":    BuildToolExecDigest(stepExecs),
+			"completed_steps": traj.CompletedSteps,
+			"max_steps":       traj.MaxSteps,
+			"trajectory":      traj,
+		})
+	}
+	return nil
 }
 
 // synthesizeMaxStepsFallback performs a tool-free final summary turn over the gathered trajectory,

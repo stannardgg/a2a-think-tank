@@ -106,7 +106,7 @@ func isGeminiNativeInlineMime(mimeType string) bool {
 // idle connection goroutines are reused instead of leaking a fresh pool per call.
 var geminiHTTPTransport = func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.ResponseHeaderTimeout = 10 * time.Minute
 	return transport
 }()
 
@@ -335,7 +335,7 @@ func doGeminiGenerate(ctx context.Context, endpoint, apiKey string, payload *gem
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("x-goog-api-key", apiKey)
 
-		resp, doErr := newGeminiHTTPClient(60 * time.Second).Do(req)
+		resp, doErr := newGeminiHTTPClient(0).Do(req)
 		if doErr != nil {
 			return fmt.Errorf("gemini generate request: %w", doErr)
 		}

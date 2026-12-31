@@ -197,7 +197,9 @@ func (g *QAGovernanceService) RunStagedQAPlanAsync(req harness.StagedQAPlanReque
 				signal(readyResult{err: domain.InternalErrorf("QA 任务执行异常: %v", r)})
 			}
 		}()
-		run, err := g.runStagedQAPlanWithHooks(context.Background(), req, nil, nil, nil, func(run *domain.QARunRecord) {
+		runCtx, runCancel := context.WithTimeout(context.Background(), domain.DefaultAgentWaitTimeout)
+		defer runCancel()
+		run, err := g.runStagedQAPlanWithHooks(runCtx, req, nil, nil, nil, func(run *domain.QARunRecord) {
 			// Hand the HTTP layer a detached snapshot: the background goroutine keeps mutating
 			// the live record (stages/findings/status) while the response is being serialized.
 			signal(readyResult{run: cloneQARunRecordSnapshot(run)})
@@ -726,6 +728,12 @@ func (g *QAGovernanceService) runStagedQAPlanWithHooks(
 		runRecord.Summary = fmt.Sprintf(
 			"已触发 5xx 全局熔断（%s）；已中止 %d 个在途专家任务，累计核验确认缺陷 %d 项、疑似告警 %d 项。",
 			runRecord.CircuitBreaker.Reason, runRecord.CircuitBreaker.CanceledTasksCount, runRecord.ConfirmedDefects, runRecord.SuspectedAlerts,
+		)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		runRecord.Status = "timed_out"
+		runRecord.Summary = fmt.Sprintf(
+			"测试编排达到等待时间上限，已保留已执行的阶段结果与证据；累计核验确认缺陷 %d 项、疑似告警 %d 项，可输入「继续」恢复未完成测试。",
+			runRecord.ConfirmedDefects, runRecord.SuspectedAlerts,
 		)
 	case ctx.Err() != nil:
 		runRecord.Status = "canceled"

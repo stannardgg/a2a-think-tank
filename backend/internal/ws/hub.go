@@ -25,7 +25,8 @@ const (
 	// so reconnecting clients can replay everything published after their last_seq.
 	defaultEventRingSize = 256
 	// streamIdleTTL bounds how long an idle conversation event buffer stays in memory.
-	streamIdleTTL = 30 * time.Minute
+	// Exceeds DefaultAgentWaitTimeout (2h) so long quiet runs keep their replay buffer intact.
+	streamIdleTTL = 3 * time.Hour
 )
 
 var upgrader = websocket.Upgrader{

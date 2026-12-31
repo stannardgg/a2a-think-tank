@@ -16,7 +16,8 @@ const (
 	// hostedTaskStoreMaxEntries bounds the number of in-memory hosted task snapshots.
 	hostedTaskStoreMaxEntries = 256
 	// hostedTaskStoreTTL is the idle time after which an unused task snapshot is evicted.
-	hostedTaskStoreTTL = 30 * time.Minute
+	// Exceeds DefaultAgentWaitTimeout (2h) so long-running tasks are never evicted mid-flight.
+	hostedTaskStoreTTL = 3 * time.Hour
 )
 
 // boundedTaskStore is a size- and TTL-bounded a2asrv.TaskStore replacement for the default

@@ -99,6 +99,18 @@ func registerChat(v1 *gin.RouterGroup, deps Dependencies) {
 			c.JSON(http.StatusOK, gin.H{"items": runs})
 		})
 
+		v1.GET("/conversations/:id/checkpoints", func(c *gin.Context) {
+			items, err := deps.ChatSvc.ListActiveCheckpoints(c.Request.Context(), c.Param("id"))
+			if err != nil {
+				writeServiceErr(c, err)
+				return
+			}
+			if items == nil {
+				items = []domain.TaskCheckpoint{}
+			}
+			c.JSON(http.StatusOK, gin.H{"items": items})
+		})
+
 		v1.GET("/messages/search", func(c *gin.Context) {
 			q := strings.TrimSpace(c.Query("q"))
 			if q == "" {

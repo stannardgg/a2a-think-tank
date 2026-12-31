@@ -108,8 +108,11 @@ final class AttachmentImageService: @unchecked Sendable {
     }
 }
 
+@MainActor
 final class AttachmentImageLoadState: ObservableObject {
     @Published var image: NSImage?
+    @Published var isLoading: Bool = false
+    @Published var didFail: Bool = false
 }
 
 /// Flicker-free attachment image view keyed by attachment ID (never by a token-bearing URL).
@@ -124,6 +127,7 @@ struct AttachmentImageView: View {
     var contentMode: ContentMode = .fit
     var showsFallbackLabel: Bool = true
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var loadState = AttachmentImageLoadState()
 
     private var image: NSImage? {
@@ -131,7 +135,7 @@ struct AttachmentImageView: View {
     }
 
     var body: some View {
-        Group {
+        ZStack {
             if let img = image {
                 Image(nsImage: img)
                     .resizable()
@@ -139,30 +143,90 @@ struct AttachmentImageView: View {
                     .frame(width: fixedWidth, height: fixedHeight)
                     .frame(maxWidth: fixedWidth == nil ? maxWidth : nil, maxHeight: fixedHeight == nil ? maxHeight : nil)
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-            } else if showsFallbackLabel {
-                Label(fallbackLabel, systemImage: "photo")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(8)
-                    .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: cornerRadius))
+                    .transition(.opacity)
+            } else if loadState.isLoading {
+                loadingPlaceholder
+                    .transition(.opacity)
+            } else if loadState.didFail {
+                failedPlaceholder
+                    .transition(.opacity)
             } else {
-                Image(systemName: "photo")
-                    .font(.caption)
-                    .foregroundStyle(.tint)
-                    .frame(width: fixedWidth, height: fixedHeight)
-                    .background(Color.accentColor.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                loadingPlaceholder
+                    .transition(.opacity)
             }
         }
+        .animation(AppTheme.Motion.surfaceCrossfade(reduceMotion: reduceMotion), value: image != nil)
+        .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: loadState.didFail)
         .task(id: attachmentID) {
             if let cached = AttachmentImageService.shared.cachedImage(for: attachmentID) {
+                loadState.isLoading = false
+                loadState.didFail = false
                 loadState.image = cached
                 return
             }
+            loadState.image = nil
+            loadState.didFail = false
+            loadState.isLoading = true
             let loaded = await AttachmentImageService.shared.image(for: attachmentID)
-            if !Task.isCancelled {
+            guard !Task.isCancelled else { return }
+            loadState.isLoading = false
+            if let loaded {
                 loadState.image = loaded
+                loadState.didFail = false
+            } else {
+                loadState.didFail = true
             }
+        }
+    }
+
+    @ViewBuilder
+    private var loadingPlaceholder: some View {
+        if let fixedWidth, let fixedHeight {
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(AppTheme.subtleFill)
+                RotatingArcSpinner(size: min(fixedWidth, fixedHeight) <= 28 ? 11 : 15, lineWidth: 1.6, tint: .secondary)
+            }
+            .frame(width: fixedWidth, height: fixedHeight)
+        } else {
+            VStack(spacing: 6) {
+                RotatingArcSpinner(size: 16, lineWidth: 1.8, tint: .secondary)
+                if showsFallbackLabel {
+                    Text(fallbackLabel.isEmpty ? "加载图片…" : fallbackLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: min(maxWidth, 160), height: min(maxHeight, 96))
+            .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(AppTheme.subtleBorder.opacity(0.65), lineWidth: 0.75)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var failedPlaceholder: some View {
+        if showsFallbackLabel {
+            Label("图片加载失败", systemImage: "photo.badge.exclamationmark")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(AppTheme.subtleBorder, lineWidth: 0.75)
+                )
+        } else {
+            Image(systemName: "photo")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: fixedWidth, height: fixedHeight)
+                .background(AppTheme.subtleFill)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         }
     }
 }

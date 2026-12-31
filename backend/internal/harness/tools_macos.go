@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -242,8 +243,11 @@ func execRunAppleScript(ctx context.Context, argsJSON string, execCtx ExecContex
 	}
 
 	timeoutSec := execCtx.CommandTimeoutS
-	if timeoutSec <= 0 || timeoutSec > 120 {
+	if timeoutSec <= 0 {
 		timeoutSec = 30
+	}
+	if timeoutSec > domain.DefaultAgentWaitTimeoutSec {
+		timeoutSec = domain.DefaultAgentWaitTimeoutSec
 	}
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()

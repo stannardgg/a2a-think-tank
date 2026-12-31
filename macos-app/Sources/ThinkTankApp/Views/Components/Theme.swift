@@ -169,6 +169,7 @@ enum AppLabels {
         case "rejected": return "已拒绝"
         case "blocked": return "已拦截"
         case "canceled": return "已取消"
+        case "timed_out": return "超时暂停"
         case "failed": return "失败"
         default: return status
         }
@@ -179,7 +180,7 @@ enum AppLabels {
         case "awaiting_approval": return .orange
         case "running": return .blue
         case "completed": return .green
-        case "rejected": return .orange
+        case "rejected", "timed_out": return .orange
         case "blocked", "failed": return .red
         default: return .secondary
         }
@@ -192,6 +193,7 @@ enum AppLabels {
         case "aborted_circuit_breaker": return "已熔断中止"
         case "blocked_scope": return "白名单拦截"
         case "canceled": return "已取消"
+        case "timed_out": return "超时兜底"
         case "failed": return "执行失败"
         case "pending": return "等待中"
         default: return status
@@ -216,6 +218,7 @@ enum AppLabels {
         case "aborted_circuit_breaker": return "熔断中止"
         case "blocked_scope": return "白名单拦截"
         case "canceled": return "已取消"
+        case "timed_out": return "超时暂停"
         case "failed": return "失败"
         default: return status
         }
@@ -242,6 +245,7 @@ struct AppToast: Identifiable, Equatable, Sendable {
     enum Style: Equatable, Sendable {
         case info
         case success
+        case warning
         case error
     }
 
@@ -281,9 +285,8 @@ struct InlineErrorBanner: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, isDestructive: true))
                 .accessibilityLabel("关闭错误提示")
             }
         }
@@ -306,6 +309,7 @@ struct GlobalToastOverlay: View {
         switch toast.style {
         case .info: return .accentColor
         case .success: return .green
+        case .warning: return .orange
         case .error: return .red
         }
     }
@@ -314,6 +318,7 @@ struct GlobalToastOverlay: View {
         switch toast.style {
         case .info: return "info.circle.fill"
         case .success: return "checkmark.circle.fill"
+        case .warning: return "hand.raised.fill"
         case .error: return "exclamationmark.triangle.fill"
         }
     }
@@ -334,8 +339,8 @@ struct GlobalToastOverlay: View {
                 Button(undoTitle) {
                     onUndo()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(InteractivePillButtonStyle(tint: accentColor, isEmphasized: true, horizontalPadding: 9, verticalPadding: 3))
+                .font(.caption.weight(.medium))
             }
 
             Button {
@@ -343,9 +348,8 @@ struct GlobalToastOverlay: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary))
             .accessibilityLabel("关闭提示")
         }
         .padding(.horizontal, 14)

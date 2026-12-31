@@ -98,6 +98,7 @@ struct QASuiteView: View {
                 Button("关闭") {
                     vm.showQASuiteManager = false
                 }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 .keyboardShortcut(.cancelAction)
             }
 
@@ -145,8 +146,8 @@ struct QASuiteView: View {
     private var presetsTab: some View {
         VStack(alignment: .leading, spacing: 12) {
             if vm.qaPresets.isEmpty {
-                VStack(spacing: 8) {
-                    ProgressView()
+                VStack(spacing: 10) {
+                    RotatingArcSpinner(size: 20, lineWidth: 2.2, tint: .purple)
                     Text("正在加载内置测试 Agent 套件目录…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -169,7 +170,11 @@ struct QASuiteView: View {
                 Toggle("包含（可选）A2A 合规 Agent", isOn: $ui.includeOptional)
                 Toggle("创建/保留「全栈软件测试智囊团」群聊", isOn: $ui.createGroup)
                 Spacer()
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isProvisioningQASuite,
+                    loadingTitle: "配置中…",
+                    spinnerTint: .white
+                ) {
                     Task {
                         let ok = await vm.ensureQASuite(includeOptional: ui.includeOptional, createGroup: ui.createGroup)
                         if ok {
@@ -177,17 +182,9 @@ struct QASuiteView: View {
                         }
                     }
                 } label: {
-                    if vm.isProvisioningQASuite {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.small)
-                            Text("配置中…")
-                        }
-                    } else {
-                        Label("一键补齐全部测试 Agent", systemImage: "wand.and.stars")
-                    }
+                    Label("一键补齐全部测试 Agent", systemImage: "wand.and.stars")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(vm.isProvisioningQASuite)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary))
             }
         }
     }
@@ -243,10 +240,16 @@ struct QASuiteView: View {
                             .onSubmit {
                                 Task { await vm.checkQAScope(url: ui.scopeProbeInput) }
                             }
-                        Button("校验 URL") {
+                        AsyncActionButton(
+                            isLoading: vm.isCheckingQAScope,
+                            loadingTitle: "校验中…",
+                            spinnerTint: .accentColor
+                        ) {
                             Task { await vm.checkQAScope(url: ui.scopeProbeInput) }
+                        } label: {
+                            Text("校验 URL")
                         }
-                        .controlSize(.small)
+                        .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                     }
                     if let res = vm.scopeCheckResult {
                         HStack(spacing: 6) {
@@ -286,7 +289,13 @@ struct QASuiteView: View {
                     ui.load(from: .defaultPolicy)
                     ui.saveNotice = nil
                 }
-                Button {
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
+
+                AsyncActionButton(
+                    isLoading: vm.isSavingGuardrails,
+                    loadingTitle: "保存中…",
+                    spinnerTint: .white
+                ) {
                     Task {
                         let ok = await vm.saveQAGuardrails(ui.buildPolicy())
                         if ok {
@@ -295,17 +304,9 @@ struct QASuiteView: View {
                         }
                     }
                 } label: {
-                    if vm.isSavingGuardrails {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.small)
-                            Text("保存中…")
-                        }
-                    } else {
-                        Label("保存治理策略", systemImage: "checkmark.shield.fill")
-                    }
+                    Label("保存治理策略", systemImage: "checkmark.shield.fill")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(vm.isSavingGuardrails)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary))
             }
         }
     }
@@ -319,17 +320,26 @@ struct QASuiteView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isLoadingQARuns,
+                    loadingTitle: "刷新中…",
+                    spinnerTint: .accentColor
+                ) {
                     Task { await vm.refreshQARuns() }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
-                .controlSize(.small)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
             }
 
             if vm.isLoadingQARuns && vm.qaRuns.isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    RotatingArcSpinner(size: 20, lineWidth: 2.2, tint: .accentColor)
+                    Text("正在加载运行审计记录…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if vm.qaRuns.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "shield.lefthalf.filled")
@@ -378,15 +388,16 @@ struct QASuiteView: View {
                 Spacer()
 
                 if run.status == "running" {
-                    Button(role: .destructive) {
+                    AsyncActionButton(
+                        isLoading: vm.abortingQARunIDs.contains(run.id),
+                        loadingTitle: "熔断中…",
+                        spinnerTint: .white
+                    ) {
                         Task { await vm.abortQARun(id: run.id) }
                     } label: {
                         Label("紧急熔断", systemImage: "bolt.slash.fill")
-                            .font(.caption)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .destructive, controlSize: .small))
                 }
             }
 
@@ -522,8 +533,7 @@ struct QASuiteView: View {
                         vm.showQASuiteManager = false
                         Task { await vm.applySelection(.agent(existing.id)) }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 } else {
                     Button("添加") {
                         Task {
@@ -534,8 +544,7 @@ struct QASuiteView: View {
                             )
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
                     .disabled(vm.isProvisioningQASuite)
                 }
             }

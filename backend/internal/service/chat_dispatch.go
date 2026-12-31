@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/a2a-think-tank/backend/internal/domain"
+	"github.com/a2a-think-tank/backend/internal/harness"
 	"github.com/a2a-think-tank/backend/internal/llm"
 	"github.com/a2a-think-tank/backend/internal/obs"
 	"github.com/a2aproject/a2a-go/a2a"
@@ -34,9 +35,113 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 		return nil, domain.NewValidationError("conversation has no agent members")
 	}
 
+	// Check for resumable timeout breakpoints in this conversation before routing targets.
+	activeCheckpoints, _ := s.listActiveCheckpoints(ctx, conv.ID)
+	var resumeByAgent map[string]*agentResumeOptions
+	var rrResumeState *domain.GroupResumeState
+	var moderatorSynthOnResume bool
+	var resumeOriginalPrompt string
+
+	var memberNames []string
+	var memberTargetsByID map[string]memberTarget
+	if len(activeCheckpoints) > 0 {
+		mIDs := make([]string, 0, len(conv.Members))
+		for _, m := range conv.Members {
+			mIDs = append(mIDs, m.AgentID)
+		}
+		if agentsByID, mapErr := s.agentSvc.GetByIDs(ctx, mIDs); mapErr == nil {
+			memberTargetsByID = make(map[string]memberTarget, len(conv.Members))
+			for _, m := range conv.Members {
+				if ag := agentsByID[m.AgentID]; ag != nil {
+					memberNames = append(memberNames, ag.Name)
+					memberTargetsByID[ag.ID] = memberTarget{member: m, agent: ag}
+				}
+			}
+		}
+		if isResume, extraNote := parseResumeIntent(trimmed, memberNames); isResume {
+			mentionSet := make(map[string]bool, len(mentionAgentIDs))
+			for _, id := range mentionAgentIDs {
+				mentionSet[id] = true
+			}
+			for _, mt := range memberTargetsByID {
+				if mt.agent != nil && strings.Contains(trimmed, "@"+mt.agent.Name) {
+					mentionSet[mt.agent.ID] = true
+				}
+			}
+
+			selected := make([]domain.TaskCheckpoint, 0, len(activeCheckpoints))
+			for _, cp := range activeCheckpoints {
+				if len(mentionSet) > 0 && !mentionSet[cp.AgentID] {
+					continue
+				}
+				if _, ok := memberTargetsByID[cp.AgentID]; !ok {
+					continue
+				}
+				if mt := memberTargetsByID[cp.AgentID]; mt.agent == nil || mt.agent.Status == domain.AgentStatusDisabled {
+					continue
+				}
+				selected = append(selected, cp)
+			}
+			if len(selected) > 0 {
+				resumeByAgent = make(map[string]*agentResumeOptions, len(selected))
+				for i := range selected {
+					cpCopy := selected[i]
+					resumeByAgent[cpCopy.AgentID] = &agentResumeOptions{
+						Checkpoint: &cpCopy,
+						ExtraNote:  extraNote,
+					}
+					if resumeOriginalPrompt == "" && strings.TrimSpace(cpCopy.OriginalPrompt) != "" {
+						resumeOriginalPrompt = cpCopy.OriginalPrompt
+					}
+					if gs := parseGroupResumeState(cpCopy.GroupStateJSON); gs != nil {
+						if gs.GroupMode == domain.GroupModeRoundRobin && rrResumeState == nil {
+							rrResumeState = gs
+						}
+						if gs.NeedsModeratorSynth {
+							moderatorSynthOnResume = true
+						}
+					}
+				}
+			}
+		}
+		if len(resumeByAgent) == 0 {
+			// User sent a new unrelated prompt: supersede stale breakpoints so they don't hijack later turns.
+			s.supersedeConversationCheckpoints(ctx, conv.ID)
+		}
+	}
+
 	// Resolve targets first (for group @mention mode, fail fast before persisting if nobody is mentioned).
 	var targets []memberTarget
-	if conv.Type == domain.ConversationTypeGroup {
+	if len(resumeByAgent) > 0 {
+		if conv.Type == domain.ConversationTypeGroup && conv.GroupMode == domain.GroupModeRoundRobin && rrResumeState != nil {
+			// Resume the paused speaker first, followed by any remaining speakers from the interrupted round.
+			added := make(map[string]bool)
+			for _, cp := range activeCheckpoints {
+				if _, ok := resumeByAgent[cp.AgentID]; ok && !added[cp.AgentID] {
+					if mt, exists := memberTargetsByID[cp.AgentID]; exists {
+						targets = append(targets, mt)
+						added[cp.AgentID] = true
+					}
+				}
+			}
+			for _, remID := range rrResumeState.RemainingSpeakerIDs {
+				if !added[remID] {
+					if mt, exists := memberTargetsByID[remID]; exists && mt.agent != nil && mt.agent.Status != domain.AgentStatusDisabled {
+						targets = append(targets, mt)
+						added[remID] = true
+					}
+				}
+			}
+		} else {
+			for _, cp := range activeCheckpoints {
+				if _, ok := resumeByAgent[cp.AgentID]; ok {
+					if mt, exists := memberTargetsByID[cp.AgentID]; exists {
+						targets = append(targets, mt)
+					}
+				}
+			}
+		}
+	} else if conv.Type == domain.ConversationTypeGroup {
 		targets, err = s.resolveGroupTargets(ctx, conv, trimmed, mentionAgentIDs)
 		if err != nil {
 			return nil, err
@@ -48,6 +153,13 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 			return nil, domain.NewInternalError(fmt.Errorf("load member agent: %w", err))
 		}
 		targets = []memberTarget{{member: member, agent: agent}}
+	}
+
+	// Transition selected checkpoints to resuming once targets are resolved.
+	for _, opt := range resumeByAgent {
+		if opt != nil && opt.Checkpoint != nil {
+			s.markCheckpointStatus(ctx, opt.Checkpoint.ID, domain.CheckpointStatusResuming)
+		}
 	}
 
 	// Load attachments. For direct chat, enforce strict upfront modality check;
@@ -149,6 +261,10 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 	if conv.Type == domain.ConversationTypeGroup {
 		dispatchID, dispatchCtx, dispatchCancel := s.registerDispatch(conv.ID)
 		s.runWG.Add(1)
+		effectiveGroupText := trimmed
+		if resumeOriginalPrompt != "" {
+			effectiveGroupText = resumeOriginalPrompt
+		}
 		if conv.GroupMode == domain.GroupModeRoundRobin {
 			go func() {
 				defer func() {
@@ -156,7 +272,7 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 					dispatchCancel()
 					s.unregisterDispatch(conv.ID, dispatchID)
 				}()
-				s.dispatchGroupRoundRobin(dispatchCtx, conv, userMsg.ID, trimmed, attachments, targets, refs, runs)
+				s.dispatchGroupRoundRobin(dispatchCtx, conv, userMsg.ID, effectiveGroupText, attachments, targets, refs, runs, resumeByAgent, rrResumeState, memberTargetsByID)
 			}()
 		} else {
 			sharedHistory := s.buildGroupSharedHistory(ctx, conv.ID, userMsg.ID, 24)
@@ -166,7 +282,7 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 					dispatchCancel()
 					s.unregisterDispatch(conv.ID, dispatchID)
 				}()
-				s.dispatchGroupConcurrent(dispatchCtx, conv, userMsg.ID, trimmed, attachments, sharedHistory, targets, refs, runs)
+				s.dispatchGroupConcurrent(dispatchCtx, conv, userMsg.ID, effectiveGroupText, attachments, sharedHistory, targets, refs, runs, resumeByAgent, moderatorSynthOnResume)
 			}()
 		}
 
@@ -179,11 +295,19 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 	// Direct 1-on-1 chat path
 	target := targets[0]
 	agentMsg, run := agentMsgs[0], runs[0]
+	var directResumeOpt *agentResumeOptions
+	if resumeByAgent != nil {
+		directResumeOpt = resumeByAgent[target.agent.ID]
+	}
 	var recalled []domain.Memory
 	metadata := map[string]any{}
 	if s.memorySvc != nil {
+		recallQuery := trimmed
+		if directResumeOpt != nil && directResumeOpt.Checkpoint != nil && strings.TrimSpace(directResumeOpt.Checkpoint.OriginalPrompt) != "" {
+			recallQuery = directResumeOpt.Checkpoint.OriginalPrompt
+		}
 		var memBlock string
-		recalled, memBlock = s.memorySvc.BuildMemoryContext(ctx, target.agent.ID, conv.ID, trimmed)
+		recalled, memBlock = s.memorySvc.BuildMemoryContext(ctx, target.agent.ID, conv.ID, recallQuery)
 		if memBlock != "" {
 			metadata["memory_context"] = memBlock
 		}
@@ -205,10 +329,13 @@ func (s *ChatService) SendMessage(ctx context.Context, conversationID string, te
 		}()
 		transportParts, err := s.buildTransportParts(dispatchCtx, trimmed, attachments)
 		if err != nil {
+			if directResumeOpt != nil && directResumeOpt.Checkpoint != nil {
+				s.markCheckpointStatus(context.Background(), directResumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+			}
 			s.finishWithError(conv.ID, target.agent.ID, agentMsg, run, err)
 			return
 		}
-		s.runAgentStream(dispatchCtx, conv.ID, target.agent, target.member.A2AContextID, userMsg.ID, trimmed, agentMsg, run, transportParts, metadata)
+		s.runAgentStream(dispatchCtx, conv.ID, target.agent, target.member.A2AContextID, userMsg.ID, trimmed, agentMsg, run, transportParts, metadata, directResumeOpt)
 	}()
 
 	return &SendMessageResult{
@@ -251,24 +378,31 @@ func (s *ChatService) runAgentStream(
 	run *domain.TaskRun,
 	transportParts []domain.Part,
 	metadata map[string]any,
-) {
+	resumeOpt *agentResumeOptions,
+) domain.MessageStatus {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if parentCtx.Err() != nil {
+		if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+			s.markCheckpointStatus(context.Background(), resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+		}
 		s.cancelPendingPlaceholder(conversationID, agent.ID, agentMsg, run)
-		return
+		return domain.MessageStatusCanceled
 	}
 	runAttr := obs.Attribution{ConversationID: conversationID, TaskRunID: run.ID, AgentID: agent.ID}
 	parentCtx = obs.WithAttribution(parentCtx, runAttr)
 	bgCtx := obs.WithAttribution(context.Background(), runAttr)
 	logger := obs.Logger(bgCtx)
 
-	timeout := 3 * time.Minute
-	if agent.HarnessConfig != nil && agent.HarnessConfig.Enabled {
-		timeout = 10 * time.Minute
+	waitTimeout := s.EffectiveAgentWaitTimeout(bgCtx)
+	hardTimeout := waitTimeout
+	var softDeadline time.Time
+	if agent.Type == domain.AgentTypeHosted {
+		softDeadline = time.Now().Add(waitTimeout)
+		hardTimeout = waitTimeout + s.effectiveFallbackGrace(waitTimeout)
 	}
-	taskCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	taskCtx, cancel := context.WithTimeout(parentCtx, hardTimeout)
 	active := &activeTask{
 		cancel:         cancel,
 		conversationID: conversationID,
@@ -312,7 +446,12 @@ func (s *ChatService) runAgentStream(
 		},
 	})
 
-	reqMeta := make(map[string]any, len(metadata)+4)
+	effectiveOriginalPrompt := strings.TrimSpace(userText)
+	if resumeOpt != nil && resumeOpt.Checkpoint != nil && strings.TrimSpace(resumeOpt.Checkpoint.OriginalPrompt) != "" {
+		effectiveOriginalPrompt = strings.TrimSpace(resumeOpt.Checkpoint.OriginalPrompt)
+	}
+
+	reqMeta := make(map[string]any, len(metadata)+8)
 	for k, v := range metadata {
 		reqMeta[k] = v
 	}
@@ -320,16 +459,114 @@ func (s *ChatService) runAgentStream(
 	reqMeta["message_id"] = agentMsg.ID
 	reqMeta["user_message_id"] = userMsgID
 	reqMeta["task_run_id"] = run.ID
+	reqMeta["agent_timeout_ms"] = waitTimeout.Milliseconds()
+	if !softDeadline.IsZero() {
+		reqMeta["soft_deadline_unix_ms"] = softDeadline.UnixMilli()
+	}
+	if effectiveOriginalPrompt != "" {
+		reqMeta["original_prompt"] = effectiveOriginalPrompt
+	}
+
+	effectiveParts := transportParts
+	if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+		reqMeta["resume_checkpoint"] = resumeOpt.Checkpoint
+		if strings.TrimSpace(resumeOpt.ExtraNote) != "" {
+			reqMeta["resume_extra_note"] = strings.TrimSpace(resumeOpt.ExtraNote)
+		}
+		// Remote A2A agents do not understand our internal resume_checkpoint metadata, so
+		// enrich their A2A message text directly with the breakpoint context.
+		if agent.Type == domain.AgentTypeRemote {
+			resumePrompt := harness.BuildCheckpointResumePrompt(resumeOpt.Checkpoint, resumeOpt.ExtraNote)
+			if resumePrompt != "" {
+				enriched := make([]domain.Part, 0, len(transportParts)+1)
+				enriched = append(enriched, domain.Part{Kind: "text", Text: resumePrompt})
+				for _, p := range transportParts {
+					if p.Kind != "text" {
+						enriched = append(enriched, p)
+					}
+				}
+				effectiveParts = enriched
+			}
+		}
+	}
+
+	workingDir, _ := reqMeta["working_dir"].(string)
 
 	authHeader := s.agentSvc.DecryptAuthHeader(agent)
-	stream, err := s.client.SendStreamingMessage(taskCtx, agent, authHeader, contextID, transportParts, reqMeta)
+	stream, err := s.client.SendStreamingMessage(taskCtx, agent, authHeader, contextID, effectiveParts, reqMeta)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(taskCtx.Err(), context.Canceled) || errors.Is(parentCtx.Err(), context.Canceled) {
+			if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+				s.markCheckpointStatus(bgCtx, resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+			}
 			s.cancelPendingPlaceholder(conversationID, agent.ID, agentMsg, run)
-			return
+			return domain.MessageStatusCanceled
+		}
+		if (errors.Is(err, context.DeadlineExceeded) || errors.Is(taskCtx.Err(), context.DeadlineExceeded)) && parentCtx.Err() == nil {
+			// Timeout occurred before streaming started: fall back gracefully and save checkpoint.
+			fbDelta, cp := buildLayer2TimeoutFallback(
+				conversationID, agent, userMsgID, agentMsg.ID, run.ID,
+				effectiveOriginalPrompt, workingDir, "",
+				nil, nil, nil, nil, resumeOpt, time.Since(run.StartedAt),
+			)
+			_ = s.saveCheckpoint(bgCtx, cp)
+			if fbDelta != "" {
+				s.publish(conversationID, domain.StreamEnvelope{
+					Event:          "message.delta",
+					ConversationID: conversationID,
+					MessageID:      agentMsg.ID,
+					AgentID:        agent.ID,
+					TaskRunID:      run.ID,
+					Data: map[string]any{
+						"part_index": 0,
+						"kind":       "text",
+						"delta":      fbDelta,
+					},
+				})
+			}
+			parts := []domain.Part{
+				{
+					Kind: "data",
+					Data: map[string]any{
+						"type":            "task_checkpoint",
+						"checkpoint_id":   cp.ID,
+						"resumable":       true,
+						"completed_steps": cp.CompletedSteps,
+						"max_steps":       cp.MaxSteps,
+						"resume_count":    cp.ResumeCount,
+						"reason":          cp.Reason,
+					},
+				},
+				{Kind: "text", Text: fbDelta},
+			}
+			partsJSON, _ := json.Marshal(parts)
+			_ = s.msgRepo.UpdateStatus(bgCtx, agentMsg.ID, domain.MessageStatusTimedOut, string(partsJSON), "")
+			now := time.Now()
+			run.FinishedAt = &now
+			run.LatencyMS = now.Sub(run.StartedAt).Milliseconds()
+			run.Status = string(domain.MessageStatusTimedOut)
+			_ = s.runRepo.Update(bgCtx, run)
+			_ = s.convRepo.Touch(bgCtx, conversationID)
+			s.publish(conversationID, domain.StreamEnvelope{
+				Event:          "message.done",
+				ConversationID: conversationID,
+				MessageID:      agentMsg.ID,
+				AgentID:        agent.ID,
+				TaskRunID:      run.ID,
+				Data: map[string]any{
+					"status":        domain.MessageStatusTimedOut,
+					"latency_ms":    run.LatencyMS,
+					"resumable":     true,
+					"checkpoint_id": cp.ID,
+				},
+			})
+			return domain.MessageStatusTimedOut
+		}
+		if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+			s.markCheckpointStatus(bgCtx, resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
 		}
 		s.finishWithError(conversationID, agent.ID, agentMsg, run, err)
-		return
+		return domain.MessageStatusFailed
 	}
 
 	var fullText strings.Builder
@@ -359,6 +596,9 @@ func (s *ChatService) runAgentStream(
 	var qaGovEvents []map[string]any
 	finalStatus := domain.MessageStatusCompleted
 	var finalErr string
+	var timedOutByAgent bool
+	var hardTimedOut bool
+	var agentCheckpointDP map[string]any
 
 	syncInFlightCache := func() {
 		if s.cache == nil {
@@ -428,11 +668,11 @@ func (s *ChatService) runAgentStream(
 			continue
 		case <-taskCtx.Done():
 			flushDelta()
-			if errors.Is(taskCtx.Err(), context.Canceled) {
+			if errors.Is(parentCtx.Err(), context.Canceled) || errors.Is(taskCtx.Err(), context.Canceled) {
 				finalStatus = domain.MessageStatusCanceled
 			} else {
-				finalStatus = domain.MessageStatusFailed
-				finalErr = "任务执行超时: " + taskCtx.Err().Error()
+				hardTimedOut = true
+				finalStatus = domain.MessageStatusTimedOut
 			}
 			goto streamDone
 		}
@@ -448,6 +688,9 @@ func (s *ChatService) runAgentStream(
 			flushDelta()
 			if errors.Is(ev.Err, context.Canceled) || errors.Is(taskCtx.Err(), context.Canceled) || errors.Is(parentCtx.Err(), context.Canceled) {
 				finalStatus = domain.MessageStatusCanceled
+			} else if (errors.Is(ev.Err, context.DeadlineExceeded) || errors.Is(taskCtx.Err(), context.DeadlineExceeded)) && parentCtx.Err() == nil {
+				hardTimedOut = true
+				finalStatus = domain.MessageStatusTimedOut
 			} else {
 				finalStatus = domain.MessageStatusFailed
 				finalErr = ev.Err.Error()
@@ -525,6 +768,11 @@ func (s *ChatService) runAgentStream(
 					TaskRunID:      run.ID,
 					Data:           dp,
 				})
+			case "task_checkpoint":
+				agentCheckpointDP = dp
+				if to, _ := dp["timed_out"].(bool); to {
+					timedOutByAgent = true
+				}
 			}
 		}
 
@@ -568,13 +816,67 @@ streamDone:
 	flushDelta()
 
 	if (errors.Is(taskCtx.Err(), context.Canceled) || errors.Is(parentCtx.Err(), context.Canceled)) &&
-		(finalStatus == domain.MessageStatusCompleted || finalStatus == domain.MessageStatusFailed) {
+		(finalStatus == domain.MessageStatusCompleted || finalStatus == domain.MessageStatusFailed || finalStatus == domain.MessageStatusTimedOut) {
 		finalStatus = domain.MessageStatusCanceled
 		finalErr = ""
+		timedOutByAgent = false
+		hardTimedOut = false
+	}
+
+	var savedCheckpoint *domain.TaskCheckpoint
+	if finalStatus != domain.MessageStatusCanceled && (timedOutByAgent || hardTimedOut) {
+		finalStatus = domain.MessageStatusTimedOut
+		finalErr = ""
+		if timedOutByAgent && agentCheckpointDP != nil {
+			savedCheckpoint = buildCheckpointFromAgentDataPart(
+				conversationID, agent, userMsgID, agentMsg.ID, run.ID,
+				effectiveOriginalPrompt, workingDir, agentCheckpointDP,
+				qaFindingOrder, qaFindingsByID, resumeOpt,
+			)
+		} else {
+			// Layer-2 fallback (remote A2A agent or hosted agent that hit hard deadline):
+			// synthesize deterministic output of all processed results & save breakpoint.
+			rawPartial := fullText.String()
+			fbDelta, cp := buildLayer2TimeoutFallback(
+				conversationID, agent, userMsgID, agentMsg.ID, run.ID,
+				effectiveOriginalPrompt, workingDir, rawPartial,
+				toolEventOrder, toolEventsByID, qaFindingOrder, qaFindingsByID,
+				resumeOpt, time.Since(run.StartedAt),
+			)
+			savedCheckpoint = cp
+			if fbDelta != "" {
+				fullText.WriteString(fbDelta)
+				syncInFlightCache()
+				s.publish(conversationID, domain.StreamEnvelope{
+					Event:          "message.delta",
+					ConversationID: conversationID,
+					MessageID:      agentMsg.ID,
+					AgentID:        agent.ID,
+					TaskRunID:      run.ID,
+					Data: map[string]any{
+						"part_index": 0,
+						"kind":       "text",
+						"delta":      fbDelta,
+					},
+				})
+			}
+		}
+		if savedCheckpoint != nil {
+			if err := s.saveCheckpoint(bgCtx, savedCheckpoint); err != nil {
+				logger.Error("persist task checkpoint failed", "checkpoint_id", savedCheckpoint.ID, "error", err)
+			}
+		}
+	} else if resumeOpt != nil && resumeOpt.Checkpoint != nil {
+		if finalStatus == domain.MessageStatusCompleted {
+			s.markCheckpointStatus(bgCtx, resumeOpt.Checkpoint.ID, domain.CheckpointStatusCompleted)
+		} else {
+			// Canceled or transient failure while resuming: preserve active breakpoint for another "继续".
+			s.markCheckpointStatus(bgCtx, resumeOpt.Checkpoint.ID, domain.CheckpointStatusActive)
+		}
 	}
 
 	replyText := fullText.String()
-	finalParts := make([]domain.Part, 0, 4)
+	finalParts := make([]domain.Part, 0, 5)
 	if len(qaGovEvents) > 0 {
 		finalParts = append(finalParts, domain.Part{
 			Kind: "data",
@@ -588,16 +890,23 @@ streamDone:
 		ordered := make([]map[string]any, 0, len(toolEventOrder))
 		for _, k := range toolEventOrder {
 			if item := toolEventsByID[k]; item != nil {
-				if finalStatus == domain.MessageStatusCanceled {
+				if finalStatus == domain.MessageStatusCanceled || finalStatus == domain.MessageStatusTimedOut {
 					if st, _ := item["status"].(string); st == "awaiting_approval" || st == "running" {
 						updated := make(map[string]any, len(item)+2)
 						for mk, mv := range item {
 							updated[mk] = mv
 						}
 						updated["event_type"] = "tool_result"
-						updated["status"] = "canceled"
-						if errStr, _ := updated["error"].(string); strings.TrimSpace(errStr) == "" {
-							updated["error"] = "用户已停止回复"
+						if finalStatus == domain.MessageStatusTimedOut {
+							updated["status"] = "timed_out"
+							if errStr, _ := updated["error"].(string); strings.TrimSpace(errStr) == "" {
+								updated["error"] = "达到等待时间上限，已保留已处理进度"
+							}
+						} else {
+							updated["status"] = "canceled"
+							if errStr, _ := updated["error"].(string); strings.TrimSpace(errStr) == "" {
+								updated["error"] = "用户已停止回复"
+							}
 						}
 						item = updated
 						s.publish(conversationID, domain.StreamEnvelope{
@@ -633,6 +942,20 @@ streamDone:
 			Data: map[string]any{
 				"type":     "qa_findings",
 				"findings": orderedFindings,
+			},
+		})
+	}
+	if savedCheckpoint != nil {
+		finalParts = append(finalParts, domain.Part{
+			Kind: "data",
+			Data: map[string]any{
+				"type":            "task_checkpoint",
+				"checkpoint_id":   savedCheckpoint.ID,
+				"resumable":       true,
+				"completed_steps": savedCheckpoint.CompletedSteps,
+				"max_steps":       savedCheckpoint.MaxSteps,
+				"resume_count":    savedCheckpoint.ResumeCount,
+				"reason":          savedCheckpoint.Reason,
 			},
 		})
 	}
@@ -683,7 +1006,7 @@ streamDone:
 				"latency_ms": run.LatencyMS,
 			},
 		})
-		return
+		return finalStatus
 	}
 
 	// Background memory maintenance: long-term extraction + automatic short-term context
@@ -700,15 +1023,21 @@ streamDone:
 		})
 	}
 
+	doneData := map[string]any{
+		"status":     finalStatus,
+		"latency_ms": run.LatencyMS,
+	}
+	if savedCheckpoint != nil {
+		doneData["resumable"] = true
+		doneData["checkpoint_id"] = savedCheckpoint.ID
+	}
 	s.publish(conversationID, domain.StreamEnvelope{
 		Event:          "message.done",
 		ConversationID: conversationID,
 		MessageID:      agentMsg.ID,
 		AgentID:        agent.ID,
 		TaskRunID:      run.ID,
-		Data: map[string]any{
-			"status":     finalStatus,
-			"latency_ms": run.LatencyMS,
-		},
+		Data:           doneData,
 	})
+	return finalStatus
 }

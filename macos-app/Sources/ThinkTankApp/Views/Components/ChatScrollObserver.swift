@@ -90,6 +90,30 @@ final class ChatScrollController {
             return max(0, visibleRect.minY - docBounds.minY)
         }
     }
+
+    /// Snapshot captured immediately before prepending older history rows so viewport stability
+    /// can be preserved at pixel precision without relying solely on `ScrollViewProxy.scrollTo`.
+    struct PrependAnchor: Sendable {
+        let distanceFromBottom: CGFloat
+        let contentHeight: CGFloat
+    }
+
+    func capturePrependAnchor() -> PrependAnchor? {
+        guard let scrollView, let docView = scrollView.documentView else { return nil }
+        let docBounds = docView.bounds
+        guard docBounds.height > 1, let dist = currentDistanceFromBottom() else { return nil }
+        return PrependAnchor(distanceFromBottom: dist, contentHeight: docBounds.height)
+    }
+
+    /// Restores the exact distance from bottom after prepending older messages.
+    /// Returns true if the scroll view was attached and restoration ran (and whether height increased).
+    @discardableResult
+    func restorePrependAnchor(_ anchor: PrependAnchor) -> Bool {
+        guard let scrollView, let docView = scrollView.documentView else { return false }
+        let newHeight = docView.bounds.height
+        restoreDistanceFromBottom(anchor.distanceFromBottom)
+        return newHeight > anchor.contentHeight + 1
+    }
 }
 
 /// Zero-size `NSViewRepresentable` placed inside a SwiftUI `ScrollView` to introspect its enclosing

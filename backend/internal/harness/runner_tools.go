@@ -144,7 +144,7 @@ func (r *Runner) executeOneToolCall(
 
 		emit("tool_approval_required", "awaiting_approval", approvalID, "", decision.Reason, "", 0)
 
-		outcome, waitErr := r.approvals.Wait(ctx, approvalID, waitCh, 5*time.Minute)
+		outcome, waitErr := r.approvals.Wait(ctx, approvalID, waitCh, domain.DefaultAgentWaitTimeout)
 		if waitErr != nil {
 			now := time.Now()
 			if errors.Is(waitErr, context.Canceled) {
@@ -154,6 +154,17 @@ func (r *Runner) executeOneToolCall(
 				r.saveAuditUpdate(audit)
 				emit("tool_result", "canceled", approvalID, "", "用户已取消任务", "", 0)
 				return nil, context.Canceled
+			}
+			if errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				audit.Status = "timed_out"
+				audit.ErrorMessage = "达到等待时间上限，已保存进度断点"
+				audit.FinishedAt = &now
+				r.saveAuditUpdate(audit)
+				if recordExec != nil {
+					recordExec(*audit)
+				}
+				emit("tool_result", "timed_out", approvalID, "", audit.ErrorMessage, "", 0)
+				return nil, context.DeadlineExceeded
 			}
 			audit.Status = "rejected"
 			audit.ErrorMessage = outcome.Reason
@@ -207,6 +218,25 @@ func (r *Runner) executeOneToolCall(
 			emit("tool_result", "canceled", audit.ApprovalID, "", "任务已取消", "", durMS)
 			return nil, context.Canceled
 		}
+		if errors.Is(execErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			audit.Status = "timed_out"
+			audit.ErrorMessage = "达到等待时间上限，已保留已处理输出"
+			if res != nil {
+				audit.Output = truncateOutput(res.Output, 16000)
+			}
+			if !execCtx.ImplicitPrep {
+				r.saveAuditUpdate(audit)
+			}
+			if recordExec != nil {
+				recordExec(*audit)
+			}
+			partialOut := ""
+			if res != nil {
+				partialOut = res.Output
+			}
+			emit("tool_result", "timed_out", audit.ApprovalID, partialOut, audit.ErrorMessage, "", durMS)
+			return res, context.DeadlineExceeded
+		}
 		audit.Status = "failed"
 		audit.ErrorMessage = execErr.Error()
 		if !execCtx.ImplicitPrep {
@@ -223,9 +253,19 @@ func (r *Runner) executeOneToolCall(
 	}
 	res.Meta["execution_id"] = execID
 
+	agentTimedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if !agentTimedOut {
+		if flag, _ := res.Meta["agent_timed_out"].(bool); flag {
+			agentTimedOut = true
+		}
+	}
+
 	audit.Output = truncateOutput(res.Output, 16000)
 	audit.AttachmentID = res.ImageAttachmentID
-	if res.IsError {
+	if agentTimedOut {
+		audit.Status = "timed_out"
+		audit.ErrorMessage = "达到等待时间上限，已保留已处理输出"
+	} else if res.IsError {
 		audit.Status = "failed"
 		audit.ErrorMessage = truncateMiddle(res.Output, 300)
 	} else {
@@ -239,18 +279,24 @@ func (r *Runner) executeOneToolCall(
 	}
 
 	emit("tool_result", audit.Status, audit.ApprovalID, res.Output, audit.ErrorMessage, res.ImageAttachmentID, durMS)
+	if agentTimedOut {
+		return res, context.DeadlineExceeded
+	}
 	return res, nil
 }
 
 // runMockHarness provides deterministic tool-calling simulation when llm_provider == "mock"
 // so unit/integration tests and offline demos can verify real tool execution, safety & approvals.
 func (r *Runner) runMockHarness(
-	ctx context.Context,
+	parentCtx context.Context,
+	workCtx context.Context,
 	req RunRequest,
 	cfg domain.HarnessConfig,
 	execCtx ExecContext,
 	cb Callbacks,
 	recordExec func(domain.ToolExecution),
+	emitDataPart func(map[string]any),
+	startedAt time.Time,
 ) (string, error) {
 	lastText := ""
 	if len(req.Messages) > 0 {
@@ -307,7 +353,23 @@ func (r *Runner) runMockHarness(
 		}
 	}
 
+	timedOut := false
+	completedSteps := 0
+	var pendingCalls []domain.CheckpointToolCall
 	for i := 0; i < execLimit; i++ {
+		if workCtx.Err() != nil {
+			if errors.Is(parentCtx.Err(), context.Canceled) || errors.Is(workCtx.Err(), context.Canceled) {
+				return strings.Join(replies, "\n"), context.Canceled
+			}
+			for rem := i; rem < execLimit; rem++ {
+				pendingCalls = append(pendingCalls, domain.CheckpointToolCall{
+					Name:      calls[rem].toolName,
+					Arguments: calls[rem].argsJSON,
+				})
+			}
+			timedOut = true
+			break
+		}
 		mc := calls[i]
 		args := strings.ReplaceAll(mc.argsJSON, "{{LAST_EXEC_ID}}", lastExecID)
 		if sandboxDir != "" {
@@ -321,10 +383,21 @@ func (r *Runner) runMockHarness(
 				Arguments: args,
 			},
 		}
-		res, err := r.executeOneToolCall(ctx, i+1, tc, cfg, execCtx, cb, localRecord)
+		res, err := r.executeOneToolCall(workCtx, i+1, tc, cfg, execCtx, cb, localRecord)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && !errors.Is(parentCtx.Err(), context.Canceled) {
+				for rem := i; rem < execLimit; rem++ {
+					pendingCalls = append(pendingCalls, domain.CheckpointToolCall{
+						Name:      calls[rem].toolName,
+						Arguments: calls[rem].argsJSON,
+					})
+				}
+				timedOut = true
+				break
+			}
 			return strings.Join(replies, "\n"), err
 		}
+		completedSteps = i + 1
 		if res != nil && res.Meta != nil {
 			if eid, _ := res.Meta["execution_id"].(string); eid != "" {
 				lastExecID = eid
@@ -334,6 +407,33 @@ func (r *Runner) runMockHarness(
 	}
 
 	reply := strings.Join(replies, "\n\n")
+	if timedOut {
+		var sb strings.Builder
+		sb.WriteString(reply)
+		if reply != "" && cb.OnTextDelta != nil {
+			_ = cb.OnTextDelta(reply)
+		}
+		_ = r.emitTimeoutFallback(
+			parentCtx,
+			req,
+			nil,
+			mockExecs,
+			pendingCalls,
+			completedSteps,
+			completedSteps,
+			cfg.MaxSteps,
+			"mock",
+			"mock",
+			"harness",
+			req.MessageID,
+			nil,
+			&sb,
+			cb,
+			startedAt,
+			emitDataPart,
+		)
+		return sb.String(), nil
+	}
 	if reachedStepCap {
 		if fallback := buildDeterministicFallbackSummary(mockExecs, reply); fallback != "" {
 			if reply != "" {
@@ -353,7 +453,7 @@ func (r *Runner) runMockHarness(
 					source = "round_robin_prep"
 					msgID = ""
 				}
-				usageRecorder.RecordUsage(ctx, domain.TokenUsageAttribution{
+				usageRecorder.RecordUsage(parentCtx, domain.TokenUsageAttribution{
 					ConversationID: req.ConversationID,
 					MessageID:      msgID,
 					TaskRunID:      req.TaskRunID,

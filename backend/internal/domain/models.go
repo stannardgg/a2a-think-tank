@@ -17,6 +17,13 @@ const (
 	MaxPageLimit = 200
 	// MaxMessageTextRunes caps user message text length (in Unicode characters).
 	MaxMessageTextRunes = 32000
+
+	// DefaultAgentWaitTimeout is the default maximum wait duration for every agent execution
+	// (direct, group, hosted, remote, harness, and approval waits) to prevent premature timeouts.
+	DefaultAgentWaitTimeout    = 2 * time.Hour
+	DefaultAgentWaitTimeoutSec = 7200
+	MinAgentWaitTimeoutSec     = 60
+	MaxAgentWaitTimeoutSec     = 24 * 3600
 )
 
 // AgentType distinguishes platform-hosted agents from external remote A2A agents.
@@ -87,8 +94,8 @@ func (c HarnessConfig) Normalize() HarnessConfig {
 	if out.CommandTimeoutSec < 5 {
 		out.CommandTimeoutSec = 5
 	}
-	if out.CommandTimeoutSec > 300 {
-		out.CommandTimeoutSec = 300
+	if out.CommandTimeoutSec > DefaultAgentWaitTimeoutSec {
+		out.CommandTimeoutSec = DefaultAgentWaitTimeoutSec
 	}
 	if len(out.ToolGroups) == 0 {
 		out.ToolGroups = []string{"shell", "filesystem", "macos", "gui"}
@@ -207,6 +214,7 @@ const (
 	MessageStatusStreaming     MessageStatus = "streaming"
 	MessageStatusInputRequired MessageStatus = "input_required"
 	MessageStatusCompleted     MessageStatus = "completed"
+	MessageStatusTimedOut      MessageStatus = "timed_out"
 	MessageStatusFailed        MessageStatus = "failed"
 	MessageStatusCanceled      MessageStatus = "canceled"
 )
@@ -586,6 +594,86 @@ type ScheduledAgentRun struct {
 	DurationMS     int64      `gorm:"not null;default:0" json:"duration_ms"`
 	StartedAt      time.Time  `gorm:"index" json:"started_at"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+}
+
+// TaskCheckpointStatus tracks the lifecycle of a persisted agent execution breakpoint.
+type TaskCheckpointStatus string
+
+const (
+	CheckpointStatusActive     TaskCheckpointStatus = "active"
+	CheckpointStatusResuming   TaskCheckpointStatus = "resuming"
+	CheckpointStatusCompleted  TaskCheckpointStatus = "completed"
+	CheckpointStatusSuperseded TaskCheckpointStatus = "superseded"
+)
+
+// CheckpointToolStep records one completed or interrupted tool execution for breakpoint recovery.
+type CheckpointToolStep struct {
+	StepIndex    int    `json:"step_index"`
+	ToolCallID   string `json:"tool_call_id,omitempty"`
+	ToolName     string `json:"tool_name"`
+	Summary      string `json:"summary,omitempty"`
+	Arguments    string `json:"arguments,omitempty"`
+	Status       string `json:"status"`
+	Output       string `json:"output,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// CheckpointToolCall records an uncompleted tool invocation requested before timeout.
+type CheckpointToolCall struct {
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+// CheckpointTrajectory holds the structured execution state captured at a timeout breakpoint.
+type CheckpointTrajectory struct {
+	Version            int                  `json:"version"`
+	OriginalUserPrompt string               `json:"original_user_prompt"`
+	CompletedSteps     int                  `json:"completed_steps"`
+	MaxSteps           int                  `json:"max_steps"`
+	LastStepIndex      int                  `json:"last_step_index"`
+	PartialText        string               `json:"partial_text,omitempty"`
+	ToolSteps          []CheckpointToolStep `json:"tool_steps,omitempty"`
+	PendingToolCalls   []CheckpointToolCall `json:"pending_tool_calls,omitempty"`
+	QAFindingsSummary  []string             `json:"qa_findings_summary,omitempty"`
+	ElapsedMS          int64                `json:"elapsed_ms,omitempty"`
+}
+
+// GroupResumeState records unfinished group-chat continuation state (e.g. remaining round-robin speakers/rounds
+// or pending moderator synthesis) so inputting "继续" resumes both the paused agent and the remaining group flow.
+type GroupResumeState struct {
+	GroupMode            GroupMode `json:"group_mode,omitempty"`
+	RemainingSpeakerIDs  []string  `json:"remaining_speaker_ids,omitempty"`
+	CurrentRound         int       `json:"current_round,omitempty"`
+	MaxRounds            int       `json:"max_rounds,omitempty"`
+	AllSpeakerIDs        []string  `json:"all_speaker_ids,omitempty"`
+	NeedsModeratorSynth  bool      `json:"needs_moderator_synth,omitempty"`
+	ModeratorAgentID     string    `json:"moderator_agent_id,omitempty"`
+}
+
+// TaskCheckpoint persists an agent's breakpoint state when a turn hits the wait timeout,
+// allowing the user to input "继续" (continue) to resume from the exact saved progress.
+type TaskCheckpoint struct {
+	ID                string               `gorm:"primaryKey;type:text" json:"id"`
+	ConversationID    string               `gorm:"type:text;not null;index" json:"conversation_id"`
+	AgentID           string               `gorm:"type:text;not null;index" json:"agent_id"`
+	AgentName         string               `gorm:"type:text" json:"agent_name"`
+	UserMessageID     string               `gorm:"type:text;index" json:"user_message_id"`
+	MessageID         string               `gorm:"type:text;not null;index" json:"message_id"`
+	TaskRunID         string               `gorm:"type:text;index" json:"task_run_id"`
+	OriginalPrompt    string               `gorm:"type:text;not null" json:"original_prompt"`
+	PartialText       string               `gorm:"type:text" json:"partial_text"`
+	ToolSummary       string               `gorm:"type:text" json:"tool_summary"`
+	TrajectoryJSON    string               `gorm:"type:text" json:"trajectory_json,omitempty"`
+	GroupStateJSON    string               `gorm:"type:text" json:"group_state_json,omitempty"`
+	CompletedSteps    int                  `gorm:"not null;default:0" json:"completed_steps"`
+	MaxSteps          int                  `gorm:"not null;default:0" json:"max_steps"`
+	ResumeCount       int                  `gorm:"not null;default:0" json:"resume_count"`
+	Reason            string               `gorm:"type:text;not null;default:timeout" json:"reason"`
+	Status            TaskCheckpointStatus `gorm:"type:text;not null;default:active;index" json:"status"`
+	WorkingDir        string               `gorm:"type:text" json:"working_dir,omitempty"`
+	CreatedAt         time.Time            `gorm:"index" json:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at"`
 }
 
 // NewID returns a prefixed, time-ordered UUIDv7 identifier. UUIDv7 keeps primary-key inserts

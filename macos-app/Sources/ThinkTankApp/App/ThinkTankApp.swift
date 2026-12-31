@@ -180,6 +180,7 @@ struct MainContentView: View {
     @ObservedObject var wsClient: WebSocketClient
     @ObservedObject var vm: ThinkTankViewModel
     @StateObject private var ui = MainContentUIState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationSplitView {
@@ -248,11 +249,11 @@ struct MainContentView: View {
                     onDismiss: { vm.dismissToast() }
                 )
                 .padding(.bottom, 18)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(50)
             }
         }
-        .animation(.easeOut(duration: 0.2), value: vm.toast?.id)
+        .animation(AppTheme.Motion.overlay(isPresented: vm.toast != nil, reduceMotion: reduceMotion), value: vm.toast?.id)
         .confirmationDialog(
             ui.pendingDelete?.title ?? "",
             isPresented: Binding(
@@ -503,7 +504,7 @@ struct MainContentView: View {
                     Button("重试") {
                         sidecar.start()
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, defaultForeground: .accentColor, horizontalPadding: 6, verticalPadding: 2))
                     .font(.caption.weight(.medium))
                 }
             }
@@ -518,21 +519,10 @@ struct MainContentView: View {
     private func sidebarActivityIndicator(for item: SidebarSelection) -> some View {
         switch vm.sidebarActivity(for: item) {
         case .awaitingApproval:
-            HStack(spacing: 3) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 9))
-                Text("待批")
-                    .font(.caption2.bold())
-            }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(Color.orange.opacity(0.16), in: Capsule())
-            .foregroundStyle(.orange)
-            .accessibilityLabel("有待批准的工具操作")
+            SidebarAwaitingApprovalBadge()
 
         case .streaming:
-            ProgressView()
-                .controlSize(.mini)
+            RotatingArcSpinner(size: 12, lineWidth: 1.6, tint: .accentColor)
                 .accessibilityLabel("后台生成中")
 
         case .idle:
@@ -549,19 +539,28 @@ struct MainContentView: View {
 
     @ViewBuilder
     private var detailView: some View {
-        if let conv = vm.currentConversation {
-            ChatView(vm: vm, conversation: conv)
-        } else if vm.isLoadingConversation {
-            VStack(spacing: 12) {
-                ProgressView()
-                Text("正在加载会话…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+        ZStack {
+            if let conv = vm.currentConversation {
+                ChatView(vm: vm, conversation: conv)
+                    .transition(.opacity)
+            } else if vm.isLoadingConversation {
+                if vm.showConversationSkeleton {
+                    ScrollView {
+                        ChatHistorySkeletonView()
+                            .padding(16)
+                    }
+                    .transition(.opacity)
+                } else {
+                    Color.clear
+                }
+            } else {
+                welcomeEmptyView
+                    .transition(.opacity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            welcomeEmptyView
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeOut(duration: 0.10), value: vm.currentConversation?.id)
+        .animation(AppTheme.Motion.surfaceCrossfade(reduceMotion: reduceMotion), value: vm.showConversationSkeleton)
     }
 
     private var welcomeEmptyView: some View {
@@ -586,14 +585,12 @@ struct MainContentView: View {
                     Button("先用 Mock 体验") {
                         Task { await vm.switchToMockProvider() }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
 
                     Button("配置 API Key") {
                         vm.openSettings()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
                 }
                 .padding(14)
                 .frame(maxWidth: 640)
@@ -627,16 +624,14 @@ struct MainContentView: View {
                 } label: {
                     Label("测试总控与专家套件", systemImage: "point.3.connected.trianglepath.dotted")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .large))
 
                 Button {
                     vm.openCreateAgent()
                 } label: {
                     Label("新建自定义 Agent", systemImage: "plus.circle")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .large))
 
                 if !vm.agents.isEmpty {
                     Button {
@@ -644,17 +639,18 @@ struct MainContentView: View {
                     } label: {
                         Label("组建多 Agent 群聊", systemImage: "person.3.fill")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .large))
                 } else {
-                    Button {
+                    AsyncActionButton(
+                        isLoading: vm.isCreatingMacOperator,
+                        loadingTitle: "创建中…",
+                        spinnerTint: .accentColor
+                    ) {
                         Task { await vm.createMacOperatorPreset() }
                     } label: {
                         Label("创建 Mac 操作助手", systemImage: "laptopcomputer")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .disabled(vm.isCreatingMacOperator)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .large))
                 }
             }
 
@@ -743,42 +739,17 @@ struct MainContentView: View {
         return Button {
             vm.openTokenUsageDashboard()
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Image(systemName: "chart.bar.xaxis")
-                        .font(.caption2)
-                        .foregroundStyle(.tint)
-                    Text("今日 Token")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary)
-                    if today.isLive {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 6, height: 6)
-                    }
-                    Spacer()
-                    Text(TokenNumberFormatter.exact(today.totalTokens))
-                        .font(.caption.bold().monospacedDigit())
-                        .foregroundStyle(.primary)
-                }
-                HStack(spacing: 8) {
-                    Text("入 \(TokenNumberFormatter.compact(today.inputTokens))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.blue)
-                    Text("出 \(TokenNumberFormatter.compact(today.outputTokens))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.purple)
-                    Spacer()
-                    Text("查看详情")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
+            SidebarDailyTokenFooterContent(today: today)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            InteractiveCardButtonStyle(
+                tint: .accentColor,
+                cornerRadius: AppTheme.Radius.md,
+                drawsChrome: false
+            )
+        )
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
         .help("今日累计消耗：总 \(TokenNumberFormatter.exact(today.totalTokens))（输入 \(TokenNumberFormatter.exact(today.inputTokens)) / 输出 \(TokenNumberFormatter.exact(today.outputTokens))）\n点击打开完整 Token 用量统计面板")
     }
 
@@ -802,5 +773,93 @@ struct MainContentView: View {
         case .failed(let msg):
             return msg
         }
+    }
+}
+
+@MainActor
+private final class BreathingBadgeState: ObservableObject {
+    @Published var breathing: Bool = false
+}
+
+private struct SidebarAwaitingApprovalBadge: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = BreathingBadgeState()
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 9))
+            Text("待批")
+                .font(.caption2.bold())
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(Color.orange.opacity(0.16), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.orange.opacity(state.breathing ? 0.65 : 0.22), lineWidth: 1)
+        )
+        .foregroundStyle(.orange)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
+                state.breathing = true
+            }
+        }
+        .onDisappear {
+            state.breathing = false
+        }
+        .accessibilityLabel("有待批准的工具操作")
+    }
+}
+
+private struct SidebarDailyTokenFooterContent: View {
+    let today: EffectiveTokenUsage
+    @Environment(\.isCardHovered) private var isHovered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.caption2)
+                    .foregroundStyle(.tint)
+                Text("今日 Token")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                if today.isLive {
+                    PulsingDotIndicator(color: .green, size: 6)
+                }
+                Spacer()
+                Text(TokenNumberFormatter.exact(today.totalTokens))
+                    .font(.caption.bold().monospacedDigit())
+                    .contentTransition(.numericText())
+                    .foregroundStyle(.primary)
+            }
+            HStack(spacing: 8) {
+                Text("入 \(TokenNumberFormatter.compact(today.inputTokens))")
+                    .font(.caption2.monospacedDigit())
+                    .contentTransition(.numericText())
+                    .foregroundStyle(.blue)
+                Text("出 \(TokenNumberFormatter.compact(today.outputTokens))")
+                    .font(.caption2.monospacedDigit())
+                    .contentTransition(.numericText())
+                    .foregroundStyle(.purple)
+                Spacer()
+                HStack(spacing: 2) {
+                    Text("查看详情")
+                        .font(.caption2.weight(isHovered ? .medium : .regular))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .opacity(isHovered ? 1 : 0.45)
+                }
+                .foregroundStyle(isHovered ? Color.accentColor : Color.secondary.opacity(0.65))
+                .offset(x: (!reduceMotion && isHovered) ? 2 : 0)
+                .animation(AppTheme.Motion.hover, value: isHovered)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
     }
 }

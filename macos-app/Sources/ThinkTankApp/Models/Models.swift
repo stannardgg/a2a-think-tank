@@ -1061,6 +1061,10 @@ struct MessageDataPart: Codable, Equatable, Sendable {
             events = nil
             governanceEvents = nil
             findings = try? c.decodeIfPresent([QAFindingModel].self, forKey: .findings)
+        } else if type == "task_checkpoint" {
+            events = nil
+            findings = nil
+            governanceEvents = nil
         } else {
             events = try? c.decodeIfPresent([HarnessToolEvent].self, forKey: .events)
             findings = try? c.decodeIfPresent([QAFindingModel].self, forKey: .findings)
@@ -2120,6 +2124,7 @@ struct AppSettingsResponse: Codable, Sendable {
     let contextSummaryThreshold: Int?
     let contextCharThreshold: Int?
     let contextKeepRecentWindow: Int?
+    let agentWaitTimeoutSec: Int?
 
     enum CodingKeys: String, CodingKey {
         case llmProvider = "llm_provider"
@@ -2129,6 +2134,7 @@ struct AppSettingsResponse: Codable, Sendable {
         case contextSummaryThreshold = "context_summary_threshold"
         case contextCharThreshold = "context_char_threshold"
         case contextKeepRecentWindow = "context_keep_recent_window"
+        case agentWaitTimeoutSec = "agent_wait_timeout_sec"
     }
 }
 

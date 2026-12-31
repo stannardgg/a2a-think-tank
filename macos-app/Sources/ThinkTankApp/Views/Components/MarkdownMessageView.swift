@@ -456,11 +456,23 @@ private struct MarkdownCodeBlockView: View {
                 Button {
                     copyUI.triggerCopy(code)
                 } label: {
-                    Label(copyUI.copied ? "已复制" : "复制代码", systemImage: copyUI.copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption)
-                        .foregroundStyle(copyUI.copied ? .green : .secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: copyUI.copied ? "checkmark" : "doc.on.doc")
+                            .contentTransition(.symbolEffect(.replace))
+                            .symbolEffect(.bounce, value: copyUI.copied)
+                        Text(copyUI.copied ? "已复制" : "复制代码")
+                    }
+                    .font(.caption)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(
+                    InteractiveGhostButtonStyle(
+                        tint: copyUI.copied ? .green : .primary,
+                        horizontalPadding: 7,
+                        verticalPadding: 3,
+                        isActive: copyUI.copied,
+                        activeFill: Color.green.opacity(0.12)
+                    )
+                )
                 .accessibilityLabel(copyUI.copied ? "已复制代码块" : "复制代码块")
                 .help("复制此代码块")
             }

@@ -89,6 +89,19 @@ type TaskRunRepository interface {
 	WithTx(tx *gorm.DB) TaskRunRepository
 }
 
+// TaskCheckpointRepository abstracts persistence for resumable agent execution checkpoints.
+type TaskCheckpointRepository interface {
+	Create(ctx context.Context, cp *TaskCheckpoint) error
+	Update(ctx context.Context, cp *TaskCheckpoint) error
+	GetByID(ctx context.Context, id string) (*TaskCheckpoint, error)
+	ListActiveByConversation(ctx context.Context, conversationID string) ([]TaskCheckpoint, error)
+	MarkStatus(ctx context.Context, id string, status TaskCheckpointStatus) error
+	SupersedeByConversation(ctx context.Context, conversationID string) error
+	SupersedeByConversationAgent(ctx context.Context, conversationID, agentID string) error
+	DeleteByConversation(ctx context.Context, conversationID string) error
+	RecoverStaleResuming(ctx context.Context) (int64, error)
+}
+
 // AttachmentRepository abstracts persistence for uploaded message attachments.
 type AttachmentRepository interface {
 	Create(ctx context.Context, att *Attachment) error

@@ -31,7 +31,7 @@ struct MenuBarTaskPopoverView: View {
                 }
                 .padding(14)
             }
-            .frame(maxHeight: 310)
+            .frame(maxHeight: 280)
 
             Divider()
             notificationFooterBar
@@ -64,21 +64,27 @@ struct MenuBarTaskPopoverView: View {
             Spacer(minLength: 6)
 
             Button {
-                notificationService.preferences.completionSoundEnabled.toggle()
+                let shouldEnable = !notificationService.preferences.anySoundEnabled
+                notificationService.preferences.completionSoundEnabled = shouldEnable
+                notificationService.preferences.approvalSoundEnabled = shouldEnable
             } label: {
-                Image(systemName: notificationService.preferences.completionSoundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                Image(systemName: notificationService.preferences.anySoundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
                     .font(.caption)
-                    .foregroundStyle(notificationService.preferences.completionSoundEnabled ? Color.accentColor : Color.secondary)
+                    .contentTransition(.symbolEffect(.replace))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help(notificationService.preferences.completionSoundEnabled ? "任务完成音效已开启（点击静音）" : "任务完成音效已关闭（点击开启）")
+            .buttonStyle(
+                InteractiveIconCircleButtonStyle(
+                    tint: notificationService.preferences.anySoundEnabled ? .accentColor : .secondary,
+                    hoverTint: .accentColor,
+                    size: 26
+                )
+            )
+            .help(notificationService.preferences.anySoundEnabled ? "提示音效已开启（点击静音）" : "提示音效已关闭（点击开启）")
 
             Button("打开窗口") {
                 onActivateMainWindow()
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -132,10 +138,8 @@ struct MenuBarTaskPopoverView: View {
                                 activeConvIDs.count == 1 ? "停止当前任务" : "停止「\(vm.conversationTitle(for: convID))」",
                                 systemImage: "stop.circle.fill"
                             )
-                            .font(.caption2)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(InteractiveActionButtonStyle(variant: .destructiveSecondary, controlSize: .mini))
                     }
                 }
             }
@@ -200,20 +204,26 @@ struct MenuBarTaskPopoverView: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(durationStr)
                         .font(.caption.weight(.semibold).monospacedDigit())
+                        .contentTransition(.numericText())
                         .foregroundStyle(task.status == .awaitingApproval ? .orange : (task.status.isActive ? Color.accentColor : Color.secondary))
                     if task.outputChars > 0 && task.status.isActive {
                         Text("\(task.outputChars) 字")
                             .font(.system(size: 9).monospacedDigit())
+                            .contentTransition(.numericText())
                             .foregroundStyle(.tertiary)
                     }
                 }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.85), in: RoundedRectangle(cornerRadius: AppTheme.Radius.md))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            InteractiveCardButtonStyle(
+                tint: tint,
+                cornerRadius: AppTheme.Radius.md,
+                baseFill: Color(nsColor: .controlBackgroundColor).opacity(0.85)
+            )
+        )
     }
 
     private var idleStatusCard: some View {
@@ -245,9 +255,8 @@ struct MenuBarTaskPopoverView: View {
                     Button("清空") {
                         notificationService.clearHistory()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveGhostButtonStyle(tint: .secondary, horizontalPadding: 6, verticalPadding: 2))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
                 }
             }
 
@@ -294,10 +303,14 @@ struct MenuBarTaskPopoverView: View {
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
-                            .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.md))
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(
+                            InteractiveCardButtonStyle(
+                                tint: item.succeeded ? .accentColor : .red,
+                                cornerRadius: AppTheme.Radius.md,
+                                baseFill: AppTheme.subtleFill
+                            )
+                        )
                     }
                 }
             }
@@ -306,33 +319,28 @@ struct MenuBarTaskPopoverView: View {
 
     private var notificationFooterBar: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Toggle("完成后提示", isOn: $notificationService.preferences.completionNotificationEnabled)
+            HStack(spacing: 10) {
+                Toggle("消息提示", isOn: $notificationService.preferences.completionNotificationEnabled)
                     .toggleStyle(.checkbox)
                     .font(.caption)
 
-                Toggle("提示音效", isOn: $notificationService.preferences.completionSoundEnabled)
+                Toggle("完成音效", isOn: $notificationService.preferences.completionSoundEnabled)
                     .toggleStyle(.checkbox)
                     .font(.caption)
 
-                Spacer()
+                Toggle("审批音效", isOn: $notificationService.preferences.approvalSoundEnabled)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
 
-                Button {
-                    notificationService.previewSound()
-                } label: {
-                    Label("试听", systemImage: "play.fill")
-                        .font(.caption2)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(!notificationService.preferences.completionSoundEnabled)
+                Spacer(minLength: 0)
             }
 
             if notificationService.preferences.completionSoundEnabled {
                 HStack(spacing: 8) {
-                    Text("音效")
+                    Text("完成音")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .frame(width: 36, alignment: .leading)
                     Picker("", selection: $notificationService.preferences.completionSoundName) {
                         ForEach(NotificationSoundOption.all) { option in
                             Text(option.displayName).tag(option.id)
@@ -343,6 +351,41 @@ struct MenuBarTaskPopoverView: View {
                     .onChange(of: notificationService.preferences.completionSoundName) { _, newVal in
                         notificationService.previewSound(named: newVal)
                     }
+                    Button {
+                        notificationService.previewSound()
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, hoverTint: .accentColor, size: 24))
+                    .help("试听任务完成提示音")
+                }
+            }
+
+            if notificationService.preferences.approvalSoundEnabled {
+                HStack(spacing: 8) {
+                    Text("审批音")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, alignment: .leading)
+                    Picker("", selection: $notificationService.preferences.approvalSoundName) {
+                        ForEach(NotificationSoundOption.all) { option in
+                            Text(option.displayName).tag(option.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .onChange(of: notificationService.preferences.approvalSoundName) { _, newVal in
+                        notificationService.previewApprovalSound(named: newVal)
+                    }
+                    Button {
+                        notificationService.previewApprovalSound()
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, hoverTint: .accentColor, size: 24))
+                    .help("试听操作审批提示音")
                 }
             }
         }

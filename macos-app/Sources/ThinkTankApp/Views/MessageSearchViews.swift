@@ -50,11 +50,15 @@ enum SearchTextHighlighter {
 struct InChatSearchBar: View {
     @ObservedObject var vm: ThinkTankViewModel
     @FocusState private var isFieldFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var hasQuery: Bool {
+        !vm.inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var counterText: String {
-        let trimmed = vm.inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return "" }
-        if vm.isInChatSearching { return "搜索中…" }
+        if !hasQuery { return "" }
+        if vm.isInChatSearching { return "" }
         if vm.inChatSearchHits.isEmpty { return "无匹配" }
         return "\(vm.currentInChatMatchIndex + 1) / \(vm.inChatSearchTotal)"
     }
@@ -63,7 +67,7 @@ struct InChatSearchBar: View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isFieldFocused ? Color.accentColor : Color.secondary)
                     .font(.caption)
                     .accessibilityHidden(true)
 
@@ -85,41 +89,62 @@ struct InChatSearchBar: View {
                     vm.closeInChatSearch(clearHighlight: true)
                 }
 
-                if !vm.inChatSearchQuery.isEmpty {
+                if vm.isInChatSearching {
+                    RotatingArcSpinner(size: 12, lineWidth: 1.6, tint: .secondary)
+                        .transition(.opacity)
+                } else if !vm.inChatSearchQuery.isEmpty {
                     Button {
                         vm.scheduleInChatSearch("")
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
                             .font(.caption)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, size: 24))
                     .accessibilityLabel("清空会话内搜索词")
                     .help("清空搜索词")
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.vertical, 3)
+            .frame(minHeight: 28)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: AppTheme.Radius.sm))
             .overlay(
                 RoundedRectangle(cornerRadius: AppTheme.Radius.sm)
-                    .strokeBorder(AppTheme.subtleBorder, lineWidth: 1)
+                    .strokeBorder(
+                        isFieldFocused ? Color.accentColor.opacity(0.62) : AppTheme.subtleBorder,
+                        lineWidth: isFieldFocused ? 1.25 : 1
+                    )
             )
+            .shadow(color: isFieldFocused ? Color.accentColor.opacity(0.12) : .clear, radius: 2.5)
+            .animation(.easeOut(duration: 0.14), value: isFieldFocused)
+            .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: vm.isInChatSearching)
             .frame(maxWidth: 340)
 
-            if !counterText.isEmpty {
-                Text(counterText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(vm.inChatSearchHits.isEmpty && !vm.isInChatSearching ? .orange : .secondary)
-                    .frame(minWidth: 54, alignment: .center)
+            if hasQuery {
+                Group {
+                    if vm.isInChatSearching {
+                        Text("搜索中…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if !counterText.isEmpty {
+                        Text(counterText)
+                            .font(.caption.monospacedDigit())
+                            .contentTransition(.numericText())
+                            .foregroundStyle(vm.inChatSearchHits.isEmpty ? .orange : .secondary)
+                    }
+                }
+                .frame(minWidth: 58, alignment: .center)
+                .animation(AppTheme.Motion.state(reduceMotion: reduceMotion), value: counterText)
             }
 
-            HStack(spacing: 2) {
+            HStack(spacing: 4) {
                 Button {
                     vm.navigateInChatMatch(delta: -1)
                 } label: {
                     Image(systemName: "chevron.up")
+                        .font(.caption.weight(.semibold))
                 }
+                .buttonStyle(InteractiveIconCircleButtonStyle(tint: .primary, size: 24))
                 .disabled(vm.inChatSearchHits.isEmpty)
                 .accessibilityLabel("上一条匹配消息")
                 .help("上一条匹配")
@@ -128,13 +153,13 @@ struct InChatSearchBar: View {
                     vm.navigateInChatMatch(delta: 1)
                 } label: {
                     Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
                 }
+                .buttonStyle(InteractiveIconCircleButtonStyle(tint: .primary, size: 24))
                 .disabled(vm.inChatSearchHits.isEmpty)
                 .accessibilityLabel("下一条匹配消息")
                 .help("下一条匹配")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
 
             Spacer()
 
@@ -144,7 +169,7 @@ struct InChatSearchBar: View {
                 Label("全局搜索", systemImage: "globe")
                     .font(.caption)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, horizontalPadding: 8, verticalPadding: 4))
             .help("跨所有历史会话搜索 (⌘K)")
 
             Button {
@@ -152,15 +177,14 @@ struct InChatSearchBar: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, size: 24))
             .keyboardShortcut(.escape, modifiers: [])
             .accessibilityLabel("关闭会话内搜索")
             .help("关闭会话内搜索 (Esc)")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.85))
         .onAppear {
             isFieldFocused = true
@@ -203,16 +227,14 @@ struct GlobalMessageSearchSheet: View {
                 }
 
                 if vm.isGlobalSearching {
-                    ProgressView()
-                        .controlSize(.small)
+                    RotatingArcSpinner(size: 15, lineWidth: 1.8, tint: .accentColor)
                 } else if !vm.globalSearchQuery.isEmpty {
                     Button {
                         vm.scheduleGlobalSearch("")
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary))
                     .accessibilityLabel("清空全局搜索词")
                     .help("清空搜索词")
                 }
@@ -220,8 +242,8 @@ struct GlobalMessageSearchSheet: View {
                 Button("关闭") {
                     vm.closeGlobalSearch()
                 }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 .keyboardShortcut(.cancelAction)
-                .controlSize(.small)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -270,7 +292,8 @@ struct GlobalMessageSearchSheet: View {
                 VStack(spacing: 0) {
                     HStack {
                         Text("共找到 \(vm.globalSearchTotal) 条匹配消息" + (vm.globalSearchTotal > vm.globalSearchResults.count ? "（显示最新 \(vm.globalSearchResults.count) 条）" : ""))
-                            .font(.caption)
+                            .font(.caption.monospacedDigit())
+                            .contentTransition(.numericText())
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("点击条目跳转定位")
@@ -293,8 +316,14 @@ struct GlobalMessageSearchSheet: View {
                                 senderName: hit.senderType == "user" ? "我" : vm.agentName(for: hit.senderAgentID)
                             )
                         }
-                        .buttonStyle(.plain)
-                        .padding(.vertical, 4)
+                        .buttonStyle(
+                            InteractiveCardButtonStyle(
+                                tint: .accentColor,
+                                cornerRadius: AppTheme.Radius.md,
+                                drawsChrome: false
+                            )
+                        )
+                        .listRowInsets(EdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10))
                     }
                     .listStyle(.inset)
                 }
@@ -312,6 +341,9 @@ private struct GlobalSearchHitRow: View {
     let query: String
     let senderName: String
 
+    @Environment(\.isCardHovered) private var isHovered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
@@ -322,6 +354,7 @@ private struct GlobalSearchHitRow: View {
 
                 Text(hit.conversationTitle)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
 
                 Text("·")
@@ -337,6 +370,14 @@ private struct GlobalSearchHitRow: View {
                 Text(SearchTextHighlighter.formattedTimestamp(hit.createdAt))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+
+                Image(systemName: "return")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .opacity(isHovered ? 1 : 0)
+                    .offset(x: (!reduceMotion && isHovered) ? 0 : -3)
+                    .animation(AppTheme.Motion.hover, value: isHovered)
+                    .accessibilityHidden(true)
             }
 
             Text(SearchTextHighlighter.highlightedAttributedString(hit.snippet, query: query))
@@ -345,7 +386,8 @@ private struct GlobalSearchHitRow: View {
                 .lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .contentShape(Rectangle())
     }
 }

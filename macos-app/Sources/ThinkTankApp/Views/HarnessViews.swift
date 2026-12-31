@@ -58,6 +58,7 @@ struct PendingApprovalDockView: View {
 @MainActor
 private final class PendingApprovalRowUIState: ObservableObject {
     @Published var showArguments: Bool = false
+    @Published var activeDecision: String? = nil
 }
 
 private struct PendingApprovalRowView: View {
@@ -68,6 +69,7 @@ private struct PendingApprovalRowView: View {
     let onReject: (String) -> Void
 
     @StateObject private var ui = PendingApprovalRowUIState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var hasArguments: Bool {
         let trimmed = item.event.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,15 +119,19 @@ private struct PendingApprovalRowView: View {
 
                 if hasArguments {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        withAnimation(AppTheme.Motion.state(reduceMotion: reduceMotion)) {
                             ui.showArguments.toggle()
                         }
                     } label: {
-                        Label(ui.showArguments ? "收起参数" : "查看参数", systemImage: ui.showArguments ? "chevron.up" : "chevron.down")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Text(ui.showArguments ? "收起参数" : "查看参数")
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .rotationEffect(.degrees(ui.showArguments ? 180 : 0))
+                        }
+                        .font(.caption)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveGhostButtonStyle(tint: .orange, horizontalPadding: 7, verticalPadding: 3))
                     .help(ui.showArguments ? "收起完整参数" : "展开查看完整参数")
                 }
             }
@@ -149,44 +155,53 @@ private struct PendingApprovalRowView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
+                AsyncActionButton(
+                    isLoading: isResolving && (ui.activeDecision == nil || ui.activeDecision == "approve"),
+                    loadingTitle: "批准中…",
+                    spinnerTint: .white,
+                    isDisabled: isResolving
+                ) {
+                    ui.activeDecision = "approve"
                     onApprove(item.approvalID)
                 } label: {
                     Label("批准执行", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .controlSize(.small)
-                .disabled(isResolving)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, tint: .green, controlSize: .small))
 
                 if item.event.riskLevel != "critical" {
-                    Button {
+                    AsyncActionButton(
+                        isLoading: isResolving && ui.activeDecision == "approve_session",
+                        loadingTitle: "提交中…",
+                        spinnerTint: .accentColor,
+                        isDisabled: isResolving
+                    ) {
+                        ui.activeDecision = "approve_session"
                         onApproveSession(item.approvalID)
                     } label: {
                         Label("本次会话自动允许", systemImage: "bolt.shield.fill")
-                            .font(.caption)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isResolving)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 }
 
-                Button(role: .destructive) {
+                AsyncActionButton(
+                    isLoading: isResolving && ui.activeDecision == "reject",
+                    loadingTitle: "拒绝中…",
+                    spinnerTint: .red,
+                    isDisabled: isResolving
+                ) {
+                    ui.activeDecision = "reject"
                     onReject(item.approvalID)
                 } label: {
                     Label("拒绝", systemImage: "xmark.circle")
-                        .font(.caption)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isResolving)
-
-                if isResolving {
-                    ProgressView().controlSize(.mini)
-                }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .destructiveSecondary, controlSize: .small))
 
                 Spacer(minLength: 0)
+            }
+            .onChange(of: isResolving) { _, resolving in
+                if !resolving {
+                    ui.activeDecision = nil
+                }
             }
         }
         .padding(11)
@@ -228,6 +243,7 @@ private func harnessToolIconName(for toolName: String) -> String {
 final class ToolEventCardUIState: ObservableObject {
     @Published var isExpanded: Bool = false
     @Published var showFullScreenshot: Bool = false
+    @Published var activeDecision: String? = nil
 }
 
 struct ToolEventCardView: View {
@@ -240,6 +256,7 @@ struct ToolEventCardView: View {
     let onReject: (String) -> Void
 
     @StateObject private var ui = ToolEventCardUIState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var effectiveStatus: String {
         if event.status == "awaiting_approval" && !isParentMessageActive {
@@ -290,15 +307,15 @@ struct ToolEventCardView: View {
                 statusBadge
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
+                    withAnimation(AppTheme.Motion.state(reduceMotion: reduceMotion)) {
                         ui.isExpanded.toggle()
                     }
                 } label: {
-                    Image(systemName: shouldShowDetails ? "chevron.up" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .rotationEffect(.degrees(shouldShowDetails ? 180 : 0))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, size: 24))
                 .accessibilityLabel(shouldShowDetails ? "收起工具执行详情" : "展开工具执行详情")
                 .help(shouldShowDetails ? "收起详情" : "展开参数与输出")
             }
@@ -313,41 +330,50 @@ struct ToolEventCardView: View {
                         }
 
                         HStack(spacing: 8) {
-                            Button {
+                            AsyncActionButton(
+                                isLoading: isResolving && (ui.activeDecision == nil || ui.activeDecision == "approve"),
+                                loadingTitle: "批准中…",
+                                spinnerTint: .white,
+                                isDisabled: isResolving
+                            ) {
+                                ui.activeDecision = "approve"
                                 onApprove(approvalID)
                             } label: {
                                 Label("批准执行", systemImage: "checkmark.circle.fill")
-                                    .font(.caption.weight(.semibold))
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.green)
-                            .controlSize(.small)
-                            .disabled(isResolving)
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .primary, tint: .green, controlSize: .small))
 
                             if event.riskLevel != "critical" {
-                                Button {
+                                AsyncActionButton(
+                                    isLoading: isResolving && ui.activeDecision == "approve_session",
+                                    loadingTitle: "提交中…",
+                                    spinnerTint: .accentColor,
+                                    isDisabled: isResolving
+                                ) {
+                                    ui.activeDecision = "approve_session"
                                     onApproveSession(approvalID)
                                 } label: {
                                     Label("本次会话自动允许", systemImage: "bolt.shield.fill")
-                                        .font(.caption)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(isResolving)
+                                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                             }
 
-                            Button(role: .destructive) {
+                            AsyncActionButton(
+                                isLoading: isResolving && ui.activeDecision == "reject",
+                                loadingTitle: "拒绝中…",
+                                spinnerTint: .red,
+                                isDisabled: isResolving
+                            ) {
+                                ui.activeDecision = "reject"
                                 onReject(approvalID)
                             } label: {
                                 Label("拒绝", systemImage: "xmark.circle")
-                                    .font(.caption)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(isResolving)
-
-                            if isResolving {
-                                ProgressView().controlSize(.mini)
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .destructiveSecondary, controlSize: .small))
+                        }
+                        .onChange(of: isResolving) { _, resolving in
+                            if !resolving {
+                                ui.activeDecision = nil
                             }
                         }
                     }
@@ -380,7 +406,7 @@ struct ToolEventCardView: View {
                             .strokeBorder(AppTheme.subtleBorder, lineWidth: 1)
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveCardButtonStyle(tint: .accentColor, cornerRadius: AppTheme.Radius.md, drawsChrome: false))
                 .accessibilityLabel("查看完整屏幕截图")
                 .help("点击查看大图")
                 .sheet(isPresented: $ui.showFullScreenshot) {
@@ -390,6 +416,7 @@ struct ToolEventCardView: View {
                                 .font(.headline)
                             Spacer()
                             Button("关闭") { ui.showFullScreenshot = false }
+                                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                                 .keyboardShortcut(.cancelAction)
                         }
                         AttachmentImageView(
@@ -455,8 +482,8 @@ struct ToolEventCardView: View {
         case "awaiting_approval":
             StatusPill(text: "待确认", color: .orange)
         case "running":
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
+            HStack(spacing: 5) {
+                RotatingArcSpinner(size: 11, lineWidth: 1.5, tint: .blue)
                 Text("执行中")
                     .font(.caption)
                     .foregroundStyle(.blue)
@@ -484,6 +511,10 @@ struct ToolEventCardView: View {
             Label("已取消", systemImage: "stop.circle")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        case "timed_out":
+            Label("超时暂停", systemImage: "clock.badge.exclamationmark")
+                .font(.caption)
+                .foregroundStyle(.orange)
         default:
             Label("失败", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)
@@ -542,14 +573,21 @@ struct HarnessInspectorView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isLoadingHarnessInspector,
+                    loadingTitle: "刷新中…",
+                    spinnerTint: .accentColor
+                ) {
                     refreshAll()
                 } label: {
                     Label("刷新状态", systemImage: "arrow.clockwise")
                 }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+
                 Button("关闭") {
                     vm.showHarnessInspector = false
                 }
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 .keyboardShortcut(.cancelAction)
             }
 
@@ -640,7 +678,11 @@ struct HarnessInspectorView: View {
 
                 HStack {
                     Spacer()
-                    Button {
+                    AsyncActionButton(
+                        isLoading: vm.isCreatingMacOperator,
+                        loadingTitle: "创建中…",
+                        spinnerTint: .white
+                    ) {
                         Task {
                             let ok = await vm.createMacOperatorPreset()
                             if ok {
@@ -648,17 +690,9 @@ struct HarnessInspectorView: View {
                             }
                         }
                     } label: {
-                        if vm.isCreatingMacOperator {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.mini)
-                                Text("创建中…")
-                            }
-                        } else {
-                            Label("一键创建「Mac 操作助手」Agent", systemImage: "wand.and.stars")
-                        }
+                        Label("一键创建「Mac 操作助手」Agent", systemImage: "wand.and.stars")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(vm.isCreatingMacOperator)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .primary))
                 }
             }
         }
@@ -695,10 +729,10 @@ struct HarnessInspectorView: View {
 
             if let onRequest, !granted {
                 Button("请求授权", action: onRequest)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
             }
             Button("系统设置", action: onOpenSettings)
-                .controlSize(.small)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
         }
         .padding(12)
         .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))

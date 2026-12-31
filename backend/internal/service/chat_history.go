@@ -638,6 +638,7 @@ func (s *ChatService) ClearConversationContext(ctx context.Context, conversation
 	if s.cache != nil {
 		s.cache.InvalidateConversation(conversationID)
 	}
+	s.deleteConversationCheckpoints(ctx, conversationID)
 
 	s.publish(conversationID, domain.StreamEnvelope{
 		Event:          "context.cleared",

@@ -291,24 +291,22 @@ struct AgentFormView: View {
                     .foregroundStyle(.tertiary)
                 Spacer()
                 Button("取消", action: onCancel)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSaving)
 
-                Button {
+                AsyncActionButton(
+                    isLoading: isSaving,
+                    loadingTitle: "保存中…",
+                    spinnerTint: .white,
+                    isDisabled: !canSave
+                ) {
                     onSave(form.buildSubmission())
                 } label: {
-                    if isSaving {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("保存中…")
-                        }
-                    } else {
-                        Text("保存")
-                    }
+                    Text("保存")
                 }
                 .keyboardShortcut(.return, modifiers: .command)
-                .buttonStyle(.borderedProminent)
-                .disabled(!canSave)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, minWidth: 74))
             }
         }
         .padding(20)
@@ -386,8 +384,15 @@ struct AgentFormView: View {
                                     Button(model) {
                                         form.modelName = model
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .buttonStyle(
+                                        InteractivePillButtonStyle(
+                                            tint: .accentColor,
+                                            isEmphasized: form.modelName == model,
+                                            horizontalPadding: 8,
+                                            verticalPadding: 3
+                                        )
+                                    )
+                                    .font(.caption)
                                 }
                             }
                         }
@@ -412,21 +417,16 @@ struct AgentFormView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Button {
+                        AsyncActionButton(
+                            isLoading: form.isTestingConnection,
+                            loadingTitle: "测试中…",
+                            spinnerTint: .accentColor
+                        ) {
                             testModelConnection()
                         } label: {
-                            if form.isTestingConnection {
-                                HStack(spacing: 5) {
-                                    ProgressView().controlSize(.mini)
-                                    Text("测试中…")
-                                }
-                            } else {
-                                Label("测试连接", systemImage: "network")
-                            }
+                            Label("测试连接", systemImage: "network")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(form.isTestingConnection)
+                        .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
 
                         if let res = form.connectionResult {
                             Label(res.message, systemImage: res.success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -473,10 +473,14 @@ struct AgentFormView: View {
                         Button("选择目录…") {
                             pickWorkingDirectory()
                         }
+                        .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                     }
 
                     Stepper("单轮最大执行步数：\(form.harnessMaxSteps) 步", value: $form.harnessMaxSteps, in: 1...40)
-                    Stepper("单次命令超时：\(form.harnessCommandTimeoutSec) 秒", value: $form.harnessCommandTimeoutSec, in: 10...300, step: 10)
+                    Stepper("单次命令超时：\(form.harnessCommandTimeoutSec) 秒", value: $form.harnessCommandTimeoutSec, in: 10...7200, step: 30)
+                    Text("所有 Agent 单次任务默认等待时间上限为 2 小时（7200 秒）；超时时自动兜底输出已处理结果并保存断点，输入「继续」即可恢复。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -506,7 +510,7 @@ struct AgentFormView: View {
                                     Image(systemName: "trash")
                                         .font(.caption)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, isDestructive: true))
                                 .accessibilityLabel("删除技能 \(sk.name)")
                                 .help("删除该技能")
                             }
@@ -523,6 +527,7 @@ struct AgentFormView: View {
                     Button("添加") {
                         form.addSkill()
                     }
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                     .disabled(form.newSkillID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                               form.newSkillName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -540,10 +545,17 @@ struct AgentFormView: View {
             Section("远程 A2A 端点") {
                 HStack {
                     TextField("远程 A2A Base URL（如 http://127.0.0.1:9000）", text: $form.endpointURL)
-                    Button(form.isProbing ? "探测中…" : "探测 Card") {
+                    AsyncActionButton(
+                        isLoading: form.isProbing,
+                        loadingTitle: "探测中…",
+                        spinnerTint: .accentColor,
+                        isDisabled: form.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) {
                         probeRemote()
+                    } label: {
+                        Text("探测 Card")
                     }
-                    .disabled(form.isProbing || form.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 }
 
                 SecureField("Authorization Header（可选，如 Bearer xxx）", text: $form.authHeader)
@@ -590,16 +602,16 @@ struct AgentFormView: View {
                             .foregroundStyle(isSelected ? Color.white : Color.primary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 30)
-                            .background(
-                                RoundedRectangle(cornerRadius: AppTheme.Radius.sm)
-                                    .fill(isSelected ? Color.accentColor : AppTheme.subtleFill)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: AppTheme.Radius.sm)
-                                    .strokeBorder(isSelected ? Color.accentColor : AppTheme.subtleBorder, lineWidth: isSelected ? 1.5 : 0.75)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(
+                        InteractiveCardButtonStyle(
+                            tint: .accentColor,
+                            cornerRadius: AppTheme.Radius.sm,
+                            isSelected: isSelected,
+                            baseFill: isSelected ? Color.accentColor : AppTheme.subtleFill,
+                            hoverScale: 1.04
+                        )
+                    )
                     .accessibilityLabel("选择图标：\(opt.label)")
                     .help(opt.label)
                 }

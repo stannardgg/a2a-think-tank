@@ -116,6 +116,7 @@ final class QAFindingCardUIState: ObservableObject {
 struct QAFindingCardView: View {
     let finding: QAFindingModel
     @StateObject private var ui = QAFindingCardUIState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var accentColor: Color {
         finding.isConfirmedDefect ? .red : .orange
@@ -156,19 +157,19 @@ struct QAFindingCardView: View {
                 Spacer(minLength: 6)
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
+                    withAnimation(AppTheme.Motion.state(reduceMotion: reduceMotion)) {
                         ui.isExpanded.toggle()
                     }
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 4) {
                         Text("证据 \(finding.evidence.count)")
                             .font(.caption)
-                        Image(systemName: ui.isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .rotationEffect(.degrees(ui.isExpanded ? 180 : 0))
                     }
-                    .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveGhostButtonStyle(tint: accentColor, horizontalPadding: 7, verticalPadding: 3))
                 .accessibilityLabel(ui.isExpanded ? "收起证据列表（共 \(finding.evidence.count) 条）" : "展开证据列表（共 \(finding.evidence.count) 条）")
             }
 

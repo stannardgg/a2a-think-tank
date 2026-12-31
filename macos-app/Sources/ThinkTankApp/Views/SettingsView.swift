@@ -9,6 +9,7 @@ final class SettingsUIState: ObservableObject {
     @Published var draftSummaryThreshold: Int = 32
     @Published var draftCharThreshold: Int = 48000
     @Published var draftKeepRecentWindow: Int = 12
+    @Published var draftAgentWaitTimeoutSec: Int = 7200
     @Published var isSavingContextPolicy: Bool = false
 
     // LLM model settings drafts (applied only on Save / Test so Cancel is side-effect free)
@@ -70,6 +71,7 @@ struct SettingsView: View {
                         vm.showSettings = false
                         Task { await vm.loadSettings() }
                     }
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                     .keyboardShortcut(.cancelAction)
                 }
             }
@@ -177,8 +179,15 @@ struct SettingsView: View {
                                     Button(model) {
                                         ui.draftLLMModel = model
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .buttonStyle(
+                                        InteractivePillButtonStyle(
+                                            tint: .accentColor,
+                                            isEmphasized: ui.draftLLMModel == model,
+                                            horizontalPadding: 8,
+                                            verticalPadding: 3
+                                        )
+                                    )
+                                    .font(.caption)
                                 }
                             }
                         }
@@ -226,20 +235,17 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 10) {
-                Button {
+                AsyncActionButton(
+                    isLoading: ui.isTestingConnection,
+                    loadingTitle: "测试中…",
+                    spinnerTint: .accentColor,
+                    isDisabled: vm.isSavingSettings
+                ) {
                     runConnectionTest()
                 } label: {
-                    if ui.isTestingConnection {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("测试中…")
-                        }
-                    } else {
-                        Label("测试连接", systemImage: "network")
-                    }
+                    Label("测试连接", systemImage: "network")
                 }
-                .buttonStyle(.bordered)
-                .disabled(ui.isTestingConnection || vm.isSavingSettings)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
 
                 Spacer()
 
@@ -248,10 +254,15 @@ struct SettingsView: View {
                         vm.showSettings = false
                         Task { await vm.loadSettings() }
                     }
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
                     .disabled(vm.isSavingSettings)
                 }
 
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isSavingSettings,
+                    loadingTitle: "保存中…",
+                    spinnerTint: .white
+                ) {
                     commitModelDraftsToVM()
                     Task {
                         let saved = await vm.saveSettings(closeSheet: !isStandaloneWindow)
@@ -262,17 +273,9 @@ struct SettingsView: View {
                         }
                     }
                 } label: {
-                    if vm.isSavingSettings {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("保存中…")
-                        }
-                    } else {
-                        Text("保存配置")
-                    }
+                    Text("保存配置")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(vm.isSavingSettings)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, minWidth: 88))
             }
         }
     }
@@ -288,7 +291,14 @@ struct SettingsView: View {
         let clampedKeep = min(ui.draftKeepRecentWindow, max(2, ui.draftSummaryThreshold - 1))
         let hasChanges = ui.draftSummaryThreshold != vm.contextSummaryThreshold ||
             ui.draftCharThreshold != vm.contextCharThreshold ||
-            clampedKeep != vm.contextKeepRecentWindow
+            clampedKeep != vm.contextKeepRecentWindow ||
+            ui.draftAgentWaitTimeoutSec != vm.agentWaitTimeoutSec
+        let timeoutPresets: [(title: String, sec: Int)] = [
+            ("30 分钟", 1800),
+            ("1 小时", 3600),
+            ("2 小时（默认）", 7200),
+            ("4 小时", 14400)
+        ]
 
         return VStack(alignment: .leading, spacing: 14) {
             Form {
@@ -304,10 +314,19 @@ struct SettingsView: View {
                                 ui.draftKeepRecentWindow = p.keep
                             } label: {
                                 Text(p.title)
+                                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.bordered)
-                            .tint(isSelected ? .accentColor : .secondary)
+                            .buttonStyle(
+                                InteractivePillButtonStyle(
+                                    tint: .accentColor,
+                                    isEmphasized: isSelected,
+                                    cornerRadius: AppTheme.Radius.sm,
+                                    horizontalPadding: 8,
+                                    verticalPadding: 5
+                                )
+                            )
                         }
                     }
                 }
@@ -343,6 +362,45 @@ struct SettingsView: View {
                         }
                     }
                 }
+
+                Section("Agent 默认等待时间与超时兜底") {
+                    HStack(spacing: 8) {
+                        ForEach(timeoutPresets, id: \.sec) { p in
+                            let isSelected = ui.draftAgentWaitTimeoutSec == p.sec
+                            Button {
+                                ui.draftAgentWaitTimeoutSec = p.sec
+                            } label: {
+                                Text(p.title)
+                                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(
+                                InteractivePillButtonStyle(
+                                    tint: .accentColor,
+                                    isEmphasized: isSelected,
+                                    cornerRadius: AppTheme.Radius.sm,
+                                    horizontalPadding: 6,
+                                    verticalPadding: 5
+                                )
+                            )
+                        }
+                    }
+
+                    Stepper(value: $ui.draftAgentWaitTimeoutSec, in: 60...86400, step: 600) {
+                        HStack {
+                            Text("所有 Agent 默认等待上限")
+                            Spacer()
+                            Text(Self.formatAgentTimeout(ui.draftAgentWaitTimeoutSec))
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text("所有 Agent 默认等待 2 小时（7200 秒）以防中途超时；若仍触发超时，系统自动兜底输出已处理结果并保存断点，输入「继续」即可恢复进度。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .formStyle(.grouped)
 
@@ -352,29 +410,27 @@ struct SettingsView: View {
 
             HStack {
                 Spacer()
-                Button {
+                AsyncActionButton(
+                    isLoading: ui.isSavingContextPolicy,
+                    loadingTitle: "应用中…",
+                    spinnerTint: .white,
+                    isDisabled: !hasChanges
+                ) {
                     ui.draftKeepRecentWindow = clampedKeep
                     ui.isSavingContextPolicy = true
                     Task {
                         _ = await vm.saveContextPolicy(
                             summaryThreshold: ui.draftSummaryThreshold,
                             charThreshold: ui.draftCharThreshold,
-                            keepRecentWindow: clampedKeep
+                            keepRecentWindow: clampedKeep,
+                            agentWaitTimeoutSec: ui.draftAgentWaitTimeoutSec
                         )
                         ui.isSavingContextPolicy = false
                     }
                 } label: {
-                    if ui.isSavingContextPolicy {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("应用中…")
-                        }
-                    } else {
-                        Text("应用上下文策略")
-                    }
+                    Text("应用上下文策略")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!hasChanges || ui.isSavingContextPolicy)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary))
             }
         }
     }
@@ -446,13 +502,13 @@ struct SettingsView: View {
                                     Button("在 Finder 显示") {
                                         NSWorkspace.shared.open(URL(fileURLWithPath: usage.dataDir))
                                     }
-                                    .buttonStyle(.link)
+                                    .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, defaultForeground: .accentColor, horizontalPadding: 6, verticalPadding: 2))
                                     .font(.caption)
                                 }
                             }
                         } else if vm.isLoadingStorageGC {
                             HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
+                                RotatingArcSpinner(size: 14, lineWidth: 1.8, tint: .accentColor)
                                 Text("正在扫描本地存储占用…")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -466,18 +522,17 @@ struct SettingsView: View {
                         HStack {
                             Text("磁盘与缓存占用")
                             Spacer()
-                            Button {
+                            AsyncActionButton(
+                                isLoading: vm.isLoadingStorageGC,
+                                spinnerTint: .accentColor,
+                                isDisabled: vm.isRunningStorageGC
+                            ) {
                                 Task { await refreshStorageGC(syncDraft: false) }
                             } label: {
-                                if vm.isLoadingStorageGC {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Label("刷新", systemImage: "arrow.clockwise")
-                                        .font(.caption)
-                                }
+                                Label("刷新", systemImage: "arrow.clockwise")
+                                    .font(.caption)
                             }
-                            .buttonStyle(.borderless)
-                            .disabled(vm.isLoadingStorageGC || vm.isRunningStorageGC)
+                            .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, horizontalPadding: 6, verticalPadding: 2))
                         }
                     }
 
@@ -495,11 +550,19 @@ struct SettingsView: View {
                                     ui.draftGCPolicy.sandboxMaxAgeDays = p.sandboxDays
                                 } label: {
                                     Text("\(p.title) (\(p.unboundHrs)h/\(p.sandboxDays)天)")
-                                        .font(.caption)
+                                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                                         .frame(maxWidth: .infinity)
                                 }
-                                .buttonStyle(.bordered)
-                                .tint(isSelected ? .accentColor : .secondary)
+                                .buttonStyle(
+                                    InteractivePillButtonStyle(
+                                        tint: .accentColor,
+                                        isEmphasized: isSelected,
+                                        cornerRadius: AppTheme.Radius.sm,
+                                        horizontalPadding: 6,
+                                        verticalPadding: 5
+                                    )
+                                )
                             }
                         }
 
@@ -568,8 +631,7 @@ struct SettingsView: View {
                                 }
                                 vm.openScheduledAgentsManager()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                         }
                     }
                 }
@@ -605,7 +667,7 @@ struct SettingsView: View {
                 } label: {
                     Label("清空客户端缓存", systemImage: "memorychip")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
                 .disabled(vm.isRunningStorageGC)
 
                 Button(role: .destructive) {
@@ -613,12 +675,17 @@ struct SettingsView: View {
                 } label: {
                     Label("强制清空全部", systemImage: "trash")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .destructiveSecondary))
                 .disabled(vm.isRunningStorageGC || !hasAnyManualTarget)
 
                 Spacer()
 
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isRunningStorageGC,
+                    loadingTitle: "清理中…",
+                    spinnerTint: .accentColor,
+                    isDisabled: !hasAnyManualTarget
+                ) {
                     Task {
                         _ = await vm.runStorageGC(
                             request: StorageGCRunRequestModel(
@@ -631,19 +698,16 @@ struct SettingsView: View {
                         )
                     }
                 } label: {
-                    if vm.isRunningStorageGC {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("清理中…")
-                        }
-                    } else {
-                        Label("按策略清理", systemImage: "sparkles")
-                    }
+                    Label("按策略清理", systemImage: "sparkles")
                 }
-                .buttonStyle(.bordered)
-                .disabled(vm.isRunningStorageGC || !hasAnyManualTarget)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
 
-                Button {
+                AsyncActionButton(
+                    isLoading: vm.isSavingStorageGCPolicy,
+                    loadingTitle: "保存中…",
+                    spinnerTint: .white,
+                    isDisabled: !hasPolicyChanges
+                ) {
                     Task {
                         if await vm.saveStorageGCPolicy(ui.draftGCPolicy) {
                             ui.draftGCPolicy = vm.storageGCPolicy
@@ -651,17 +715,9 @@ struct SettingsView: View {
                         }
                     }
                 } label: {
-                    if vm.isSavingStorageGCPolicy {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("保存中…")
-                        }
-                    } else {
-                        Text("保存策略")
-                    }
+                    Text("保存策略")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!hasPolicyChanges || vm.isSavingStorageGCPolicy)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, minWidth: 84))
             }
         }
     }
@@ -737,6 +793,21 @@ struct SettingsView: View {
         return "每 \(minutes) 分钟"
     }
 
+    private static func formatAgentTimeout(_ seconds: Int) -> String {
+        if seconds >= 3600 && seconds % 3600 == 0 {
+            return "\(seconds / 3600) 小时（\(seconds) 秒）"
+        }
+        if seconds >= 60 && seconds % 60 == 0 {
+            let h = seconds / 3600
+            let m = (seconds % 3600) / 60
+            if h > 0 {
+                return "\(h) 小时 \(m) 分钟"
+            }
+            return "\(m) 分钟（\(seconds) 秒）"
+        }
+        return "\(seconds) 秒"
+    }
+
     private static func formatTimestamp(_ isoString: String) -> String {
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -754,6 +825,7 @@ struct SettingsView: View {
         ui.draftSummaryThreshold = vm.contextSummaryThreshold
         ui.draftCharThreshold = vm.contextCharThreshold
         ui.draftKeepRecentWindow = vm.contextKeepRecentWindow
+        ui.draftAgentWaitTimeoutSec = vm.agentWaitTimeoutSec
         syncModelDrafts()
     }
 
@@ -826,9 +898,9 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Section("任务完成消息提示与音效") {
+                    Section("任务与审批提醒音效") {
                         Toggle(
-                            "任务完成后发送消息提示",
+                            "任务完成与请求批准时发送消息提示",
                             isOn: $notificationService.preferences.completionNotificationEnabled
                         )
 
@@ -836,7 +908,7 @@ struct SettingsView: View {
                             "仅在应用处于后台时发送提醒",
                             isOn: $notificationService.preferences.notifyOnlyWhenBackground
                         )
-                        .disabled(!notificationService.preferences.completionNotificationEnabled)
+                        .disabled(!notificationService.preferences.completionNotificationEnabled && !notificationService.preferences.anySoundEnabled)
 
                         Toggle(
                             "任务完成时播放提示音效",
@@ -844,7 +916,7 @@ struct SettingsView: View {
                         )
 
                         HStack(spacing: 10) {
-                            Picker("提示音效", selection: $notificationService.preferences.completionSoundName) {
+                            Picker("完成提示音", selection: $notificationService.preferences.completionSoundName) {
                                 ForEach(NotificationSoundOption.all) { option in
                                     Text(option.displayName).tag(option.id)
                                 }
@@ -859,9 +931,33 @@ struct SettingsView: View {
                             } label: {
                                 Label("试听", systemImage: "play.fill")
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                             .disabled(!notificationService.preferences.completionSoundEnabled)
+                        }
+
+                        Toggle(
+                            "Agent 请求批准操作时播放提示音效",
+                            isOn: $notificationService.preferences.approvalSoundEnabled
+                        )
+
+                        HStack(spacing: 10) {
+                            Picker("审批提示音", selection: $notificationService.preferences.approvalSoundName) {
+                                ForEach(NotificationSoundOption.all) { option in
+                                    Text(option.displayName).tag(option.id)
+                                }
+                            }
+                            .disabled(!notificationService.preferences.approvalSoundEnabled)
+                            .onChange(of: notificationService.preferences.approvalSoundName) { _, newName in
+                                notificationService.previewApprovalSound(named: newName)
+                            }
+
+                            Button {
+                                notificationService.previewApprovalSound()
+                            } label: {
+                                Label("试听", systemImage: "play.fill")
+                            }
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+                            .disabled(!notificationService.preferences.approvalSoundEnabled)
                         }
 
                         HStack(spacing: 10) {
@@ -870,7 +966,7 @@ struct SettingsView: View {
                                 value: $notificationService.preferences.completionSoundVolume,
                                 in: 0.1...1.0
                             )
-                            .disabled(!notificationService.preferences.completionSoundEnabled)
+                            .disabled(!notificationService.preferences.anySoundEnabled)
                             Text("\(Int(notificationService.preferences.completionSoundVolume * 100))%")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -885,16 +981,36 @@ struct SettingsView: View {
                                     Button("打开系统通知设置") {
                                         notificationService.openSystemNotificationSettings()
                                     }
-                                    .buttonStyle(.link)
+                                    .buttonStyle(InteractiveGhostButtonStyle(tint: .accentColor, defaultForeground: .accentColor, horizontalPadding: 6, verticalPadding: 2))
                                     .font(.caption)
                                 } else if notificationService.authorizationStatus == .notDetermined {
                                     Button("授予通知权限") {
                                         notificationService.requestAuthorization()
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                                 }
                             }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("提醒测试")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                notificationService.notifyApprovalRequired(
+                                    conversationID: vm.currentConversation?.id ?? "",
+                                    conversationTitle: vm.currentConversation?.title ?? "测试提醒",
+                                    conversationType: vm.currentConversation?.type ?? "direct",
+                                    agentName: vm.selectedAgent?.name ?? "智囊团 Agent",
+                                    toolDisplayName: "执行本机操作",
+                                    forceAlert: true
+                                )
+                            } label: {
+                                Label("测试审批提醒", systemImage: "hand.raised.fill")
+                            }
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+
                             Button {
                                 let sample = TaskCompletionSummary(
                                     conversationID: vm.currentConversation?.id ?? "",
@@ -905,12 +1021,11 @@ struct SettingsView: View {
                                     totalDurationSeconds: 3.2,
                                     previewText: "这是一条测试任务完成通知，音效与消息提示均已正常工作。"
                                 )
-                                notificationService.notifyTaskCompleted(sample)
+                                notificationService.notifyTaskCompleted(sample, forceAlert: true)
                             } label: {
-                                Label("发送测试提醒", systemImage: "bell.badge")
+                                Label("测试完成提醒", systemImage: "bell.badge")
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                         }
                     }
 
@@ -928,14 +1043,12 @@ struct SettingsView: View {
                                 Button("恢复默认") {
                                     backgroundStore.resetBackground(for: nil, resetGlobal: true)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                             }
                             Button("选择背景…") {
                                 ui.showGlobalBackgroundSheet = true
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
                         }
 
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {

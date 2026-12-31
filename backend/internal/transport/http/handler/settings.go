@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"github.com/a2a-think-tank/backend/internal/domain"
 	"github.com/a2a-think-tank/backend/internal/service"
 	"github.com/gin-gonic/gin"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -25,6 +27,18 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 			if deps.MemorySvc != nil {
 				policy = deps.MemorySvc.EffectiveContextPolicy(c.Request.Context())
 			}
+			agentWaitTimeoutSec := domain.DefaultAgentWaitTimeoutSec
+			if raw := strings.TrimSpace(m["agent_wait_timeout_sec"]); raw != "" {
+				if parsed, convErr := strconv.Atoi(raw); convErr == nil {
+					if parsed < domain.MinAgentWaitTimeoutSec {
+						parsed = domain.MinAgentWaitTimeoutSec
+					}
+					if parsed > domain.MaxAgentWaitTimeoutSec {
+						parsed = domain.MaxAgentWaitTimeoutSec
+					}
+					agentWaitTimeoutSec = parsed
+				}
+			}
 			c.JSON(http.StatusOK, gin.H{
 				"llm_provider":               m["llm_provider"],
 				"llm_base_url":               m["llm_base_url"],
@@ -33,6 +47,7 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 				"context_summary_threshold":  policy.SummaryThreshold,
 				"context_char_threshold":     policy.SummaryCharThreshold,
 				"context_keep_recent_window": policy.KeepRecentWindow,
+				"agent_wait_timeout_sec":     agentWaitTimeoutSec,
 			})
 		})
 
@@ -50,10 +65,26 @@ func registerSettings(v1 *gin.RouterGroup, deps Dependencies) {
 				"context_summary_threshold":  true,
 				"context_char_threshold":     true,
 				"context_keep_recent_window": true,
+				"agent_wait_timeout_sec":     true,
 			}
 			filtered := make(map[string]string)
 			for k, v := range body {
 				if allowed[k] {
+					if k == "agent_wait_timeout_sec" {
+						parsed, convErr := strconv.Atoi(strings.TrimSpace(v))
+						if convErr != nil {
+							c.JSON(http.StatusBadRequest, gin.H{"error": "agent_wait_timeout_sec must be an integer"})
+							return
+						}
+						if parsed < domain.MinAgentWaitTimeoutSec {
+							parsed = domain.MinAgentWaitTimeoutSec
+						}
+						if parsed > domain.MaxAgentWaitTimeoutSec {
+							parsed = domain.MaxAgentWaitTimeoutSec
+						}
+						filtered[k] = strconv.Itoa(parsed)
+						continue
+					}
 					// Avoid clearing existing API key if UI leaves password box blank.
 					if k == "llm_api_key" {
 						trimmed := strings.TrimSpace(v)

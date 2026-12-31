@@ -99,21 +99,19 @@ struct ScheduledAgentsView: View {
 
             Spacer(minLength: 8)
 
-            Button {
+            AsyncActionButton(
+                isLoading: vm.isLoadingScheduledAgents,
+                loadingTitle: "刷新中…",
+                spinnerTint: .accentColor
+            ) {
                 Task {
                     await vm.refreshScheduledAgents()
                     await vm.refreshScheduledAgentRuns()
                 }
             } label: {
-                if vm.isLoadingScheduledAgents {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
+                Label("刷新", systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(vm.isLoadingScheduledAgents)
+            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
 
             Button {
                 ui.editingTask = nil
@@ -121,12 +119,12 @@ struct ScheduledAgentsView: View {
             } label: {
                 Label("新建定时任务", systemImage: "plus")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
 
             Button("关闭") {
                 vm.showScheduledAgentsSheet = false
             }
+            .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
             .keyboardShortcut(.cancelAction)
         }
     }
@@ -147,14 +145,16 @@ struct ScheduledAgentsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button {
+                        AsyncActionButton(
+                            isLoading: vm.isSavingScheduledTask,
+                            loadingTitle: "启用中…",
+                            spinnerTint: .white
+                        ) {
                             Task { _ = await vm.ensureSandboxCleanerScheduledAgent() }
                         } label: {
                             Label("一键启用", systemImage: "sparkles")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(vm.isSavingScheduledTask)
+                        .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
                     }
                     .padding(12)
                     .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: AppTheme.Radius.lg))
@@ -300,21 +300,16 @@ struct ScheduledAgentsView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
+                AsyncActionButton(
+                    isLoading: isRunning,
+                    loadingTitle: "执行中…",
+                    spinnerTint: .white
+                ) {
                     Task { _ = await vm.runScheduledAgentTaskNow(task) }
                 } label: {
-                    if isRunning {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("执行中…")
-                        }
-                    } else {
-                        Label(task.isSandboxCleanup ? "立即清理" : "立即执行", systemImage: "play.fill")
-                    }
+                    Label(task.isSandboxCleanup ? "立即清理" : "立即执行", systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isRunning)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, controlSize: .small))
 
                 Button {
                     ui.editingTask = task
@@ -322,8 +317,7 @@ struct ScheduledAgentsView: View {
                 } label: {
                     Label("编辑策略", systemImage: "slider.horizontal.3")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
 
                 if !task.agentID.isEmpty {
                     Button {
@@ -332,8 +326,7 @@ struct ScheduledAgentsView: View {
                     } label: {
                         Label("打开 Agent 对话", systemImage: "bubble.left")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
                 }
 
                 Spacer()
@@ -342,9 +335,9 @@ struct ScheduledAgentsView: View {
                     ui.pendingDeleteTask = task
                 } label: {
                     Image(systemName: "trash")
+                        .font(.caption)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(InteractiveIconCircleButtonStyle(tint: .secondary, size: 26, isDestructive: true))
                 .help("删除此定时任务")
             }
         }
@@ -564,9 +557,17 @@ private struct ScheduledAgentTaskEditorSheet: View {
                                         form.sandboxConfig.sandboxMaxAgeHours = p.hrs
                                         form.sandboxConfig.forceAll = p.force
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(selected ? .accentColor : .secondary)
-                                    .controlSize(.small)
+                                    .buttonStyle(
+                                        InteractivePillButtonStyle(
+                                            tint: .accentColor,
+                                            isEmphasized: selected,
+                                            cornerRadius: AppTheme.Radius.sm,
+                                            horizontalPadding: 8,
+                                            verticalPadding: 4
+                                        )
+                                    )
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
                                 }
                             }
 
@@ -605,23 +606,21 @@ private struct ScheduledAgentTaskEditorSheet: View {
             HStack {
                 Spacer()
                 Button("取消", action: onCancel)
+                    .buttonStyle(InteractiveActionButtonStyle(variant: .secondary))
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSaving)
 
-                Button {
+                AsyncActionButton(
+                    isLoading: isSaving,
+                    loadingTitle: "保存中…",
+                    spinnerTint: .white,
+                    isDisabled: !canSave
+                ) {
                     submit()
                 } label: {
-                    if isSaving {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("保存中…")
-                        }
-                    } else {
-                        Text("保存")
-                    }
+                    Text("保存")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canSave)
+                .buttonStyle(InteractiveActionButtonStyle(variant: .primary, minWidth: 74))
             }
         }
         .padding(20)
