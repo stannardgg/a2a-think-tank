@@ -47,7 +47,8 @@
 
 ### 1.4 反目标（Anti-Goals）
 
-- 禁止将大模型输出的任意 `.sh`、`.command`、`.app`、`.pkg`、`.dmg` 或无扩展名可执行二进制通过单击直接运行。
+- 禁止将大模型输出的任意 `.sh`、`.command`、`.app`、`.pkg`、`.dmg`、带 `+x` 权限的脚本（如 `.py`、`.js`、`.rb`、`.pl` 等）或无扩展名可执行二进制通过单击直接运行。
+- 禁止在缺少操作空间上下文的 `QASuiteView` 中将相对路径静默回退到 `~` 直接打开（必须拦截并提示，避免命中无关文件或产生误导）。
 - 禁止放行 `javascript:`、`applescript:`、`osascript:`、`smb://`、`ssh://` 等不受信任的非网页/非文件 URI 协议。
 - 禁止通过拼接 Shell 命令（如 `open -a "Google Chrome" <url>`）拉起外部程序，避免命令/参数注入与子进程开销。
 - 禁止在主线程对网络挂载卷（`/Volumes/...`）或大段长文本无上限地同步遍历磁盘 `stat()`，导致滚动掉帧或界面卡死。
@@ -109,13 +110,18 @@
 
 ### 4.1 基准操作空间解析（`effectiveWorkingDir`）
 
-每个会话视图在渲染时计算一个规范化的 `effectiveWorkingDir: String`（传给 `MarkdownMessageView`、工具卡片、QA 卡片与摘要卡片）：
+链接识别与路由层接收可选的 `workingDir: String?` 参数，用以区分“具备会话操作空间”和“无操作空间上下文”两类场景：
 
-1. 若 `conversation.workingDir` 去除空白后非空，则使用之（对 `~` 做展开）。
-2. 否则，若为单聊且 `directAgent?.harnessConfig?.workingDir` 非空，则使用之（对 `~` 做展开）。
-3. 否则，回退到当前用户主目录 `FileManager.default.homeDirectoryForCurrentUser.path`。
+- **对话视图（`ChatView`）**：始终计算非空的 `effectiveWorkingDir: String`（传给 `MarkdownMessageView`、工具卡片、QA 卡片与摘要卡片）：
+  1. 若 `conversation.workingDir` 去除空白后非空，则使用之（对 `~` 做展开）。
+  2. 否则，若为单聊且 `directAgent?.harnessConfig?.workingDir` 非空，则使用之（对 `~` 做展开）。
+  3. 否则，回退到当前用户主目录 `FileManager.default.homeDirectoryForCurrentUser.path`。
+- **非会话审计弹窗（`QASuiteView`）**：传入 `workingDir = nil`（明确标记缺少操作空间上下文，**不回退到 `~`**）：
+  - 隐式相对路径（规则 4d）跳过链接化；
+  - 显式相对路径（`./...`、`../...`）或未核验的相对 `ev.artifactPath` 在单击时一律由路由层**拦截**（弹出弹窗内警告 Toast 与「复制路径」按钮，不执行打开）；
+  - 后端已核验转为绝对路径的 `ev.artifactPath`、`~/...`、`file://` 与 `run.targetURL` 等网页链接不受影响，照常单击直达。
 
-> **注意**：`effectiveWorkingDir` 与 `ChatView.workspaceBar` 的显示优先级保持 100% 一致，用户通过底部「操作空间」按钮切换目录后，视图刷新并自动基于新目录重新解析相对路径。
+> **注意**：`ChatView` 中的 `effectiveWorkingDir` 与 `ChatView.workspaceBar` 的显示优先级保持 100% 一致，用户通过底部「操作空间」按钮切换目录后，视图刷新并自动基于新目录重新解析相对路径。
 
 ### 4.2 扫描优先级与区间互斥
 
@@ -165,8 +171,8 @@
 | :--- | :--- | :--- | :--- |
 | **4a. 主目录路径** | `~/Documents/a.md`、`~/.zshrc` | 前边界为空白、行首或分隔符/标点（非字母数字）；以 `~/` 开头且后接非空路径段 | **否**（路径不存在时点击给 Toast 提示） |
 | **4b. 受信任绝对路径** | `/Users/Admin/a.pdf`、`/Applications/Google Chrome.app`（不含空格时）、`/tmp/out.log:42` | 前边界非字母数字与 `/`；以受信任根前缀开头（见 4.3） | **否**（零误报 API 路由；文件已删时仍可点击看提示与复制） |
-| **4c. 显式相对路径** | `./scripts/build-app.sh`、`../README.md` | 前边界非字母数字与 `.`；以 `./` 或 `../` 开头且至少包含 1 个有效路径段 | **否**（点击时按 `effectiveWorkingDir` 解析，不存在则弹 Toast） |
-| **4d. 隐式工作区相对路径** | `docs/DESIGN.md`、`macos-app/Sources/ThinkTankApp/Views/ChatView.swift:42`、`backend/go.mod` | 至少包含一个 `/`（多段路径），且通过语法防误报过滤器（见 4.4） | **是**（仅在 `effectiveWorkingDir` 下经缓存 `stat` 确认存在时才链接化） |
+| **4c. 显式相对路径** | `./scripts/build-app.sh`、`../README.md` | 前边界非字母数字与 `.`；以 `./` 或 `../` 开头且至少包含 1 个有效路径段 | **否**（对话中点击时按 `effectiveWorkingDir` 解析，不存在则弹 Toast；`QASuiteView` 中 `workingDir == nil` 时点击一律拦截并弹复制提示） |
+| **4d. 隐式工作区相对路径** | `docs/DESIGN.md`、`macos-app/Sources/ThinkTankApp/Views/ChatView.swift:42`、`backend/go.mod` | 至少包含一个 `/`（多段路径），且通过语法防误报过滤器（见 4.4）；**仅在 `workingDir != nil` 时启用** | **是**（仅在 `effectiveWorkingDir` 下经缓存 `stat` 确认存在时才链接化） |
 
 ### 4.3 受信任绝对路径根前缀（防 API 路由误报）
 
@@ -197,14 +203,16 @@
 
 ### 4.5 内部链接编码格式（`thinktank-file://`）
 
-对于检测出的本地文件路径（Pass 0 相对 Markdown 链接、Pass 1、Pass 3、Pass 4），构造如下 URL 写入 `AttributedString.link`：
+对于检测出的本地文件路径（Pass 0 相对 Markdown 链接、Pass 1、Pass 3、Pass 4 及 `QAFindingCardView` 的 `ev.artifactPath`），构造如下 URL 写入 `AttributedString.link`：
 
 ```text
-thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<OptionalInt>&col=<OptionalInt>
+thinktank-file://open?raw=<URLQueryEncoded>&base=<OptionalURLQueryEncoded>&allowRelative=<0|1>&line=<OptionalInt>&col=<OptionalInt>
 ```
 
+- 当 `workingDir != nil`（对话视图）时：携带 `base=<workingDir>` 与 `allowRelative=1`；
+- 当 `workingDir == nil`（如 `QASuiteView`）时：省略 `base` 并置 `allowRelative=0`，显式指示路由层拦截相对路径的单击打开。
 - **设计理由**：
-  1. 完整保留原始路径文本（如 `./docs/DESIGN.md`、`~/Library/Application Support/...`）及上下文 `base`（`effectiveWorkingDir`），不受 `file://` URL 对相对路径、空格、`#`、`?` 编码歧义的影响。
+  1. 完整保留原始路径文本（如 `./docs/DESIGN.md`、`~/Library/Application Support/...`）、上下文 `base` 与相对路径放行标记，不受 `file://` URL 对相对路径、空格、`#`、`?` 编码歧义的影响。
   2. 即使某个隔离视图意外遗漏了 `\.openURL` 拦截器，macOS LaunchServices 也不认识 `thinktank-file://`，绝不会绕过安全守卫直接执行本地文件（Fail-Safe）。
 - 对于 Web URL（`https://` / `http://`）和显式 `file://` URL：保持标准 URL 写入 `.link`，确保 VoiceOver 朗读与系统辅助功能语义自然。
 
@@ -216,10 +224,10 @@ thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<Optiona
 
 新增视图修饰器 `.conversationLinkHandler(vm: ThinkTankViewModel, hostSheetToastOverlay: Bool = false)`，内部通过 `.environment(\.openURL, OpenURLAction { url in ... })` 将链接点击统一路由到 `ConversationLinkRouter.shared.handle(url, toastSink: ...)` 并返回 `.handled`。
 
-**关键 SwiftUI macOS 注入约束（*设计者裁决*）**：
+**关键 SwiftUI macOS 注入约束**：
 1. **注入位置限定在会产生链接的视图树**：
    - `MainContentView` 根视图（`hostSheetToastOverlay: false`，覆盖整个 `ChatView` 主窗口，复用主窗口已有的 `GlobalToastOverlay`）；
-   - `QASuiteView` 弹窗根视图（`hostSheetToastOverlay: true`，因其复用了 `QAFindingCardView` 并展示 `run.targetURL` / `run.summary`；无单会话上下文时 `workingDir` 传 `""`，回退至 `~`）。
+   - `QASuiteView` 弹窗根视图（`hostSheetToastOverlay: true`，因其复用了 `QAFindingCardView` 并展示 `run.targetURL` / `run.summary`；无单会话上下文时 `workingDir` 传 `nil`，**相对路径单击一律拦截不直接打开**，仅放行绝对路径、`~/`、`file://` 与网页链接）。
 2. **Sheet 内独立 Toast 承载**：由于主窗口的 `GlobalToastOverlay` 渲染在 macOS 模态 `.sheet` 背后，若直接调用 `vm.showToast(...)`，弹窗内点击失效路径或拦截协议时用户无法看到或点击「复制路径 / 复制链接」按钮。因此当 `hostSheetToastOverlay == true` 时，修饰器在弹窗内部维护独立的局部 `AppToast` 状态与 `GlobalToastOverlay`（不触发主窗口重复渲染），保证弹窗内反馈可见且按钮可点。
 
 ### 5.2 路由决策矩阵
@@ -235,11 +243,11 @@ thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<Optiona
  │    └─► NSWorkspace.shared.open(url)
  │
  ├─ scheme == "file"
- │    └─► handleLocalFile(rawPath: url.path, baseDir: nil, displayRaw: url.path, toastSink: toastSink)
+ │    └─► handleLocalFile(rawPath: url.path, baseDir: nil, allowRelative: false, displayRaw: url.path, toastSink: toastSink)
  │
  ├─ scheme == "thinktank-file"
- │    ├─ 解析 query: raw, base, line, col
- │    └─► handleLocalFile(rawPath: raw, baseDir: base, displayRaw: raw, toastSink: toastSink)
+ │    ├─ 解析 query: raw, base, allowRelative, line, col
+ │    └─► handleLocalFile(rawPath: raw, baseDir: base, allowRelative: allowRelative, displayRaw: raw, toastSink: toastSink)
  │
  └─ 其他任意 scheme（javascript / applescript / smb / ssh 等）
       └─► 拦截拒绝 + Toast(.warning, "已拦截不支持的链接协议：\(scheme)", undoTitle: "复制链接")
@@ -265,14 +273,20 @@ thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<Optiona
 
 ### 5.4 本地路径解析与安全打开（`handleLocalFile`）
 
-#### 步骤 1：路径解析与规范化
+#### 步骤 1：路径解析、相对路径拦截与规范化
 1. 剥离首尾空白；若仍带 `file://` 前缀（例如某些异常嵌套），转为 `URL.path`。
-2. 展开 `~`：`NSString.expandingTildeInPath`。
-3. 确定候选路径顺序（解决极少数文件名本身含 `:数字` 的边界）：
+2. **无操作空间上下文的相对路径拦截**：
+   - 若路径既不以 `/` 开头也不以 `~` 开头（即相对路径），且 `allowRelative == false`（如来自 `QASuiteView`）：
+   - **立即拦截**，不回退到 `~`，不触发 `NSWorkspace`，弹出 Toast（`.warning`，停留 `4.5s`）：
+     - 文案：`"当前视图缺少操作空间上下文，已拦截相对路径的直接打开：\(shortenedRaw)"`
+     - 操作按钮：`undoTitle: "复制路径"`，点击将原始相对路径写入系统剪贴板并提示已复制。
+   - 终止。
+3. 展开 `~`：`NSString.expandingTildeInPath`。
+4. 确定候选路径顺序（解决极少数文件名本身含 `:数字` 的边界）：
    - 先解析为绝对路径（若非 `/` 开头，则以 `baseDir`（若为空则取 `~`）拼接并执行 `standardizedFileURL.path`）。
    - 若完整路径直接存在 → 命中。
    - 否则，若末尾包含定位后缀（`:行号`、`:行号:列号`、`#L行号`、`#L行号-L行号`），剥离该后缀后再次检查是否存在 → 命中。
-4. **不存在处理**：
+5. **不存在处理**：
    - 弹出 Toast（`.warning`，停留 `4.5s`）：
      - 文案：`"文件或目录不存在：\(shortenedPath)"`
      - 操作按钮：`undoTitle: "复制路径"`，点击将解析后的完整路径写入系统剪贴板并提示已复制。
@@ -286,22 +300,22 @@ thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<Optiona
 读取 `URLResourceValues`（`isDirectory`, `isPackage`, `isApplication`, `isExecutable`, `isSymbolicLink`）及文件扩展名（小写）：
 
 1. **普通目录**（`isDirectory == true && isPackage == false`）：
-   - 直接在 Finder 中打开目录：`NSWorkspace.shared.open(resolvedURL)`。
+   - 直接在 Finder 中打开目录：`NSWorkspace.shared.open(resolvedURL)`。（*必须在步骤 3 之前判定，因为 Unix 目录默认具备 `+x` 遍历权限。*）
 2. **本地网页文件**（扩展名 ∈ `{"html", "htm", "xhtml"}` 且非目录）：
    - 调用 `openInChrome(resolvedURL, toastSink: toastSink)`，与网页链接保持一致，默认在 Google Chrome 中预览。
-3. **高危/可执行目标守卫（禁止直接运行）**：
-   满足以下任一条件即触发安全守卫：
+3. **高危/可执行目标守卫（禁止直接打开/运行）**：
+   满足以下**任一**条件即触发安全守卫：
    - `isApplication == true`；
-   - 扩展名属于高危集合：
+   - 扩展名属于无条件高危集合（不论是否具备 `+x` 权限）：
      ```text
      app, command, tool, sh, bash, zsh, csh, fish,
      pkg, mpkg, dmg, scpt, scptd, applescript,
      workflow, action, osax, prefpane, qlgenerator, kext,
-     jar, exe, bat, cmd, msi, ps1, run, out, bin
+     jar, exe, bat, cmd, msi, ps1, pyz, run, out, bin
      ```
-   - 常规文件（非目录/非包）且 `isExecutable == true` **且无扩展名**（典型的编译后 Mach-O 二进制，如 `backend/bin/thinktank-server`）。
+   - **任意具备可执行权限（`isExecutable == true`，即 POSIX `+x`）的常规文件**（非目录、非应用包）：涵盖带 `+x` 的 `.py`、`.pyw`、`.js`、`.mjs`、`.cjs`、`.ts`、`.rb`、`.pl`、`.php`、`.lua`、`.swift`、`.awk` 等可执行脚本文件，以及无扩展名可执行二进制（如 `backend/bin/thinktank-server`）。
    - **处理动作**：改为调用 `NSWorkspace.shared.activateFileViewerSelecting([resolvedURL])` 在 Finder 中定位选中，并弹 Toast（`.info`）：`"出于安全考虑，已在 Finder 中定位该可执行文件（未直接运行）"`。
-   - *注*：具备 `+x` 权限的常见源码/文本文档（如 `.py`、`.js`、`.ts`、`.swift`、`.go`、`.md`、`.txt`）不落入“无扩展名二进制”条件，仍按系统默认编辑器正常打开。
+   - *注*：**不带 `+x` 权限**的普通源码/文本文档（如权限 `0644` 的 `.py`、`.js`、`.ts`、`.swift`、`.go`、`.md`、`.txt`）不触发此守卫，继续走步骤 4 由系统默认编辑器直接打开。
 4. **其他常规文件与安全文档包**（如 `.md`、`.pdf`、`.png`、`.swift`、`.go`、`.json`、`.docx`、`.xlsx`、`.pages`、`.xcodeproj` 等）：
    - 使用 `NSWorkspace.shared.open(resolvedURL, configuration: config)` 打开；
    - 若系统返回错误（例如该扩展名未关联任何默认应用），自动降级调用 `NSWorkspace.shared.activateFileViewerSelecting([resolvedURL])` 并弹 Toast（`.info`）：`"未找到默认打开方式，已在 Finder 中定位"`。
@@ -314,12 +328,12 @@ thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<Optiona
 
 | 视图/模块 | 文件路径 | 改造内容 |
 | :--- | :--- | :--- |
-| **Markdown 正文与行内元素** | `Views/Components/MarkdownMessageView.swift` | 1. `MarkdownMessageView` 新增 `var workingDir: String = ""`，更新 `Equatable` 实现比较 `workingDir`。<br>2. `MarkdownInlineRenderer` 接收 `workingDir`，在行内代码着色之后、搜索高亮之前执行 `ConversationLinkDetector.linkifyInline(...)`。<br>3. 标题、正文、引用、有序/无序列表、表格单元格统一透传 `workingDir`。 |
+| **Markdown 正文与行内元素** | `Views/Components/MarkdownMessageView.swift` | 1. `MarkdownMessageView` 新增 `var workingDir: String? = nil`，更新 `Equatable` 实现比较 `workingDir`。<br>2. `MarkdownInlineRenderer` 接收 `workingDir: String?`，在行内代码着色之后、搜索高亮之前执行 `ConversationLinkDetector.linkifyInline(...)`。<br>3. 标题、正文、引用、有序/无序列表、表格单元格统一透传 `workingDir`。 |
 | **围栏代码块** | `Views/Components/MarkdownMessageView.swift` | `MarkdownCodeBlockView` 接收 `workingDir`，透传给 `MessageRenderCache.shared.highlightedCode(...)` → `CodeSyntaxHighlighter.highlight` / `buildPlainAttributedString`，在语法着色之后、搜索高亮之前执行 `ConversationLinkDetector.linkifyCode(...)`。 |
 | **渲染缓存** | `Core/MessageRenderCache.swift` | 1. `inlineAttributedString` 与 `highlightedCode` 的缓存 key 纳入 `workingDir`。<br>2. 新增 `linkifiedPlainText(for:workingDir:highlightQuery:)` 缓存（供工具卡片、QA 卡片、摘要复用，避免滚动重绘重复正则扫描）。<br>3. `clearAll()` 同时清空本地文件存在性 `stat` 缓存。 |
 | **消息气泡与摘要** | `Views/ChatView.swift` | 1. 计算当前会话 `effectiveWorkingDir` 并传给 `MessageBubbleView` → `MarkdownMessageView`、`ToolEventCardView`、`QAFindingCardView`、`QAGovernanceEventsView`。<br>2. `rollingSummary`、`completedSummaryCard`、`autoCompressedSummaryCard`、`errorMessage` 使用 `PlainTextLinkifier` 渲染。<br>3. 将 `expandedMessageContent` 中的非图片附件胶囊升级为可点击的 `AttachmentFileChipButton`。 |
 | **工具卡片与审批栏** | `Views/HarnessViews.swift` | `ToolEventCardView` 与 `PendingApprovalRowView` 接收 `workingDir`；将 `event.summary`、`argumentsJSON`、`output`、`error` 改为 `Text(MessageRenderCache.shared.linkifiedPlainText(...))`。 |
-| **QA 证据与治理卡片** | `Views/QAGovernanceCardsView.swift`、`Views/QASuiteView.swift` | 1. `QAFindingCardView` 与 `QAGovernanceEventsView` 接收 `workingDir: String = ""`（带默认值以兼容 `QASuiteView` 复用）。<br>2. `QAFindingCardView`：`ev.artifactPath` 强制渲染为可点击本地文件路径；`ev.httpRequest`、`ev.httpResponse`、`ev.reproScript`、`finding.recommendation`、`finding.summary` 使用 `PlainTextLinkifier`。<br>3. `QAGovernanceEventsView`（*设计者裁决*）：**保持既有卡片布局与信息密度不变**，不新增 `targetURL` 展示行，仅对当前已展示的 `ev.stageName`、`ev.reason`、`ev.summary` 使用 `PlainTextLinkifier`。<br>4. `QASuiteView`：已展示的 `run.targetURL` 与 `run.summary` 接入 `PlainTextLinkifier`，并挂载 `.conversationLinkHandler(vm: vm, hostSheetToastOverlay: true)`。 |
+| **QA 证据与治理卡片** | `Views/QAGovernanceCardsView.swift`、`Views/QASuiteView.swift` | 1. `QAFindingCardView` 与 `QAGovernanceEventsView` 接收 `workingDir: String? = nil`（`ChatView` 传入 `effectiveWorkingDir`，`QASuiteView` 传 `nil`）。<br>2. `QAFindingCardView`：`ev.artifactPath` 渲染为本地路径链接（`workingDir == nil` 时若为相对路径标记 `allowRelative=0` 供点击拦截）；`ev.httpRequest`、`ev.httpResponse`、`ev.reproScript`、`finding.recommendation`、`finding.summary` 使用 `PlainTextLinkifier`。<br>3. `QAGovernanceEventsView`（*设计者裁决*）：**保持既有卡片布局与信息密度不变**，不新增 `targetURL` 展示行，仅对当前已展示的 `ev.stageName`、`ev.reason`、`ev.summary` 使用 `PlainTextLinkifier`。<br>4. `QASuiteView`：已展示的 `run.targetURL` 与 `run.summary` 接入 `PlainTextLinkifier(workingDir: nil)`，相对路径单击一律拦截，并挂载 `.conversationLinkHandler(vm: vm, hostSheetToastOverlay: true)`。 |
 | **全局路由注入** | `App/ThinkTankApp.swift` | 在 `MainContentView` 挂载 `.conversationLinkHandler(vm: vm)`；在 `QASuiteView` Sheet 挂载 `.conversationLinkHandler(vm: vm, hostSheetToastOverlay: true)`；在 `vm.bind(port:authToken:)` 中同步配置 `AttachmentFileService.shared.configure(baseURL:authToken:)`。 |
 | **语义链接颜色** | `Views/Components/Theme.swift` | 新增 `AppTheme.Link` 颜色令牌（亮/暗模式自适配，满足 WCAG AA 对比度）。 |
 
@@ -396,22 +410,24 @@ thinktank-file://open?raw=<URLQueryEncoded>&base=<URLQueryEncoded>&line=<Optiona
    - 搜索关键词命中链接内部子串时，`.link` 属性保持完整。
 5. **安全路由分类测试**：
    - `https://` / `http://` / `.html` / `.htm` → `.openInChrome`；
-   - `.sh` / `.command` / `.app` / `.pkg` / `.dmg` / 无扩展名可执行文件 → `.revealInFinderWithSafetyNotice`；
-   - 常规 `.md` / `.pdf` / `.png` / 目录 → `.openWithDefaultApp`；
+   - `.sh` / `.command` / `.app` / `.pkg` / `.dmg` / 无扩展名可执行文件 / **带 `+x` 的 `.py`、`.js`、`.rb` 等可执行脚本** → `.revealInFinderWithSafetyNotice`；
+   - **不带 `+x` 的普通 `.py`、`.js`** 及常规 `.md` / `.pdf` / `.png` / 目录 → `.openWithDefaultApp`；
    - 按住 `⌥ Option` → 统一 `.revealInFinder`；
+   - `allowRelative=0`（`QASuiteView` 场景）下的相对路径（`./repro.py`、`checkout_trace.zip`）→ `.blockedRelativePathWithoutContext`（弹窗内 Toast + 复制路径），同视图下的绝对路径与 `https://` 仍正常放行；
    - `javascript:` / `applescript:` / `smb://` → `.blockedUnsupportedScheme`；
    - 不存在的路径 → `.notFoundToastWithCopy`。
 
 ### 8.2 手工端到端验收清单（macOS 实机）
 
 1. 在单聊与群聊正文、表格、行内反引号、代码块、工具卡片、QA 证据卡片中，分别单击 `https://`、`www.` 与本地 `.html` 路径，确认**均由 Google Chrome 打开并激活窗口**。
-2. 单击本地 `.md`、`.png`、`.pdf`、文件夹路径，确认直接由默认应用/Finder 打开。
+2. 单击本地 `.md`、`.png`、`.pdf`、不带 `+x` 的 `.py`/`.js` 与文件夹路径，确认直接由默认应用/Finder 打开。
 3. 按住 `⌥ Option` 单击任意存在的文件路径，确认在 Finder 中高亮选中该文件。
-4. 单击 `.sh`（如 `./scripts/build-app.sh`）或 `.app` 路径，确认**不会执行**，而是弹出安全提示并在 Finder 中选中。
-5. 单击不存在的路径（如 `/Users/Admin/does-not-exist.txt`），确认弹出警告 Toast 且点击「复制路径」可正确复制到剪贴板。
-6. 切换当前对话「操作空间」目录，验证相对路径（如 `README.md`、`docs/DESIGN.md`）即时生效。
-7. 单击对话中已上传的 PDF / Markdown / HTML 附件胶囊，确认下载后直接打开（HTML 进 Chrome，其余进默认应用）。
-8. 在有大量链接的对话中测试划词复制、⌘F 会话内搜索高亮及快速上下滚动，确认无卡顿、复制文本无多余字符。
+4. 单击 `.sh`（如 `./scripts/build-app.sh`）、`.app` 或带 `+x` 的 `.py`/`.js` 脚本路径，确认**不会执行**，而是弹出安全提示并在 Finder 中选中。
+5. 在 `QASuiteView` 治理审计弹窗中，单击已核验的绝对 `artifactPath` 与 `run.targetURL` 确认正常打开；单击相对路径确认**被拦截**并在弹窗内弹出带「复制路径」按钮的警告 Toast。
+6. 单击不存在的路径（如 `/Users/Admin/does-not-exist.txt`），确认弹出警告 Toast 且点击「复制路径」可正确复制到剪贴板。
+7. 切换当前对话「操作空间」目录，验证相对路径（如 `README.md`、`docs/DESIGN.md`）即时生效。
+8. 单击对话中已上传的 PDF / Markdown / HTML 附件胶囊，确认下载后直接打开（HTML 进 Chrome，其余进默认应用）。
+9. 在有大量链接的对话中测试划词复制、⌘F 会话内搜索高亮及快速上下滚动，确认无卡顿、复制文本无多余字符。
 
 ---
 
