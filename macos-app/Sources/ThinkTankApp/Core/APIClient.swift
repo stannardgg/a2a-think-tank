@@ -256,6 +256,86 @@ private struct UpdateMemoryRequest: Encodable {
     let importance: Double
 }
 
+private struct CreateCatalogSourceRequest: Encodable {
+    let name: String
+    let sourceType: String
+    let url: String
+    let authHeader: String
+    let trustLevel: String
+    let syncIntervalMinutes: Int
+    let syncNow: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, url
+        case sourceType = "source_type"
+        case authHeader = "auth_header"
+        case trustLevel = "trust_level"
+        case syncIntervalMinutes = "sync_interval_minutes"
+        case syncNow = "sync_now"
+    }
+}
+
+private struct ProbeCatalogEntryRequest: Encodable {
+    let authHeader: String
+
+    enum CodingKeys: String, CodingKey {
+        case authHeader = "auth_header"
+    }
+}
+
+private struct InstallCatalogEntryRequest: Encodable {
+    let authHeader: String
+    let customName: String
+    let duplicatePolicy: String
+    let addToConversationID: String
+
+    enum CodingKeys: String, CodingKey {
+        case authHeader = "auth_header"
+        case customName = "custom_name"
+        case duplicatePolicy = "duplicate_policy"
+        case addToConversationID = "add_to_conversation_id"
+    }
+}
+
+private struct QuickConnectCatalogRequest: Encodable {
+    let endpointURL: String
+    let authHeader: String
+    let customName: String
+    let duplicatePolicy: String
+    let addToConversationID: String
+
+    enum CodingKeys: String, CodingKey {
+        case endpointURL = "endpoint_url"
+        case authHeader = "auth_header"
+        case customName = "custom_name"
+        case duplicatePolicy = "duplicate_policy"
+        case addToConversationID = "add_to_conversation_id"
+    }
+}
+
+private struct PublishCatalogAgentRequest: Encodable {
+    let sourceID: String
+    let slug: String
+    let category: String
+    let tags: [String]
+    let vendor: String
+    let trustLevel: String
+
+    enum CodingKeys: String, CodingKey {
+        case slug, category, tags, vendor
+        case sourceID = "source_id"
+        case trustLevel = "trust_level"
+    }
+}
+
+private struct CatalogSourceListResponse: Decodable {
+    let items: [CatalogSourceModel]
+}
+
+private struct CatalogEntryListResponse: Decodable {
+    let items: [CatalogEntryModel]
+}
+
 final class APIClient: Sendable {
     let baseURL: URL
     let authToken: String
@@ -965,6 +1045,144 @@ final class APIClient: Sendable {
             body: Optional<String>.none
         )
         return resp.items
+    }
+
+    // MARK: - Remote Agent Catalog
+
+    func listCatalogSources() async throws -> [CatalogSourceModel] {
+        let resp: CatalogSourceListResponse = try await request(
+            "GET",
+            path: "catalog/sources",
+            body: Optional<String>.none
+        )
+        return resp.items
+    }
+
+    func createCatalogSource(
+        name: String,
+        sourceType: String = "remote_url",
+        url: String = "",
+        authHeader: String = "",
+        trustLevel: String = "community",
+        syncIntervalMinutes: Int = 60,
+        syncNow: Bool = true
+    ) async throws -> CatalogSourceModel {
+        try await request(
+            "POST",
+            path: "catalog/sources",
+            body: CreateCatalogSourceRequest(
+                name: name,
+                sourceType: sourceType,
+                url: url,
+                authHeader: authHeader,
+                trustLevel: trustLevel,
+                syncIntervalMinutes: syncIntervalMinutes,
+                syncNow: syncNow
+            )
+        )
+    }
+
+    func deleteCatalogSource(id: String) async throws {
+        try await requestNoContent("DELETE", path: "catalog/sources/\(id)")
+    }
+
+    func syncCatalogSource(id: String) async throws -> CatalogSyncResultModel {
+        try await request("POST", path: "catalog/sources/\(id)/sync", body: Optional<String>.none)
+    }
+
+    func listCatalogEntries(
+        q: String = "",
+        category: String = "",
+        tag: String = "",
+        trustLevel: String = "",
+        health: String = "",
+        sourceID: String = "",
+        limit: Int = 100
+    ) async throws -> [CatalogEntryModel] {
+        var queryItems: [URLQueryItem] = [URLQueryItem(name: "limit", value: String(limit))]
+        if !q.isEmpty { queryItems.append(URLQueryItem(name: "q", value: q)) }
+        if !category.isEmpty { queryItems.append(URLQueryItem(name: "category", value: category)) }
+        if !tag.isEmpty { queryItems.append(URLQueryItem(name: "tag", value: tag)) }
+        if !trustLevel.isEmpty { queryItems.append(URLQueryItem(name: "trust_level", value: trustLevel)) }
+        if !health.isEmpty { queryItems.append(URLQueryItem(name: "health", value: health)) }
+        if !sourceID.isEmpty { queryItems.append(URLQueryItem(name: "source_id", value: sourceID)) }
+        let resp: CatalogEntryListResponse = try await request(
+            "GET",
+            path: "catalog/entries",
+            queryItems: queryItems,
+            body: Optional<String>.none
+        )
+        return resp.items
+    }
+
+    func probeCatalogEntry(entryID: String, authHeader: String = "") async throws -> CatalogProbeResult {
+        try await request(
+            "POST",
+            path: "catalog/entries/\(entryID)/probe",
+            body: ProbeCatalogEntryRequest(authHeader: authHeader)
+        )
+    }
+
+    func installCatalogEntry(
+        entryID: String,
+        authHeader: String = "",
+        customName: String = "",
+        duplicatePolicy: String = "reuse",
+        addToConversationID: String = ""
+    ) async throws -> CatalogInstallResponse {
+        try await request(
+            "POST",
+            path: "catalog/entries/\(entryID)/install",
+            body: InstallCatalogEntryRequest(
+                authHeader: authHeader,
+                customName: customName,
+                duplicatePolicy: duplicatePolicy,
+                addToConversationID: addToConversationID
+            )
+        )
+    }
+
+    func quickConnectCatalog(
+        endpointURL: String,
+        authHeader: String = "",
+        customName: String = "",
+        duplicatePolicy: String = "reuse",
+        addToConversationID: String = ""
+    ) async throws -> CatalogInstallResponse {
+        try await request(
+            "POST",
+            path: "catalog/quick-connect",
+            body: QuickConnectCatalogRequest(
+                endpointURL: endpointURL,
+                authHeader: authHeader,
+                customName: customName,
+                duplicatePolicy: duplicatePolicy,
+                addToConversationID: addToConversationID
+            )
+        )
+    }
+
+    func publishAgentToCatalog(
+        agentID: String,
+        sourceID: String = "",
+        slug: String = "",
+        category: String = "",
+        tags: [String] = [],
+        vendor: String = "",
+        trustLevel: String = "verified"
+    ) async throws -> CatalogPublishResponse {
+        try await request(
+            "POST",
+            path: "agents/\(agentID)/publish-catalog",
+            body: PublishCatalogAgentRequest(
+                sourceID: sourceID,
+                slug: slug,
+                category: category,
+                tags: tags,
+                vendor: vendor,
+                trustLevel: trustLevel
+            )
+        )
     }
 
     // MARK: - Conclusion Cards & Process Replay

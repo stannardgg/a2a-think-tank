@@ -16,6 +16,22 @@ typealias ReplayStepModel = ThinkTankLinkCore.ReplayStepModel
 typealias ReplayParticipantModel = ThinkTankLinkCore.ReplayParticipantModel
 typealias ReplayTimelineModel = ThinkTankLinkCore.ReplayTimelineModel
 
+// MARK: - Remote Agent Catalog Models (shared implementation in ThinkTankLinkCore for unit testing)
+typealias CatalogSkillModel = ThinkTankLinkCore.CatalogSkillModel
+typealias CatalogSourceModel = ThinkTankLinkCore.CatalogSourceModel
+typealias CatalogEntryModel = ThinkTankLinkCore.CatalogEntryModel
+typealias CatalogProbeResult = ThinkTankLinkCore.CatalogProbeResult
+typealias CatalogSyncResultModel = ThinkTankLinkCore.CatalogSyncResultModel
+typealias CatalogInstalledAgent = ThinkTankLinkCore.CatalogInstalledAgent
+typealias CatalogInstallResponse = ThinkTankLinkCore.CatalogInstallResponse
+typealias CatalogManifestModel = ThinkTankLinkCore.CatalogManifestModel
+typealias CatalogPublishResponse = ThinkTankLinkCore.CatalogPublishResponse
+typealias CatalogCategoryCount = ThinkTankLinkCore.CatalogCategoryCount
+typealias CatalogFilter = ThinkTankLinkCore.CatalogFilter
+typealias CatalogSelectOption = ThinkTankLinkCore.CatalogSelectOption
+typealias CatalogLabels = ThinkTankLinkCore.CatalogLabels
+typealias CatalogDateText = ThinkTankLinkCore.CatalogDateText
+
 struct LLMProviderPreset: Identifiable, Sendable {
     let id: String
     let displayName: String

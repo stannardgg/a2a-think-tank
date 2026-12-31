@@ -119,6 +119,43 @@ final class ThinkTankViewModel: ObservableObject {
     @Published var locatedToolExecutionID: String?
     @Published var harnessInspectorInitialTab: Int?
 
+    // Remote agent catalog marketplace state
+    @Published var showAgentCatalog: Bool = false
+    @Published var showCatalogSourcesSheet: Bool = false
+    @Published var catalogInstallEntry: CatalogEntryModel?
+    @Published var catalogSources: [CatalogSourceModel] = []
+    @Published var catalogEntries: [CatalogEntryModel] = []
+    @Published var catalogFilter: CatalogFilter = CatalogFilter()
+    @Published var catalogSearchQuery: String = "" {
+        didSet {
+            guard oldValue != catalogSearchQuery else { return }
+            syncCatalogFilterFromControls()
+            scheduleCatalogSearchDebounce()
+        }
+    }
+    @Published var catalogCategory: String = CatalogFilter.allValue {
+        didSet { syncCatalogFilterFromControls() }
+    }
+    @Published var catalogTrustFilter: String = CatalogFilter.allValue {
+        didSet { syncCatalogFilterFromControls() }
+    }
+    @Published var catalogHealthFilter: String = CatalogFilter.allValue {
+        didSet { syncCatalogFilterFromControls() }
+    }
+    @Published var catalogSourceFilter: String = CatalogFilter.allValue {
+        didSet { syncCatalogFilterFromControls() }
+    }
+    @Published var isLoadingCatalogEntries: Bool = false
+    @Published var isLoadingCatalogSources: Bool = false
+    @Published var isSyncingCatalogSourceID: String? = nil
+    @Published var probingCatalogEntryIDs: Set<String> = []
+    @Published var refreshingCatalogAgentIDs: Set<String> = []
+    @Published var installingCatalogEntryIDs: Set<String> = []
+    @Published var isQuickConnectingCatalog: Bool = false
+    @Published var catalogErrorMessage: String? = nil
+    @Published var catalogProbeResults: [String: CatalogProbeResult] = [:]
+    @Published var catalogLastSyncMessage: String? = nil
+
     // Modal sheet states & async in-flight indicators
     @Published var showAgentForm: Bool = false
     @Published var editingAgent: AgentModel?
@@ -235,6 +272,9 @@ final class ThinkTankViewModel: ObservableObject {
     private var completionFlashClearTask: Task<Void, Never>?
     private var runsHydrationTask: Task<Void, Never>?
     private var decodeTasksByMessageID: [String: Task<Void, Never>] = [:]
+    private var catalogAutoProbedEntryIDs: Set<String> = []
+    private var catalogSearchDebounceTask: Task<Void, Never>?
+    private var catalogLoadGeneration: Int = 0
     private var toastUndoHandler: (@MainActor () async -> Void)?
     private var allConversationsByID: [String: ConversationModel] = [:]
     private var directConversationIDByAgentID: [String: String] = [:]
@@ -422,7 +462,7 @@ final class ThinkTankViewModel: ObservableObject {
         notificationService.onApprovalVisualFallback = { [weak self] notice in
             guard let self else { return }
             let isOtherConv = self.currentConversation?.id != notice.conversationID
-            let isShowingOverlaySheet = self.showSettings || self.showHarnessInspector || self.showQASuiteManager || self.showMemoryManager || self.showScheduledAgentsSheet || self.showTokenUsageSheet
+            let isShowingOverlaySheet = self.showSettings || self.showHarnessInspector || self.showQASuiteManager || self.showMemoryManager || self.showScheduledAgentsSheet || self.showTokenUsageSheet || self.showAgentCatalog
             guard isOtherConv || isShowingOverlaySheet else { return }
             let convLabel = notice.conversationTitle.isEmpty ? "对话任务" : notice.conversationTitle
             self.showToast(
@@ -1317,6 +1357,422 @@ final class ThinkTankViewModel: ObservableObject {
         } catch {
             if currentConversation?.id == conv.id {
                 errorMessage = "返回最新对话失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Remote Agent Catalog
+
+    var filteredCatalogEntries: [CatalogEntryModel] {
+        catalogFilter.filtered(catalogEntries)
+    }
+
+    var catalogCategories: [CatalogCategoryCount] {
+        CatalogFilter.categories(from: catalogEntries)
+    }
+
+    var catalogHealthCounts: [String: Int] {
+        CatalogFilter.healthCounts(from: catalogEntries)
+    }
+
+    var hasActiveCatalogFilter: Bool { !catalogFilter.isDefault }
+
+    /// The current group conversation, when installing can attach the new Agent to it.
+    var catalogTargetGroup: ConversationModel? {
+        guard let conv = currentConversation, conv.isGroup else { return nil }
+        return conv
+    }
+
+    private func syncCatalogFilterFromControls() {
+        var next = catalogFilter
+        next.query = catalogSearchQuery
+        next.category = catalogCategory
+        next.trustLevel = catalogTrustFilter
+        next.health = catalogHealthFilter
+        next.sourceID = catalogSourceFilter
+        if next != catalogFilter {
+            catalogFilter = next
+        }
+    }
+
+    private func scheduleCatalogSearchDebounce() {
+        catalogSearchDebounceTask?.cancel()
+        guard showAgentCatalog else { return }
+        catalogSearchDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self else { return }
+            await self.loadCatalogEntries()
+        }
+    }
+
+    func resetCatalogFilters() {
+        catalogSearchQuery = ""
+        catalogCategory = CatalogFilter.allValue
+        catalogTrustFilter = CatalogFilter.allValue
+        catalogHealthFilter = CatalogFilter.allValue
+        catalogSourceFilter = CatalogFilter.allValue
+    }
+
+    func openAgentCatalog() {
+        catalogErrorMessage = nil
+        showAgentCatalog = true
+        Task { await refreshCatalog() }
+    }
+
+    func openAgentCatalogFromForm() {
+        showAgentForm = false
+        openAgentCatalog()
+    }
+
+    func closeAgentCatalog() {
+        showAgentCatalog = false
+        catalogInstallEntry = nil
+    }
+
+    func openCatalogInstallSheet(for entry: CatalogEntryModel) {
+        catalogErrorMessage = nil
+        catalogInstallEntry = entry
+    }
+
+    func closeCatalogInstallSheet() {
+        catalogInstallEntry = nil
+    }
+
+    func refreshCatalog() async {
+        await refreshCatalogSources()
+        await loadCatalogEntries()
+    }
+
+    func refreshCatalogSources() async {
+        guard let api else { return }
+        isLoadingCatalogSources = true
+        defer { isLoadingCatalogSources = false }
+        do {
+            catalogSources = try await api.listCatalogSources()
+        } catch {
+            catalogErrorMessage = "加载目录源失败：\(error.localizedDescription)"
+        }
+    }
+
+    func loadCatalogEntries(query: String? = nil) async {
+        guard let api else { return }
+        let q = (query ?? catalogSearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        catalogLoadGeneration += 1
+        let generation = catalogLoadGeneration
+        isLoadingCatalogEntries = true
+        defer {
+            if generation == catalogLoadGeneration { isLoadingCatalogEntries = false }
+        }
+        do {
+            let items = try await api.listCatalogEntries(q: q)
+            guard generation == catalogLoadGeneration else { return }
+            catalogEntries = items
+            if catalogErrorMessage != nil { catalogErrorMessage = nil }
+            autoProbeUnknownCatalogEntries()
+        } catch {
+            guard generation == catalogLoadGeneration else { return }
+            catalogErrorMessage = "加载 Agent 目录失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Silently probes entries that have never been checked so cards show real health/latency.
+    private func autoProbeUnknownCatalogEntries() {
+        let unknown = catalogEntries
+            .filter { ($0.healthStatus.isEmpty || $0.healthStatus == "unknown") && !catalogAutoProbedEntryIDs.contains($0.id) }
+            .prefix(8)
+            .map { $0 }
+        guard !unknown.isEmpty else { return }
+        for entry in unknown {
+            catalogAutoProbedEntryIDs.insert(entry.id)
+            Task { [weak self] in
+                _ = await self?.probeCatalogEntry(entry, silent: true)
+            }
+        }
+    }
+
+    private func updateCatalogEntry(_ updated: CatalogEntryModel) {
+        guard let idx = catalogEntries.firstIndex(where: { $0.id == updated.id }) else { return }
+        catalogEntries[idx] = updated
+    }
+
+    @discardableResult
+    func probeCatalogEntry(_ entry: CatalogEntryModel, authHeader: String = "", silent: Bool = false) async -> CatalogProbeResult? {
+        guard let api else { return nil }
+        if probingCatalogEntryIDs.contains(entry.id) { return catalogProbeResults[entry.id] }
+        probingCatalogEntryIDs.insert(entry.id)
+        defer { probingCatalogEntryIDs.remove(entry.id) }
+        do {
+            let res = try await api.probeCatalogEntry(entryID: entry.id, authHeader: authHeader.trimmingCharacters(in: .whitespacesAndNewlines))
+            catalogProbeResults[entry.id] = res
+            // Apply onto the latest cached entry so concurrent installs are not clobbered.
+            let latest = catalogEntries.first(where: { $0.id == entry.id }) ?? entry
+            updateCatalogEntry(latest.applyingProbe(res))
+            if !silent {
+                showToast(
+                    style: res.healthy ? .success : .warning,
+                    message: "「\(entry.name)」\(res.summaryText)",
+                    durationSeconds: 2.6
+                )
+            }
+            return res
+        } catch {
+            if !silent {
+                let msg = "探活「\(entry.name)」失败：\(error.localizedDescription)"
+                catalogErrorMessage = msg
+                showToast(style: .error, message: msg)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    func installCatalogEntry(
+        _ entry: CatalogEntryModel,
+        authHeader: String = "",
+        customName: String = "",
+        duplicatePolicy: String = "reuse",
+        addToConversationID: String? = nil
+    ) async -> CatalogInstallResponse? {
+        guard let api else {
+            catalogErrorMessage = "后端尚未连接，请稍后重试"
+            return nil
+        }
+        guard !installingCatalogEntryIDs.contains(entry.id) else { return nil }
+        installingCatalogEntryIDs.insert(entry.id)
+        catalogErrorMessage = nil
+        defer { installingCatalogEntryIDs.remove(entry.id) }
+        do {
+            let res = try await api.installCatalogEntry(
+                entryID: entry.id,
+                authHeader: authHeader.trimmingCharacters(in: .whitespacesAndNewlines),
+                customName: customName.trimmingCharacters(in: .whitespacesAndNewlines),
+                duplicatePolicy: duplicatePolicy,
+                addToConversationID: addToConversationID ?? ""
+            )
+            await handleCatalogInstallSuccess(res, fallbackEntryID: entry.id)
+            return res
+        } catch {
+            let msg = "一键接入「\(entry.name)」失败：\(error.localizedDescription)"
+            catalogErrorMessage = msg
+            showToast(style: .error, message: msg)
+            return nil
+        }
+    }
+
+    @discardableResult
+    func quickConnectCatalog(
+        endpointURL: String,
+        authHeader: String = "",
+        customName: String = "",
+        duplicatePolicy: String = "reuse",
+        addToConversationID: String? = nil
+    ) async -> CatalogInstallResponse? {
+        let url = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else {
+            catalogErrorMessage = "请输入远程 A2A 端点 URL"
+            return nil
+        }
+        guard let api else {
+            catalogErrorMessage = "后端尚未连接，请稍后重试"
+            return nil
+        }
+        guard !isQuickConnectingCatalog else { return nil }
+        isQuickConnectingCatalog = true
+        catalogErrorMessage = nil
+        defer { isQuickConnectingCatalog = false }
+        do {
+            let res = try await api.quickConnectCatalog(
+                endpointURL: url,
+                authHeader: authHeader.trimmingCharacters(in: .whitespacesAndNewlines),
+                customName: customName.trimmingCharacters(in: .whitespacesAndNewlines),
+                duplicatePolicy: duplicatePolicy,
+                addToConversationID: addToConversationID ?? ""
+            )
+            await handleCatalogInstallSuccess(res, fallbackEntryID: nil)
+            return res
+        } catch {
+            let msg = "快速接入失败：\(error.localizedDescription)"
+            catalogErrorMessage = msg
+            showToast(style: .error, message: msg)
+            return nil
+        }
+    }
+
+    private func handleCatalogInstallSuccess(_ res: CatalogInstallResponse, fallbackEntryID: String?) async {
+        let agentID = res.resolvedAgentID
+        let name = res.resolvedAgentName
+        await refreshAgents()
+        if let entryID = res.entry?.id ?? fallbackEntryID, !agentID.isEmpty,
+           let idx = catalogEntries.firstIndex(where: { $0.id == entryID }),
+           !catalogEntries[idx].isInstalled {
+            catalogEntries[idx] = catalogEntries[idx].applyingInstalled(agentID: agentID)
+        }
+        if let convID = res.addedToConversationID, !convID.isEmpty {
+            await refreshGroups()
+            if currentConversation?.id == convID, let updated = allConversationsByID[convID] {
+                currentConversation = updated
+                conversationCache.updateConversationMetadata(updated)
+            }
+            let convTitle = allConversationsByID[convID]?.title ?? "群聊"
+            showToast(
+                style: .success,
+                message: res.reused
+                    ? "「\(name)」已在本地，已加入群聊「\(convTitle)」"
+                    : "已接入「\(name)」并加入群聊「\(convTitle)」"
+            )
+        } else {
+            let jumpToChat: @MainActor () async -> Void = { [weak self] in
+                self?.openDirectChatFromCatalog(agentID: agentID)
+            }
+            showToast(
+                style: .success,
+                message: res.reused
+                    ? "「\(name)」已在本地，已复用现有 Agent"
+                    : "已接入「\(name)」，可在左侧开始对话",
+                undoTitle: agentID.isEmpty ? nil : "去对话",
+                onUndo: agentID.isEmpty ? nil : jumpToChat
+            )
+        }
+    }
+
+    func refreshCatalogInstalledAgent(_ entry: CatalogEntryModel) async {
+        guard let api else { return }
+        guard let agentID = entry.installedAgentID, !agentID.isEmpty else { return }
+        guard !refreshingCatalogAgentIDs.contains(entry.id) else { return }
+        refreshingCatalogAgentIDs.insert(entry.id)
+        defer { refreshingCatalogAgentIDs.remove(entry.id) }
+        do {
+            _ = try await api.refreshRemoteCard(id: agentID)
+            await refreshAgents()
+            let probe = await probeCatalogEntry(entry, silent: true)
+            if probe == nil {
+                await loadCatalogEntries()
+            }
+            showToast(style: .success, message: "已更新「\(entry.name)」的远程 AgentCard")
+        } catch {
+            let msg = "更新「\(entry.name)」卡片失败：\(error.localizedDescription)"
+            catalogErrorMessage = msg
+            showToast(style: .error, message: msg)
+        }
+    }
+
+    func createCatalogSource(
+        name: String,
+        url: String,
+        authHeader: String = "",
+        trustLevel: String = "community",
+        syncIntervalMinutes: Int = 60
+    ) async -> Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            catalogErrorMessage = "请输入目录源名称"
+            return false
+        }
+        guard !trimmedURL.isEmpty else {
+            catalogErrorMessage = "请输入 Manifest v1 清单 URL"
+            return false
+        }
+        guard let api else {
+            catalogErrorMessage = "后端尚未连接，请稍后重试"
+            return false
+        }
+        catalogErrorMessage = nil
+        do {
+            let created = try await api.createCatalogSource(
+                name: trimmedName,
+                url: trimmedURL,
+                authHeader: authHeader.trimmingCharacters(in: .whitespacesAndNewlines),
+                trustLevel: trustLevel,
+                syncIntervalMinutes: max(5, syncIntervalMinutes),
+                syncNow: true
+            )
+            catalogLastSyncMessage = "已添加目录源「\(created.name)」，当前共 \(created.entryCount) 个条目"
+            showToast(style: .success, message: "已添加目录源「\(created.name)」并完成同步")
+            await refreshCatalog()
+            return true
+        } catch {
+            catalogErrorMessage = "添加目录源失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func deleteCatalogSource(_ source: CatalogSourceModel) async {
+        guard let api else { return }
+        do {
+            try await api.deleteCatalogSource(id: source.id)
+            if catalogSourceFilter == source.id {
+                catalogSourceFilter = CatalogFilter.allValue
+            }
+            await refreshCatalog()
+            showToast(style: .info, message: "已删除目录源「\(source.name)」")
+        } catch {
+            let msg = "删除目录源失败：\(error.localizedDescription)"
+            catalogErrorMessage = msg
+            showToast(style: .error, message: msg)
+        }
+    }
+
+    @discardableResult
+    func syncCatalogSource(_ source: CatalogSourceModel) async -> CatalogSyncResultModel? {
+        guard let api else { return nil }
+        guard isSyncingCatalogSourceID == nil else { return nil }
+        isSyncingCatalogSourceID = source.id
+        defer { isSyncingCatalogSourceID = nil }
+        do {
+            let res = try await api.syncCatalogSource(id: source.id)
+            catalogLastSyncMessage = "「\(source.name)」同步完成：新增/更新 \(res.synced) 个，共 \(res.entryCount) 个条目"
+            showToast(style: .success, message: "「\(source.name)」同步完成，共 \(res.entryCount) 个条目")
+            await refreshCatalog()
+            return res
+        } catch {
+            let msg = "同步「\(source.name)」失败：\(error.localizedDescription)"
+            catalogErrorMessage = msg
+            showToast(style: .error, message: msg)
+            await refreshCatalogSources()
+            return nil
+        }
+    }
+
+    func publishAgentToCatalog(
+        agentID: String,
+        sourceID: String,
+        slug: String,
+        category: String,
+        tags: [String],
+        vendor: String,
+        trustLevel: String
+    ) async throws -> CatalogPublishResponse {
+        guard let api else { throw URLError(.cannotConnectToHost) }
+        let res = try await api.publishAgentToCatalog(
+            agentID: agentID,
+            sourceID: sourceID,
+            slug: slug.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: category.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: tags,
+            vendor: vendor.trimmingCharacters(in: .whitespacesAndNewlines),
+            trustLevel: trustLevel
+        )
+        showToast(
+            style: .success,
+            message: "已发布「\(res.entry?.name ?? "Agent")」到目录「\(res.manifest?.catalogName ?? "默认源")」"
+        )
+        await loadCatalogEntries()
+        return res
+    }
+
+    func openDirectChatFromCatalog(agentID: String) {
+        showAgentCatalog = false
+        catalogInstallEntry = nil
+        guard !agentID.isEmpty else { return }
+        if agents.contains(where: { $0.id == agentID }) {
+            select(.agent(agentID))
+        } else {
+            Task {
+                await refreshAgents()
+                if agents.contains(where: { $0.id == agentID }) {
+                    select(.agent(agentID))
+                }
             }
         }
     }

@@ -100,6 +100,11 @@ struct ThinkTankApp: App {
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(vm.agents.isEmpty)
+
+                Button("Agent 市场") {
+                    vm.openAgentCatalog()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
             }
 
             CommandGroup(after: .textEditing) {
@@ -196,6 +201,13 @@ struct MainContentView: View {
                             Label("搜索历史", systemImage: "magnifyingglass")
                         }
                         .help("全局搜索历史会话消息 (⌘K)")
+
+                        Button {
+                            vm.openAgentCatalog()
+                        } label: {
+                            Label("Agent 市场", systemImage: "storefront")
+                        }
+                        .help("浏览远程 A2A Agent 目录并一键接入 (⌘⇧M)")
 
                         Button {
                             vm.openQASuiteManager()
@@ -297,6 +309,24 @@ struct MainContentView: View {
                     Task {
                         await vm.saveAgent(submission)
                     }
+                },
+                onOpenCatalog: {
+                    vm.openAgentCatalogFromForm()
+                },
+                onLoadCatalogSources: {
+                    await vm.refreshCatalogSources()
+                    return vm.catalogSources
+                },
+                onPublishToCatalog: { submission in
+                    try await vm.publishAgentToCatalog(
+                        agentID: submission.agentID,
+                        sourceID: submission.sourceID,
+                        slug: submission.slug,
+                        category: submission.category,
+                        tags: submission.tags,
+                        vendor: submission.vendor,
+                        trustLevel: submission.trustLevel
+                    )
                 }
             )
         }
@@ -350,6 +380,9 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $vm.showTokenUsageSheet) {
             TokenUsageDashboardView(vm: vm)
+        }
+        .sheet(isPresented: $vm.showAgentCatalog) {
+            RemoteAgentCatalogView(vm: vm)
         }
         .sheet(item: $vm.inspectingCardAgent) { agent in
             AgentCardInspectorView(agent: agent) {
@@ -509,6 +542,8 @@ struct MainContentView: View {
                 }
             }
 
+            Divider()
+            sidebarCatalogEntry
             Divider()
             sidebarDailyTokenFooter
             Divider()
@@ -676,7 +711,7 @@ struct MainContentView: View {
                 }
             }
 
-            Text("快捷键：⌘K 全局搜索 · ⌘N 新建 Agent · ⌘, 全局设置")
+            Text("快捷键：⌘K 全局搜索 · ⌘N 新建 Agent · ⌘⇧M Agent 市场 · ⌘, 全局设置")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
@@ -754,6 +789,44 @@ struct MainContentView: View {
                 ui.pendingDelete = .agent(agent)
             }
         }
+    }
+
+    private var sidebarCatalogEntry: some View {
+        Button {
+            vm.openAgentCatalog()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "storefront.fill")
+                    .font(.callout)
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Agent 市场")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("发现并一键接入远程 A2A Agent")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text("⌘⇧M")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(
+            InteractiveCardButtonStyle(
+                tint: .accentColor,
+                cornerRadius: AppTheme.Radius.md,
+                drawsChrome: false
+            )
+        )
+        .help("打开 Agent 市场：浏览目录、探活、一键接入与发布 (⌘⇧M)")
+        .accessibilityLabel("打开 Agent 市场")
     }
 
     private var sidebarDailyTokenFooter: some View {

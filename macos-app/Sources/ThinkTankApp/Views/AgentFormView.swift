@@ -235,8 +235,14 @@ final class AgentFormState: ObservableObject {
     }
 }
 
+@MainActor
+private final class AgentFormUIState: ObservableObject {
+    @Published var showPublishSheet: Bool = false
+}
+
 struct AgentFormView: View {
     @StateObject private var form: AgentFormState
+    @StateObject private var ui = AgentFormUIState()
     let availableGlobalSkills: [GlobalSkillModel]
     let onRefreshGlobalSkills: () -> Void
     let isSaving: Bool
@@ -245,6 +251,9 @@ struct AgentFormView: View {
     let onDiscover: (String, String) async throws -> DiscoverAgentResponse
     let onCancel: () -> Void
     let onSave: (AgentFormSubmission) -> Void
+    let onOpenCatalog: (() -> Void)?
+    let onLoadCatalogSources: (() async -> [CatalogSourceModel])?
+    let onPublishToCatalog: ((CatalogPublishSubmission) async throws -> CatalogPublishResponse)?
 
     init(
         agent: AgentModel?,
@@ -255,7 +264,10 @@ struct AgentFormView: View {
         onDismissError: @escaping () -> Void = {},
         onDiscover: @escaping (String, String) async throws -> DiscoverAgentResponse,
         onCancel: @escaping () -> Void,
-        onSave: @escaping (AgentFormSubmission) -> Void
+        onSave: @escaping (AgentFormSubmission) -> Void,
+        onOpenCatalog: (() -> Void)? = nil,
+        onLoadCatalogSources: (() async -> [CatalogSourceModel])? = nil,
+        onPublishToCatalog: ((CatalogPublishSubmission) async throws -> CatalogPublishResponse)? = nil
     ) {
         _form = StateObject(wrappedValue: AgentFormState(agent: agent))
         self.availableGlobalSkills = availableGlobalSkills
@@ -266,6 +278,9 @@ struct AgentFormView: View {
         self.onDiscover = onDiscover
         self.onCancel = onCancel
         self.onSave = onSave
+        self.onOpenCatalog = onOpenCatalog
+        self.onLoadCatalogSources = onLoadCatalogSources
+        self.onPublishToCatalog = onPublishToCatalog
     }
 
     private var canSave: Bool {
@@ -341,6 +356,18 @@ struct AgentFormView: View {
         }
         .padding(20)
         .frame(minWidth: 560, idealWidth: 640, maxWidth: 740, minHeight: 500, idealHeight: 620, maxHeight: 760)
+        .sheet(isPresented: $ui.showPublishSheet) {
+            if let onPublishToCatalog {
+                CatalogPublishSheetView(
+                    agentID: form.editingID ?? "",
+                    agentName: form.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名 Agent" : form.name,
+                    agentDescription: form.description,
+                    loadSources: { await onLoadCatalogSources?() ?? [] },
+                    onPublish: onPublishToCatalog,
+                    onClose: { ui.showPublishSheet = false }
+                )
+            }
+        }
     }
 
     // MARK: - Hosted Tab 0: Basic Info + Visual Avatar Grid + System Prompt
@@ -369,6 +396,28 @@ struct AgentFormView: View {
             Section("多模态能力（写入 A2A Agent Card）") {
                 Toggle("支持图片输入 (image/*)", isOn: $form.supportsImages)
                 Toggle("支持文档与代码附件 (text/*, PDF, JSON)", isOn: $form.supportsDocuments)
+            }
+
+            if form.editingID != nil, onPublishToCatalog != nil {
+                Section("目录发布") {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("发布到 Agent 市场目录")
+                                .font(.callout.weight(.medium))
+                            Text("生成 Manifest v1 目录条目，供其他成员搜索并一键接入。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            ui.showPublishSheet = true
+                        } label: {
+                            Label("发布到目录", systemImage: "paperplane.fill")
+                        }
+                        .buttonStyle(InteractiveActionButtonStyle(variant: .secondary, controlSize: .small))
+                        .help("把当前托管 Agent 反向发布为远程 Agent 目录条目")
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -767,6 +816,34 @@ struct AgentFormView: View {
 
     private var remoteFormBody: some View {
         Form {
+            if let onOpenCatalog {
+                Section {
+                    Button {
+                        onOpenCatalog()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "storefront.fill")
+                                .foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("从远程目录一键导入")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("在 Agent 市场中浏览、探活并凭凭证接入远程 A2A Agent")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 6)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("从远程目录一键导入 Agent")
+                }
+            }
+
             Section("远程 A2A 端点") {
                 HStack {
                     TextField("远程 A2A Base URL（如 http://127.0.0.1:9000）", text: $form.endpointURL)
