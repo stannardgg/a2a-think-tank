@@ -2533,6 +2533,93 @@ private final class MessageBubbleUIState: ObservableObject {
     @Published var isHovered: Bool = false
 }
 
+// MARK: - Clickable Non-Image Attachment Chip
+
+@MainActor
+private final class AttachmentChipDownloadState: ObservableObject {
+    @Published var isDownloading: Bool = false
+}
+
+private struct AttachmentFileChipButton: View {
+    let filePart: MessageFilePart
+
+    @Environment(\.openURL) private var openURL
+    @Environment(\.conversationLinkToastSink) private var toastSink
+    @StateObject private var downloadState = AttachmentChipDownloadState()
+
+    private var isDownloading: Bool { downloadState.isDownloading }
+
+    private var displayName: String {
+        let name = (filePart.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "附件" : name
+    }
+
+    var body: some View {
+        Button {
+            handleTap()
+        } label: {
+            HStack(spacing: 6) {
+                if isDownloading {
+                    RotatingArcSpinner(size: 12, lineWidth: 1.6, tint: .secondary)
+                } else {
+                    Image(systemName: "doc.text.fill")
+                        .foregroundStyle(.tint)
+                }
+                Text(displayName)
+                    .font(.caption)
+            }
+        }
+        .buttonStyle(
+            InteractivePillButtonStyle(
+                tint: .accentColor,
+                cornerRadius: AppTheme.Radius.md,
+                horizontalPadding: 10,
+                verticalPadding: 6
+            )
+        )
+        .disabled(isDownloading)
+        .help("单击打开附件（按住 ⌥ 单击在 Finder 中定位）")
+        .accessibilityLabel("打开附件 \(displayName)")
+    }
+
+    private func handleTap() {
+        guard !isDownloading else { return }
+        if let attachmentID = filePart.attachmentID, !attachmentID.isEmpty {
+            downloadState.isDownloading = true
+            Task { @MainActor in
+                defer { downloadState.isDownloading = false }
+                do {
+                    let localURL = try await AttachmentFileService.shared.localFileURL(
+                        for: attachmentID,
+                        fileName: filePart.name
+                    )
+                    openURL(localURL)
+                } catch {
+                    toastSink.show(
+                        .error,
+                        "无法打开附件「\(displayName)」：\(error.localizedDescription)",
+                        nil,
+                        4.0,
+                        nil
+                    )
+                }
+            }
+            return
+        }
+
+        if let uri = filePart.uri?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !uri.isEmpty,
+           let url = URL(string: uri),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" || scheme == "file" {
+            openURL(url)
+            return
+        }
+
+        toastSink.show(.warning, "该附件缺少可打开的地址", nil, 4.0, nil)
+    }
+}
+
 struct MessageBubbleView: View, Equatable {
     let message: MessageModel
     let agentName: String
@@ -3280,15 +3367,7 @@ struct MessageBubbleView: View, Equatable {
                             contentMode: .fit
                         )
                     } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.text.fill")
-                                .foregroundStyle(.tint)
-                            Text(filePart.name ?? "附件")
-                                .font(.caption)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: AppTheme.Radius.md))
+                        AttachmentFileChipButton(filePart: filePart)
                     }
                 }
             }

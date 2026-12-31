@@ -372,6 +372,7 @@ final class ThinkTankViewModel: ObservableObject {
         self.api = APIClient(port: port, authToken: authToken)
         if let api {
             AttachmentImageService.shared.configure(baseURL: api.baseURL, authToken: authToken)
+            AttachmentFileService.shared.configure(baseURL: api.baseURL, authToken: authToken)
         }
         configureNotificationHooksIfNeeded()
         Task {
@@ -3119,6 +3120,7 @@ final class ThinkTankViewModel: ObservableObject {
         let activeID = currentConversation?.id
         let result = await conversationCache.clearAll(keepingConversationID: activeID)
         MessageRenderCache.shared.clearAll()
+        AttachmentFileService.shared.clearCache()
         localClientCacheStats = await conversationCache.clientCacheStats()
         let freedText = ByteCountFormatter.string(fromByteCount: result.bytesFreed, countStyle: .file)
         let msg = result.removedFiles > 0
